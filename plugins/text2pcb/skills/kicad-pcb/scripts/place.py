@@ -121,6 +121,8 @@ def at(p, x, y, rot):
         obst = [solid]
         if p["ant"] is not None:
             d = (p["ant"] + k) % 4
+            i = {0: 1, 1: 0, 2: 3, 3: 2}[(d + 2) % 4]  # 안테나 반대쪽 변의 상자 인덱스
+            obst = [grow(solid, abs(court[i] - solid[i]))]  # 몸체 둘레 코트야드 여유(안테나 반대쪽에서 잼)까지 장애물, gate 겹침 검사와 맞춤
             obst.append([(court[0], court[1], court[2], pb[1]), (court[0], court[1], pb[0], court[3]),
                          (court[0], pb[3], court[2], court[3]), (pb[2], court[1], court[2], court[3])][d])
     return dict(ref=p["ref"], x=x, y=y, rot=rot % 360, court=court, pads=pads, solid=solid, obst=obst, ant=None if p["ant"] is None else (p["ant"] + k) % 4)
@@ -417,7 +419,7 @@ def make_plan(parts, B, n_holes, forced, K):
         lines.append("3) 가장자리 부품 %d개: %s" % (len(cls["edge"]), ", ".join(desc)))
         todo.append("커넥터·스위치 입구 방향은 확인 못 함(회전은 풋프린트 기본값, 핀 헤더만 변과 나란하게): %s" % ", ".join(r for r in cls["edge"] if r in placed and not re.search(r"PinHeader|PinSocket", parts[r]["fpid"])))
 
-    # 4) IC: 가장 핀이 많은 IC 는 남은 공간 가운데, 레귤레이터는 전원 입력 커넥터 근처, 나머지는 공유 넷이 많은 IC 쪽
+    # 4) IC: 가장 핀이 많은 IC 는 남은 공간 가운데, 레귤레이터(충전 IC 포함)는 넷을 공유하는 놓인 부품들 사이, 나머지는 공유 넷이 많은 IC 쪽
     def place_near(r, anchor, link=None):
         for m in (K["inner_margin_mm"], 0.5):
             b = find_spot(parts[r], anchor, link, occ, B, holes, K, m)
@@ -432,6 +434,15 @@ def make_plan(parts, B, n_holes, forced, K):
                  and all(math.hypot(x + 0.5 - hx, y + 0.5 - hy) >= K["hole_keep_mm"] for hx, hy in holes)]
         return (sum(c[0] for c in cells) / len(cells), sum(c[1] for c in cells) / len(cells)) if cells else mid(B)
 
+    def link_anchor(r):  # GND 아닌 넷을 공유하는 놓인 부품마다 공유 패드 중심을 구해 평균(충전 IC 는 USB 와 배터리 커넥터 사이). 없으면 None
+        nets = {q["net"] for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"])}
+        pts = []
+        for pz in placed.values():
+            sh = [(q[2], q[3]) for q in pz["pads"] if q[0] in nets]
+            if sh:
+                pts.append((sum(a for a, _ in sh) / len(sh), sum(b for _, b in sh) / len(sh)))
+        return (sum(a for a, _ in pts) / len(pts), sum(b for _, b in pts) / len(pts)) if pts else None
+
     ics = [r for r in cls["ic"] if r not in placed]
     vin = {q["net"] for r in pin for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"])}
     regs = regulators(parts, ics, vin, K)
@@ -443,7 +454,7 @@ def make_plan(parts, B, n_holes, forced, K):
     order = [r for r in regs if r not in placed] + [r for r in big if r not in placed and r not in regs]
     for r in order:
         if r in regs:
-            anchor = mid(placed[pin[0]]["court"]) if pin and pin[0] in placed else mid(B)
+            anchor = link_anchor(r) or (mid(placed[pin[0]]["court"]) if pin and pin[0] in placed else mid(B))
         else:
             nets = {q["net"] for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"])}
             bestr = max((u for u in placed if u in cls["ic"] + cls["rf"]), key=lambda u: len(nets & {q[0] for q in placed[u]["pads"]}), default=None)
