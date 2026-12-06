@@ -35,3 +35,6 @@ Read before using kce write commands and when stuck.
 - EasyEDA/LCSC component lookups (easyeda2kicad and similar) start refusing after about 25 requests in a row. Look up only the parts you need, reuse part cards, and do not retry in a loop.
 - Do not trust pad numbers and courtyard (it only wraps the body) of footprints from easyeda2kicad. Compare with datasheet pin numbers, and if possible use the KiCad default footprint (take only the 3D model).
 - If an IC is rotated 90°/180° in the JLC assembly preview, JLC's footprint reference differs. Make a rotation-fix file and fix only the CPL with `kce fab package --rotation-fix`.
+
+## Shell·Python
+- Script outputs (`gate.json`, `place.json`, kce `--json`) are UTF-8 with Korean text. On Korean Windows Python's default encoding is cp949, so `open()` without `encoding="utf-8"` fails with `UnicodeDecodeError`. Pass the encoding or run `python -X utf8`.
