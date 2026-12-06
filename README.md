@@ -18,7 +18,7 @@ EDA를 처음 해 보는 분이나 바이브 코딩으로 무언가를 만들어
 
 - **실물 미검증**: 이 하네스로 만든 보드를 실제로 제작해 동작을 확인한 적은 아직 없습니다. 주문 전에 회로도와 마지막 보고의 "확인할 것"을 사람이 직접 확인해 주세요.
 - **Claude Code**: ESP32 보드로 처음부터 끝까지 시험했습니다(ERC/DRC 0, 제조 파일 생성). 보드 크기에 따라 하나에 약 20~90분, 사용량은 약 $5~9입니다.
-- **Codex**: 쓸 수 있게 매니페스트와 스킬을 넣어 두었고, 플러그인 설치(마켓플레이스 등록·설치)까지 확인했습니다. Codex로 보드를 만드는 시험은 아직 하지 못했고, 당분간 직접 시험할 계획은 없습니다. 써 보셨다면 결과를 이슈로 알려 주세요. 큰 도움이 됩니다.
+- **Codex**: 다른 사용자가 Windows의 독립 설치 Codex CLI로 ESP32-C3 보드를 한 번 만들어 봤습니다(약 21분, DRC 오류 0). 마지막 출고 검사(`gate.py`)는 배치 위반으로 통과하지 못했습니다. 직접 시험할 계획은 당분간 없습니다. 써 보셨다면 결과를 이슈로 알려 주세요. 큰 도움이 됩니다.
 - **Windows에서만 시험했습니다**: Linux·Mac에서도 돌아가도록 KiCad 경로 탐색과 프로세스 제어 코드를 OS별로 넣어 두었지만, 아직 실행해 보지 못했고 당분간 직접 시험할 계획도 없습니다. 안 되는 곳을 이슈로 알려 주시면 고치겠습니다.
 
 ## 무엇을 하나
@@ -64,7 +64,7 @@ claude plugin install text2pcb@kicad-text2pcb --scope project
 
 설정이 `.claude/settings.json`에 들어가므로 이 폴더를 git으로 공유하면 받는 사람도 같은 플러그인을 씁니다.
 
-### 2-B. Codex에 설치 (시험 전)
+### 2-B. Codex에 설치 (시험 1회)
 
 ```bash
 codex plugin marketplace add seongjun-k/kicad-text2pcb
@@ -72,6 +72,7 @@ codex plugin add text2pcb@kicad-text2pcb
 ```
 
 Codex 플러그인은 사용자 전체(`~/.codex`)에 설치됩니다.
+Windows에서는 Codex 앱에 들어 있는 CLI가 셸 명령을 시작하지 못하는 경우가 있습니다(`app runtime provisioning service is unavailable`). 그때는 독립 설치한 Codex CLI를 일반 PowerShell에서 실행해 주세요.
 
 ### 3. 보드 만들기
 

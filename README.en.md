@@ -18,7 +18,7 @@ The goal is that someone new to EDA, or used to vibe coding, can describe the bo
 
 - **Not verified on real hardware**: no board made with this harness has been fabricated and tested yet. Before ordering, a person should review the schematic and the "to check" items in the final report.
 - **Claude Code**: tested end to end on an ESP32 board (ERC/DRC 0, fab files generated). About 20 to 90 minutes and about $5 to $9 of usage per board, depending on its size.
-- **Codex**: the manifest and skills are included, and plugin installation (marketplace add and install) has been checked. Making a board with Codex has not been tried yet, and the author has no near-term plan to test it. If you try it, a short note in an issue would help a lot.
+- **Codex**: another user built an ESP32-C3 board once with the standalone Codex CLI on Windows (about 21 minutes, 0 DRC errors). The final release check (`gate.py`) did not pass because of placement violations. The author has no near-term plan to test it. If you try it, a short note in an issue would help a lot.
 - **Tested on Windows only**: there is per-OS code for KiCad path lookup and process control on Linux and Mac, but it has not been run yet, and the author has no near-term plan to test it. If something breaks, please open an issue and it will be fixed.
 
 ## What it does
@@ -64,7 +64,7 @@ claude plugin install text2pcb@kicad-text2pcb --scope project
 
 The settings go into `.claude/settings.json`, so anyone who gets this folder through git uses the same plugin.
 
-### 2-B. Install in Codex (untested)
+### 2-B. Install in Codex (tested once)
 
 ```bash
 codex plugin marketplace add seongjun-k/kicad-text2pcb
@@ -72,6 +72,7 @@ codex plugin add text2pcb@kicad-text2pcb
 ```
 
 Codex plugins are installed for the whole user (`~/.codex`).
+On Windows, the CLI bundled with the Codex app may fail to start shell commands (`app runtime provisioning service is unavailable`). Run the standalone Codex CLI from a normal PowerShell instead.
 
 ### 3. Make a board
 
