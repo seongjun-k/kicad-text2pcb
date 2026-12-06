@@ -3,7 +3,7 @@
 Read when modifying an existing board or planning the reference and routing of a new board. The command order for building a new board from scratch is in `new-board.md`.
 1. **Collect references**: part card (`parts.py find`) → if none, fetch the datasheet with `parts.py card` and read the layout pages (`parts-db.md`). Find evaluation board files by web search on the manufacturer site. For the web use the web fetch tool (WebFetch in Claude Code) or `curl`, and the Orca built-in browser if blocked.
 2. **Floorplan**: put the power path on one line, IC in the reference orientation, connectors at the edge. Show an ASCII sketch and proceed immediately.
-3. **Placement** (`placement.md`) → confirm real coordinates with `pads.py` → confirm in 2D with `render.py`.
+3. **Placement** (`placement.md`; `place.py` for a first draft when most parts still need places) → confirm real coordinates with `pads.py` → confirm in 2D with `render.py`.
 4. **Routing plan** as plan.json.
    - Order: diff pairs/high speed → high current → sensitive signals (audio, clock, analog, microphone power) → the rest. Diff pairs in `packs/diffpair-usb.md`.
    - Resolve crossings by topology first. Minimize B.Cu jumpers; long B.Cu lines that split the GND plane are forbidden.

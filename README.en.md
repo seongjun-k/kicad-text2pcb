@@ -113,6 +113,7 @@ Manufacturing: JLCPCB assembly, 0603, Basic parts first
 |---|---|
 | `parts.py` | KiCad library search, JLCPCB stock and price (keyless lookup, reference values), datasheet download, page finding and text extraction, part card DB, BOM lookup |
 | `schstyle.py` | Redraw the schematic from intent.json, block by block |
+| `place.py` | Draft placement: outline, mounting holes, edge parts, antenna module and decoupling positions set by rule and applied |
 | `layout.py` | Placement and silkscreen rule check, automatic reference placement |
 | `route.py` | Check a routing plan (JSON) for 45° and clearance, batch insert tracks and vias, then check unconnected items per net (open board or file) |
 | `review.py` | Pre-order electrical and fab review with the kicad-happy analyzers, release verdict summary |

@@ -1,0 +1,713 @@
+# 자동 배치 초안 — 외곽·장착 구멍·가장자리 부품·RF 모듈·IC·수동 부품 좌표를 규칙으로 정해 place.json 으로 저장하고 kce 로 적용
+# 사용: python place.py <프로젝트 폴더 또는 .kicad_pro> --size W,H [--at X,Y] [--holes 0|2|4] [--edge REF=bottom|top|left|right ...] [--dry-run]
+#       python place.py --selftest        (kce·KiCad 없이 도는 자체 점검)
+#   전제: kce pcb update 로 풋프린트가 보드에 들어와 있음(위치는 아무 데나). 규칙은 references/placement.md
+#   결과: 보드 폴더에 place.json(kce run 용, 재현용) 저장 + 적용. --dry-run 이면 파일만 저장하고 보드는 그대로
+#   --at 은 외곽 왼쪽 위(기본 100,100), --holes 기본 4. 수치 기준은 design-defaults.json 과 design-rules.json (layout.load_cfg)
+#   kce pcb place near 대신 직접 자리를 찾음: kce 는 안테나 금지영역까지 덮는 RF 모듈 코트야드를 장애물로 봐서 모듈 둘레 부품을 멀리 밀어냄
+#   종료 코드: 0 성공, 1 일부 부품을 못 놓음(남은 일 참고), 2 실행 못 함(사용법 오류, kce 실패)
+import sys, os, re, json, math, glob, shutil, tempfile, subprocess
+import layout
+from layout import hit, grow, inside, dist, mid
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+GRID = 0.25      # [mm] 좌표 격자 (placement.md)
+SEARCH_R = 30.0  # [mm] 앵커에서 자리를 찾는 최대 반경 (임의 값, 큰 보드에서 확인 후 조정 필요)
+RUN_TIMEOUT = 300  # [s] kce 호출 하나의 제한 시간 (임의 값, 큰 보드에서 확인 후 조정 필요)
+SIDES = ("top", "left", "bottom", "right")  # 반시계 순서. 인덱스가 곧 방향 번호(위 0, 왼쪽 1, 아래 2, 오른쪽 3)
+SIDE_KO = {"top": "위", "left": "왼쪽", "bottom": "아래", "right": "오른쪽"}
+# design-defaults.json 에 없는 기준: 보드 폴더 design-rules.json 으로 덮어쓸 수 있는 기본값 (추가 제안 키)
+EXTRA = {
+    "place_gap_mm": 0.25,    # [mm] 부품 코트야드 사이 최소 간격
+    "inner_margin_mm": 3.0,  # [mm] 가장자리 부품이 아닌 부품과 보드 변 사이 간격 (placement.md "3mm inside the edge")
+    "hole_drill_mm": 3.2,    # [mm] 장착 구멍 지름 (M3)
+    "rf_ant_min_mm": 3.0,    # [mm] 코트야드가 패드 범위보다 이만큼 더 나온 쪽을 안테나 쪽으로 봄 (임의 값, 다른 RF 모듈로 확인 후 조정 필요)
+}
+
+
+# 1. 격자·회전 계산
+def snap(v, mode="round"):  # v 를 격자에 맞춤. ceil 은 값이 커지는 쪽, floor 는 작아지는 쪽
+    n = v / GRID
+    n = round(n) if mode == "round" else math.ceil(n - 1e-9) if mode == "ceil" else math.floor(n + 1e-9)
+    return round(n * GRID, 4)
+
+
+def rot_off(dx, dy, k):  # (dx, dy) 를 화면 기준 반시계 k*90° 돌린 값 (y 는 아래로 증가)
+    return [(dx, dy), (dy, -dx), (-dx, -dy), (-dy, dx)][k % 4]
+
+
+def rot_box(b, k):  # 원점 기준 상자를 반시계 k*90° 돌린 상자
+    pts = [rot_off(x, y, k) for x in (b[0], b[2]) for y in (b[1], b[3])]
+    return (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
+
+
+def union(a, b):
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def shift(b, x, y):
+    return (b[0] + x, b[1] + y, b[2] + x, b[3] + y)
+
+
+# 2. 보드 파일에서 풋프린트 F.Fab 선의 범위(원점 기준, 현재 회전 반영)를 읽는 함수. 없으면 None
+def fab_box(text, ref, rot):
+    i = text.find('(property "Reference" "%s"' % ref)
+    s = text.rfind("(footprint ", 0, i) if i >= 0 else -1
+    if s < 0:
+        return None
+    depth, j, quoted = 0, s, False  # 괄호 짝 맞추기, 따옴표 안의 괄호는 무시
+    while j < len(text):
+        ch = text[j]
+        if ch == '"' and text[j - 1] != "\\":
+            quoted = not quoted
+        elif not quoted and ch == "(":
+            depth += 1
+        elif not quoted and ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    pts = []
+    for m in re.finditer(r'\(fp_(?:line|rect)\s+\(start ([-\d.]+) ([-\d.]+)\)\s+\(end ([-\d.]+) ([-\d.]+)\)(?:(?!\(fp_).)*?\(layer "F\.Fab"\)', text[s:j], re.S):
+        v = [float(g) for g in m.groups()]
+        pts += [(v[0], v[1]), (v[2], v[3])]
+    if not pts:
+        return None
+    b = (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
+    return rot_box(b, round(rot / 90) % 4)
+
+
+# 3. 풋프린트 하나(kce pcb footprint JSON)를 계산용 부품으로 바꾸는 함수. 좌표는 모두 원점 기준 오프셋(현재 회전 상태)
+def pads_box(pads):
+    return (min(q["dx"] - q["w"] / 2 for q in pads), min(q["dy"] - q["h"] / 2 for q in pads),
+            max(q["dx"] + q["w"] / 2 for q in pads), max(q["dy"] + q["h"] / 2 for q in pads))
+
+
+def antenna_dir(court, pbox, need):  # 코트야드가 패드 범위보다 가장 많이 나온 쪽의 방향 번호, need 이하면 None
+    ext = [pbox[1] - court[1], pbox[0] - court[0], court[3] - pbox[3], court[2] - pbox[2]]  # 위 왼쪽 아래 오른쪽
+    i = max(range(4), key=lambda n: ext[n])
+    return i if ext[i] > need else None
+
+
+def make_part(j, K, fab=None):
+    x, y = j["x"], j["y"]
+    c = j["courtyard"]
+    pads = [dict(n=p["number"], net="" if p["net"].startswith("unconnected-") else p["net"], dx=p["x"] - x, dy=p["y"] - y, w=p["size"][0], h=p["size"][1])
+            for p in j.get("pads", []) if any(l.endswith(".Cu") for l in p["layers"])]
+    ref, fpid = j["reference"], j["fpid"]
+    p = dict(ref=ref, fpid=fpid, value=j.get("value", ""), x=x, y=y, rot=j["rotation"] % 360, npads=len(pads), pads=pads,
+             court=(c["min"][0] - x, c["min"][1] - y, c["max"][0] - x, c["max"][1] - y), body=fab, ant=None,
+             hole=bool(re.match(r"^H\d", ref) or "MountingHole" in fpid), rf=fpid.startswith("RF_Module:"))
+    if p["rf"] and pads:
+        p["ant"] = antenna_dir(p["court"], pads_box(pads), K["rf_ant_min_mm"])
+    return p
+
+
+# 4. 부품을 (x, y, rot) 에 놓았을 때의 자세: 코트야드·패드 절대 좌표, solid(몸체+패드, 보드 안·구멍 거리 검사), obst(다른 부품과 겹침 검사)
+def at(p, x, y, rot):
+    k = round((rot - p["rot"]) / 90) % 4
+    court = shift(rot_box(p["court"], k), x, y)
+    pads = []
+    for q in p["pads"]:
+        dx, dy = rot_off(q["dx"], q["dy"], k)
+        w, h = (q["h"], q["w"]) if k % 2 else (q["w"], q["h"])
+        pads.append((q["net"], q["n"], x + dx, y + dy, w, h))
+    solid, obst = court, [court]
+    if p["rf"] and pads:  # RF 모듈: 코트야드는 안테나 금지영역까지 덮으므로 몸체+패드를 몸체로 보고, 금지영역은 따로 장애물
+        pb = (min(q[2] - q[4] / 2 for q in pads), min(q[3] - q[5] / 2 for q in pads), max(q[2] + q[4] / 2 for q in pads), max(q[3] + q[5] / 2 for q in pads))
+        solid = union(shift(rot_box(p["body"], k), x, y), pb) if p["body"] else pb
+        obst = [solid]
+        if p["ant"] is not None:
+            d = (p["ant"] + k) % 4
+            obst.append([(court[0], court[1], court[2], pb[1]), (court[0], court[1], pb[0], court[3]),
+                         (court[0], pb[3], court[2], court[3]), (pb[2], court[1], court[2], court[3])][d])
+    return dict(ref=p["ref"], x=x, y=y, rot=rot % 360, court=court, pads=pads, solid=solid, obst=obst, ant=None if p["ant"] is None else (p["ant"] + k) % 4)
+
+
+def pad_xy(pz, num, net=None):  # 자세 pz 의 패드(번호, 넷이 주어지면 넷도 맞는 것) 중심, 없으면 None
+    for q in pz["pads"]:
+        if q[1] == num and (net is None or q[0] == net):
+            return q[2], q[3]
+    return None
+
+
+# 5. 놓을 수 있는 자리인지 검사. occ 는 gap 만큼 키워 둔 장애물 상자 목록, holes 는 장착 구멍 중심 목록
+def legal(pz, occ, B, holes, K, margin):
+    if not inside(pz["solid"], grow(B, -margin)):
+        return False
+    if any(hit(o, g) for o in pz["obst"] for g in occ):
+        return False
+    return all(dist(pz["solid"], hx, hy) >= K["hole_keep_mm"] for hx, hy in holes)
+
+
+def offsets(radius):  # 앵커에서 가까운 순서의 격자 오프셋 (거리, dx, dy)
+    n = int(radius / GRID)
+    out = [(math.hypot(i, j) * GRID, i * GRID, j * GRID) for i in range(-n, n + 1) for j in range(-n, n + 1)]
+    return sorted(t for t in out if t[0] <= radius)
+
+
+OFFS = []  # 처음 쓸 때 만듦
+
+
+def find_spot(p, anchor, link_net, occ, B, holes, K, margin):
+    # 앵커 근처에서 가장 가까운 자리: 점수 = link_net 패드와 앵커 거리(없으면 몸체 중심과 앵커 거리). 회전은 4가지(현재 회전 우선)
+    if not OFFS:
+        OFFS.extend(offsets(SEARCH_R))
+    rots = [(p["rot"] + 90 * i) % 360 for i in range(4)]
+    ax, ay = snap(anchor[0]), snap(anchor[1])
+    z = [at(p, 0, 0, r) for r in rots]
+    reach = max([math.hypot(q[2], q[3]) for pz in z for q in pz["pads"]] + [math.hypot(*mid(pz["solid"])) for pz in z]) + GRID
+    best = None
+    for r, dx, dy in OFFS:
+        if best and r - reach > best[0]:
+            break
+        x, y = ax + dx, ay + dy
+        for i, rot in enumerate(rots):
+            pz = at(p, x, y, rot)
+            if not legal(pz, occ, B, holes, K, margin):
+                continue
+            ds = [math.hypot(q[2] - anchor[0], q[3] - anchor[1]) for q in pz["pads"] if q[0] == link_net] if link_net else []
+            sc = (min(ds) if ds else math.hypot(*[a - b for a, b in zip(mid(pz["solid"]), anchor)])) + 0.01 * i
+            if best is None or sc < best[0]:
+                best = (sc, x, y, rot)
+    return best
+
+
+# 6. 부품 분류
+def is_gnd(net):
+    return "GND" in net.upper()
+
+
+def classify(parts, K):  # {종류: [ref...]}  종류: hole rf edge ic sat
+    edge = re.compile(K["edge_parts"])
+    out = {"hole": [], "rf": [], "edge": [], "ic": [], "sat": []}
+    for r in sorted(parts, key=natkey):
+        p = parts[r]
+        out["hole" if p["hole"] else "rf" if p["rf"] else "edge" if edge.match(r) else "ic" if re.match(r"^U\d", r) else "sat"].append(r)
+    return out
+
+
+def natkey(r):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", r)]
+
+
+def power_inputs(parts, refs, K):  # 전원 입력 커넥터: VBUS 넷이 있는 가장자리 부품, 없으면 전원 넷이 있는 USB 커넥터
+    pw = re.compile(K["power_net"])
+    a = [r for r in refs if any(re.search("VBUS", q["net"], re.I) for q in parts[r]["pads"])]
+    return a or [r for r in refs if "USB" in parts[r]["fpid"].upper() and any(pw.match(q["net"].lstrip("/").upper()) and not is_gnd(q["net"]) for q in parts[r]["pads"])]
+
+
+def regulators(parts, refs, vin_nets, K):  # 입력(전원 입력 넷)과 다른 전원 넷이 모두 있는 IC
+    pw = re.compile(K["power_net"])
+    out = []
+    for r in refs:
+        nets = {q["net"] for q in parts[r]["pads"] if q["net"] and pw.match(q["net"].lstrip("/").upper()) and not is_gnd(q["net"])}
+        if nets & vin_nets and nets - vin_nets:
+            out.append(r)
+    return out
+
+
+def decap_refs(parts, refs, K):  # 디커플링: decap_c_max_f 이하 2핀 C, 한 패드는 전원 넷 다른 패드는 GND. [(값, ref, 전원 넷)] 값 오름차순
+    pw = re.compile(K["power_net"])
+    out = []
+    for r in refs:
+        p = parts[r]
+        v = layout.farad(p["value"]) if r.startswith("C") and p["npads"] == 2 else None
+        if v is None or v > K["decap_c_max_f"]:
+            continue
+        pn = [q["net"] for q in p["pads"] if pw.match(q["net"].lstrip("/").upper())]
+        if len(pn) == 1 and any(is_gnd(q["net"]) for q in p["pads"]):
+            out.append((v, r, pn[0]))
+    return sorted(out, key=lambda t: (t[0], natkey(t[1])))
+
+
+def pick_pin(parts, ics, net, load):  # 전원 넷 net 의 IC 핀 중 담당 커패시터가 적은 핀 (같으면 핀이 많은 IC, 앞 번호). load 는 (ref, 번호) → 개수
+    cand = [(ic, q["n"]) for ic in ics for q in parts[ic]["pads"] if q["net"] == net]
+    if not cand:
+        return None
+    ic, n = min(cand, key=lambda c: (load.get(c, 0), sum(v for (r, _), v in load.items() if r == c[0]), -parts[c[0]]["npads"], natkey(c[0]), natkey(c[1])))
+    load[(ic, n)] = load.get((ic, n), 0) + 1
+    return ic, n, net
+
+
+def sat_anchors(parts, ref, K):  # 일반 부품의 앵커 후보 [(앵커 ref, 핀 번호, 넷)] 우선순위 순: 신호 넷을 공유하는 IC 핀, 그다음 넷을 가장 많이 공유하는 부품
+    pw = re.compile(K["power_net"])
+    me = parts[ref]
+    nets = {q["net"] for q in me["pads"] if q["net"] and not is_gnd(q["net"])}
+    sig = sorted((n for n in nets if not pw.match(n.lstrip("/").upper())), key=lambda n: (sum(1 for p in parts.values() for q in p["pads"] if q["net"] == n), n))
+    out = []
+    for n in sig:
+        for r in sorted((r for r in parts if r != ref and (r.startswith("U") or parts[r]["rf"])), key=natkey):
+            pad = next((q for q in parts[r]["pads"] if q["net"] == n), None)
+            if pad:
+                out.append((r, pad["n"], n))
+    share = {}
+    for r, p in parts.items():
+        if r != ref and not p["hole"]:
+            s = sorted({q["net"] for q in p["pads"]} & nets)
+            if s:
+                share[r] = s
+    for r in sorted(share, key=lambda r: (-len(share[r]), -parts[r]["npads"], natkey(r))):
+        out.append((r, next(q["n"] for q in parts[r]["pads"] if q["net"] == share[r][0]), share[r][0]))
+    return out
+
+
+# 7. 장착 구멍 좌표. 2개는 대각선, 4개는 네 모서리
+def hole_pts(B, n, inset):
+    # inset: M3 와셔 바깥지름 7mm(반지름 3.5)가 보드 밖으로 나가지 않는 값이며 hole_keep_mm(M3 기준 3.5)와 같음
+    c = [(B[0] + inset, B[1] + inset), (B[2] - inset, B[3] - inset), (B[2] - inset, B[1] + inset), (B[0] + inset, B[3] - inset)]
+    return c[:n]
+
+
+def hole_clear(pt, B, inset, boxes, r):
+    # 구멍 중심 pt 가 boxes(안테나 금지영역 등)에서 r 이상 떨어지도록 모서리에서 변을 따라 안쪽으로 미는 함수. 못 찾으면 pt 그대로
+    sx, sy = (1 if pt[0] < (B[0] + B[2]) / 2 else -1), (1 if pt[1] < (B[1] + B[3]) / 2 else -1)
+    for n in range(int(max(B[2] - B[0], B[3] - B[1]) / GRID)):
+        for c in ((pt[0], pt[1] + sy * n * GRID), (pt[0] + sx * n * GRID, pt[1])):
+            if B[0] + inset - 1e-9 <= c[0] <= B[2] - inset + 1e-9 and B[1] + inset - 1e-9 <= c[1] <= B[3] - inset + 1e-9 and all(dist(b, c[0], c[1]) >= r for b in boxes):
+                return c
+    return pt
+
+
+# 8. 가장자리 부품
+def edge_rot(p, side):  # 핀 헤더·소켓은 긴 쪽이 변과 나란하게, 나머지는 현재 회전 유지
+    w, h = p["court"][2] - p["court"][0], p["court"][3] - p["court"][1]
+    if re.search(r"PinHeader|PinSocket", p["fpid"]) and ((h > w) == (side in ("top", "bottom"))) and abs(h - w) > 1e-6:
+        return (p["rot"] + 90) % 360
+    return p["rot"]
+
+
+def along(p, side):  # 변 side 에 붙였을 때 변을 따라 차지하는 길이(edge_rot 회전 반영)
+    c = rot_box(p["court"], round((edge_rot(p, side) - p["rot"]) / 90))
+    return (c[2] - c[0]) if side in ("top", "bottom") else (c[3] - c[1])
+
+
+def edge_xy(c, side, pos, B):  # 상자 c(원점 기준)를 변에 붙이고 변을 따라 pos 에 중심을 둔 원점 좌표. 법선 방향은 안쪽으로 격자에 맞춤
+    if side == "top":
+        return snap(pos - (c[0] + c[2]) / 2), snap(B[1] - c[1], "ceil")
+    if side == "bottom":
+        return snap(pos - (c[0] + c[2]) / 2), snap(B[3] - c[3], "floor")
+    if side == "left":
+        return snap(B[0] - c[0], "ceil"), snap(pos - (c[1] + c[3]) / 2)
+    return snap(B[2] - c[2], "floor"), snap(pos - (c[1] + c[3]) / 2)
+
+
+def edge_try(p, rot, side, centre, flush, occ, B, holes, K, span):
+    # 변을 따라 centre 에서 가까운 순서로 밀어 가며 놓을 수 있는 첫 자리의 자세, 없으면 None. flush 는 변에 붙일 원점 기준 상자(회전 전)
+    k = round((rot - p["rot"]) / 90) % 4
+    c = rot_box(flush, k)
+    for s in range(int(span / GRID) + 1):
+        for d in ((0,) if s == 0 else (s * GRID, -s * GRID)):
+            x, y = edge_xy(c, side, centre + d, B)
+            pz = at(p, x, y, rot)
+            if legal(pz, occ, B, holes, K, 0):
+                return pz
+    return None
+
+
+def spread(sizes, lo, hi):  # 길이 sizes 인 항목들을 [lo, hi] 안에 같은 간격으로 놓은 중심 목록
+    gap = max((hi - lo - sum(sizes)) / (len(sizes) + 1), 0)
+    out, pos = [], lo
+    for s in sizes:
+        out.append(pos + gap + s / 2)
+        pos += gap + s
+    return out
+
+
+def assign_sides(parts, edge, pin, has_rf, forced, B):
+    # 변 배정: --edge 지정 > 전원 입력 커넥터는 아래 > SW* 는 왼쪽 > 나머지는 (RF 모듈이 있으면 위, SW 가 있으면 왼쪽 제외) 변 중 채움 비율이 낮은 쪽
+    length = {"top": B[2] - B[0], "bottom": B[2] - B[0], "left": B[3] - B[1], "right": B[3] - B[1]}
+    side, used = {}, dict.fromkeys(SIDES, 0.0)
+    fill = lambda r, s: along(parts[r], s)
+    for r in edge:
+        if r in forced:
+            side[r] = forced[r]
+        elif r in pin:
+            side[r] = "bottom"
+        elif r.startswith("SW"):
+            side[r] = "left"
+    for r, s in side.items():
+        used[s] += fill(r, s)
+    banned = {s for s in ("top",) if has_rf} | {"left" for r in edge if r.startswith("SW")}
+    for r in sorted((r for r in edge if r not in side), key=lambda r: -max(along(parts[r], "top"), along(parts[r], "left"))):
+        s = min((s for s in ("right", "bottom", "left", "top") if s not in banned), key=lambda s: (used[s] + fill(r, s)) / length[s])
+        side[r] = s
+        used[s] += fill(r, s)
+    return side
+
+
+# 9. 전체 계획: kce run 용 steps 와 화면용 요약·남은 일을 만드는 함수
+def make_plan(parts, B, n_holes, forced, K):
+    gap = K["place_gap_mm"]
+    steps = [["pcb", "outline", "rect", "--at", "%g,%g" % (B[0], B[1]), "--size", "%g,%g" % (B[2] - B[0], B[3] - B[1])]]
+    todo, lines, placed, occ, fail = [], [], {}, [], []
+    cls = classify(parts, K)
+    num = lambda v: "%g" % round(v, 3)
+
+    def put(pz):
+        placed[pz["ref"]] = pz
+        occ.extend(grow(o, gap) for o in pz["obst"])
+        steps.append(["pcb", "move", pz["ref"], "--at", "%s,%s" % (num(pz["x"]), num(pz["y"])), "--rotation", num(pz["rot"])])
+
+    # 1) 장착 구멍 좌표(이미 있는 H* 는 옮기고 모자라면 새로 만듦). RF 모듈의 안테나 금지영역은 2) 뒤에 피함
+    pts = hole_pts(B, n_holes, K["hole_keep_mm"])
+    old = cls["hole"]
+    holes = pts + [(parts[r]["x"], parts[r]["y"]) for r in old[len(pts):]]
+    if old[len(pts):]:
+        todo.append("기존 장착 구멍 %s 는 옮기지 않음(--holes %d 보다 많음), 필요 없으면 삭제" % (", ".join(old[len(pts):]), n_holes))
+
+    # 2) RF 모듈: 위 변 가운데, 안테나 쪽이 변을 향함
+    rf_side = None
+    for r in cls["rf"]:
+        p, s = parts[r], forced.get(r, "top")
+        k = 0
+        if p["ant"] is None:
+            todo.append("%s: 안테나 쪽을 풋프린트(코트야드·패드 범위)로 판단하지 못함, 회전을 직접 확인" % r)
+        else:
+            k = (SIDES.index(s) - p["ant"]) % 4
+        if p["body"] is None:
+            todo.append("%s: 몸체(Fab 선)를 읽지 못해 패드 범위를 변에 붙임, 안테나 쪽 돌출 확인" % r)
+        rot = (p["rot"] + 90 * k) % 360
+        centre = (B[0] + B[2]) / 2 if s in ("top", "bottom") else (B[1] + B[3]) / 2
+        pz = edge_try(p, rot, s, centre, p["body"] or pads_box(p["pads"]), occ, B, holes, K, max(B[2] - B[0], B[3] - B[1]))
+        if pz:
+            put(pz)
+            rf_side = s
+            lines.append("2) RF 모듈 %s: %s 변 가운데, 회전 %g, 안테나 쪽 %s" % (r, SIDE_KO[s], pz["rot"], "확인 못 함" if p["ant"] is None else SIDE_KO[SIDES[pz["ant"]]]))
+        else:
+            fail.append(r)
+            todo.append("%s: RF 모듈을 %s 변에 놓을 자리가 없음" % (r, SIDE_KO[s]))
+    has_rf = rf_side == "top"
+    walls = [o for pz in placed.values() for o in pz["obst"]]  # 구멍은 안테나 금지영역(과 RF 몸체)에서 지름 절반 + 여유만큼 떨어뜨림
+    pts = [hole_clear(pt, B, K["hole_keep_mm"], walls, K["hole_drill_mm"] / 2 + 2 * gap) for pt in pts]
+    holes = pts + holes[len(pts):]
+    for i, (hx, hy) in enumerate(pts):
+        steps.append(["pcb", "move", old[i], "--at", "%s,%s" % (num(hx), num(hy))] if i < len(old) else ["pcb", "hole", "--at", "%s,%s" % (num(hx), num(hy)), "--drill", num(K["hole_drill_mm"])])
+
+    lines.append("1) 외곽 %gx%g (%g,%g 시작), 장착 구멍 %d개%s" % (B[2] - B[0], B[3] - B[1], B[0], B[1], n_holes, (": " + " ".join("(%g,%g)" % p for p in pts)) if pts else ""))
+
+    # 3) 가장자리 부품
+    pin = power_inputs(parts, cls["edge"], K)
+    if not pin and cls["edge"]:
+        todo.append("전원 입력 커넥터(VBUS 넷)를 찾지 못함, 레귤레이터를 board 중앙 기준으로 놓음")
+    side = assign_sides(parts, cls["edge"], pin, has_rf, forced, B)
+    desc = []
+    for s in SIDES:
+        refs = [r for r in cls["edge"] if side[r] == s]
+        rots = {r: edge_rot(parts[r], s) for r in refs}
+        lo, hi = (B[0], B[2]) if s in ("top", "bottom") else (B[1], B[3])
+        for r, c in zip(refs, spread([along(parts[r], s) for r in refs], lo, hi)):
+            pz = edge_try(parts[r], rots[r], s, c, parts[r]["court"], occ, B, holes, K, hi - lo)
+            if pz:
+                put(pz)
+                desc.append("%s=%s" % (r, SIDE_KO[s]))
+            else:
+                fail.append(r)
+                todo.append("%s: %s 변에 놓을 자리가 없음(변이 짧거나 다른 부품과 겹침), --edge 로 다른 변 지정" % (r, SIDE_KO[s]))
+    if cls["edge"]:
+        lines.append("3) 가장자리 부품 %d개: %s" % (len(cls["edge"]), ", ".join(desc)))
+        todo.append("커넥터·스위치 입구 방향은 확인 못 함(회전은 풋프린트 기본값, 핀 헤더만 변과 나란하게): %s" % ", ".join(r for r in cls["edge"] if r in placed and not re.search(r"PinHeader|PinSocket", parts[r]["fpid"])))
+
+    # 4) IC: 가장 핀이 많은 IC 는 남은 공간 가운데, 레귤레이터는 전원 입력 커넥터 근처, 나머지는 공유 넷이 많은 IC 쪽
+    def place_near(r, anchor, link=None):
+        for m in (K["inner_margin_mm"], 0.5):
+            b = find_spot(parts[r], anchor, link, occ, B, holes, K, m)
+            if b:
+                put(at(parts[r], b[1], b[2], b[3]))
+                return True
+        return False
+
+    def centroid():  # 남은 빈 공간의 중심: 1mm 칸 중 놓을 수 있는 칸의 평균
+        cells = [(x + 0.5, y + 0.5) for x in range(int(B[0]), int(B[2])) for y in range(int(B[1]), int(B[3]))
+                 if inside((x, y, x + 1, y + 1), grow(B, -K["inner_margin_mm"])) and not any(hit((x, y, x + 1, y + 1), g) for g in occ)
+                 and all(math.hypot(x + 0.5 - hx, y + 0.5 - hy) >= K["hole_keep_mm"] for hx, hy in holes)]
+        return (sum(c[0] for c in cells) / len(cells), sum(c[1] for c in cells) / len(cells)) if cells else mid(B)
+
+    ics = [r for r in cls["ic"] if r not in placed]
+    vin = {q["net"] for r in pin for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"])}
+    regs = regulators(parts, ics, vin, K)
+    big = sorted(ics, key=lambda r: (-parts[r]["npads"], natkey(r)))
+    if big and not cls["rf"]:
+        main = big[0]
+        if not place_near(main, centroid()):
+            fail.append(main)
+    order = [r for r in regs if r not in placed] + [r for r in big if r not in placed and r not in regs]
+    for r in order:
+        if r in regs:
+            anchor = mid(placed[pin[0]]["court"]) if pin and pin[0] in placed else mid(B)
+        else:
+            nets = {q["net"] for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"])}
+            bestr = max((u for u in placed if u in cls["ic"] + cls["rf"]), key=lambda u: len(nets & {q[0] for q in placed[u]["pads"]}), default=None)
+            sh = [(q[2], q[3]) for q in placed[bestr]["pads"] if q[0] in nets] if bestr else []
+            anchor = (sum(a for a, _ in sh) / len(sh), sum(b for _, b in sh) / len(sh)) if sh else mid(B)
+        if not place_near(r, anchor):
+            fail.append(r)
+    mains = cls["rf"] + ([big[0]] if big and not cls["rf"] else [])
+    if cls["rf"] or cls["ic"]:
+        lines.append("4) IC %d개: 레귤레이터 %s, 가장 핀이 많은 IC %s" % (len(cls["rf"]) + len(cls["ic"]), ", ".join(regs) or "없음", ", ".join(mains) or "없음"))
+
+    # 5) 수동 부품: 디커플링은 같은 전원 넷의 IC 핀에 값이 작은 것부터, 나머지는 신호 넷을 공유하는 IC 핀 또는 넷을 가장 많이 공유하는 부품에
+    all_ics = [r for r in cls["rf"] + cls["ic"] if r in placed]
+    dec = decap_refs(parts, cls["sat"], K)
+    load, anchors = {}, {}
+    for v, r, net in dec:
+        a = pick_pin(parts, all_ics, net, load)
+        if a:
+            anchors[r] = [a]
+    others = [r for r in cls["sat"] if r not in anchors]
+    for r in others:
+        anchors[r] = sat_anchors(parts, r, K)
+    pending = [r for _, r, _ in dec if r in anchors] + others
+    dec_n = len([1 for _, r, _ in dec if r in anchors])
+    progress = True
+    while pending and progress:
+        progress = False
+        for r in list(pending):
+            a = next(((u, n, net) for u, n, net in anchors[r] if u in placed and pad_xy(placed[u], n)), None)
+            if a is None:
+                if any(u in pending for u, _, _ in anchors[r]):
+                    continue
+                pending.remove(r)
+                continue
+            pending.remove(r)
+            progress = True
+            if not place_near(r, pad_xy(placed[a[0]], a[1]), a[2]):
+                fail.append(r)
+    rest = [r for r in cls["sat"] if r not in placed]
+    lines.append("5) 수동 부품 %d개: 디커플링 %d개, 앵커 없어 남김 %d개" % (len(cls["sat"]), dec_n, len([r for r in rest if r not in fail])))
+    if fail:
+        todo.append("자리를 못 찾은 부품(보드가 좁거나 앵커 주변이 꽉 참, 보드를 키우거나 손으로 배치): %s" % ", ".join(sorted(set(fail), key=natkey)))
+    return dict(steps=steps, lines=sorted(lines), todo=todo, rest=[r for r in rest if r not in fail], fail=sorted(set(fail), key=natkey), placed=placed)
+
+
+# 10. 자체 점검 (kce·KiCad 없이)
+def selftest():
+    K = {**EXTRA, **layout.load_cfg(os.getcwd())}
+
+    def mk(ref, fpid, x, y, cw, ch, pads, rot=0, val=""):  # 점검용 풋프린트 JSON: pads 는 (번호, 넷, dx, dy, w, h)
+        return dict(reference=ref, fpid=fpid, value=val, x=x, y=y, rotation=rot, courtyard=dict(min=[x - cw / 2, y - ch / 2], max=[x + cw / 2, y + ch / 2]),
+                    pads=[dict(number=n, net=net, x=x + dx, y=y + dy, size=[w, h], layers=["F.Cu"]) for n, net, dx, dy, w, h in pads])
+    # 1) 격자와 회전: 오른쪽 점을 반시계 90° 돌리면 위, 상자 회전, 격자 올림·내림
+    assert rot_off(1, 0, 1) == (0, -1) and rot_off(0, -1, 1) == (-1, 0) and rot_off(2, 3, 2) == (-2, -3) and rot_off(1, 0, 3) == (0, 1)
+    assert rot_box((-2, -1, 3, 4), 1) == (-1, -3, 4, 2) and rot_box((-2, -1, 3, 4), 4) == (-2, -1, 3, 4)
+    assert snap(1.1) == 1.0 and snap(1.13) == 1.25 and snap(1.01, "ceil") == 1.25 and snap(1.24, "floor") == 1.0 and snap(1.25, "ceil") == 1.25
+    # 2) 부품 자세: 90° 돌리면 패드가 같이 돌고 크기가 바뀜, 원점은 그대로
+    c = make_part(mk("C1", "Capacitor_SMD:C_0603", 10, 10, 3, 1.5, [("1", "+3V3", -0.75, 0, 0.8, 0.9), ("2", "GND", 0.75, 0, 0.8, 0.9)], val="100nF"), K)
+    z = at(c, 20, 30, 90)
+    assert z["pads"][0][2:4] == (20, 30.75) and z["pads"][1][2:4] == (20, 29.25) and z["pads"][0][4:] == (0.9, 0.8) and z["court"] == (19.25, 28.5, 20.75, 31.5), z
+    # 3) 안테나 쪽: 코트야드가 패드 범위보다 위로 22mm 나옴 → 위(0), 같은 모듈을 90° 돌려 본 모양은 왼쪽(1)
+    j = mk("U1", "RF_Module:ESP32", 0, 0, 48, 41, [("1", "GND", -8, 5, 1.5, 0.9), ("2", "+3V3", 8, 5, 1.5, 0.9), ("3", "X", 0, 12, 1.5, 0.9)])
+    j["courtyard"] = dict(min=[-24, -27.75], max=[24, 13.45])
+    rf = make_part(j, K, fab=(-9, -12.75, 9, 12.75))
+    assert rf["ant"] == 0 and antenna_dir((-1, -1, 1, 1), (-1, -1, 1, 1), 3) is None
+    zr = at(rf, 50, 50, 90)  # 90° 돌리면 안테나는 왼쪽(번호 1), 금지영역은 패드 범위 왼쪽
+    assert zr["ant"] == 1 and abs(zr["obst"][1][2] - 54.55) < 1e-9 and zr["obst"][1][0] == zr["court"][0], zr
+    assert (SIDES.index("top") - rf["ant"]) % 4 == 0 and (SIDES.index("top") - 1) % 4 == 3  # 왼쪽 안테나를 위로 보내려면 270°
+    # 4) F.Fab 선 읽기: 괄호 짝 맞추기, 다른 층 선 무시, 회전 반영
+    txt = '(footprint "X" (property "Reference" "U9" (at 0 0)) (fp_line (start -1 -2) (end 3 -2) (stroke (width 0.1)) (layer "F.Fab")) (fp_line (start -9 -9) (end 9 9) (layer "F.CrtYd")) (fp_rect (start -1 2) (end 3 4) (layer "F.Fab")))(footprint "Y" (property "Reference" "U8"))'
+    assert fab_box(txt, "U9", 0) == (-1, -2, 3, 4) and fab_box(txt, "U9", 90) == (-2, -3, 4, 1) and fab_box(txt, "U8", 0) is None and fab_box(txt, "U7", 0) is None
+    # 5) 장착 구멍과 변 간격 나누기
+    B = (100, 100, 155, 145)
+    assert hole_pts(B, 4, 3.5) == [(103.5, 103.5), (151.5, 141.5), (151.5, 103.5), (103.5, 141.5)] and hole_pts(B, 2, 3.5) == [(103.5, 103.5), (151.5, 141.5)] and hole_pts(B, 0, 3.5) == []
+    assert hole_clear((103.5, 103.5), B, 3.5, [(103, 85, 152, 107.5)], 2.1) == (103.5, 109.75) and hole_clear((103.5, 103.5), B, 3.5, [], 2.1) == (103.5, 103.5)
+    assert [round(v, 3) for v in spread([10, 10], 0, 40)] == [11.667, 28.333] and spread([30, 30], 0, 40) == [15, 45]
+    # 6) 분류·디커플링 짝·핀 고르기·앵커
+    fps = [mk("U1", "RF_Module:X", 0, 0, 10, 10, [("1", "+3V3", -4, 0, 1, 1), ("2", "GND", 4, 0, 1, 1)]),
+           mk("U2", "Package_TO_SOT_SMD:SOT-23-5", 0, 0, 4, 3, [("1", "+5V", -1, 0, 1, 1), ("2", "+3V3", 1, 0, 1, 1)]),
+           mk("U3", "Package_QFP:Q", 0, 0, 6, 6, [(str(i), "/S%d" % i, i, 0, 1, 1) for i in range(1, 9)]),
+           mk("J1", "Connector_USB:USB_C", 0, 0, 9, 8, [("A4", "+5V", 0, 0, 1, 1), ("A1", "GND", 1, 0, 1, 1)]),
+           mk("J3", "Connector_PinHeader_2.54mm:PinHeader_1x04", 0, 0, 3.6, 11, [("1", "+3V3", 0, 0, 1, 1)]),
+           mk("SW1", "Button:SW", 0, 0, 6, 4, [("1", "/BTN", 0, 0, 1, 1)]),
+           mk("H1", "MountingHole:MountingHole_3.2mm_M3", 0, 0, 7, 7, [("1", "", 0, 0, 3, 3)]),
+           mk("C1", "Capacitor_SMD:C_0603", 0, 0, 3, 1.5, [("1", "+3V3", -0.75, 0, 0.8, 0.9), ("2", "GND", 0.75, 0, 0.8, 0.9)], val="100nF"),
+           mk("C2", "Capacitor_SMD:C_0603", 0, 0, 3, 1.5, [("1", "+3V3", -0.75, 0, 0.8, 0.9), ("2", "GND", 0.75, 0, 0.8, 0.9)], val="10nF"),
+           mk("C3", "Capacitor_SMD:C_0805", 0, 0, 3, 1.5, [("1", "+3V3", -0.75, 0, 0.8, 0.9), ("2", "GND", 0.75, 0, 0.8, 0.9)], val="10uF"),
+           mk("R1", "Resistor_SMD:R_0603", 0, 0, 3, 1.5, [("1", "/S3", -0.75, 0, 0.8, 0.9), ("2", "/RX", 0.75, 0, 0.8, 0.9)], val="10k"),
+           mk("R2", "Resistor_SMD:R_0603", 0, 0, 3, 1.5, [("1", "/RX", -0.75, 0, 0.8, 0.9), ("2", "GND", 0.75, 0, 0.8, 0.9)], val="1k")]
+    parts = {f["reference"]: make_part(f, K) for f in fps}
+    cl = classify(parts, K)
+    assert cl == {"hole": ["H1"], "rf": ["U1"], "edge": ["J1", "J3", "SW1"], "ic": ["U2", "U3"], "sat": ["C1", "C2", "C3", "R1", "R2"]}, cl
+    assert power_inputs(parts, cl["edge"], K) == ["J1"] and regulators(parts, cl["ic"], {"+5V"}, K) == ["U2"]
+    assert [(round(v * 1e9), r) for v, r, _ in decap_refs(parts, cl["sat"], K)] == [(10, "C2"), (100, "C1")]  # 10uF 는 디커플링이 아님, 값 오름차순
+    load = {}
+    assert pick_pin(parts, ["U1", "U2"], "+3V3", load) == ("U1", "1", "+3V3") and pick_pin(parts, ["U1", "U2"], "+3V3", load) == ("U2", "2", "+3V3")
+    assert sat_anchors(parts, "R1", K)[0] == ("U3", "3", "/S3") and sat_anchors(parts, "R2", K)[0] == ("R1", "2", "/RX")
+    # 7) 변 배정: 전원 입력은 아래, SW 는 왼쪽, RF 모듈이 위면 나머지는 위·왼쪽을 피함
+    sd = assign_sides(parts, cl["edge"], ["J1"], True, {}, B)
+    assert sd["J1"] == "bottom" and sd["SW1"] == "left" and sd["J3"] == "right" and assign_sides(parts, cl["edge"], ["J1"], True, {"J3": "top"}, B)["J3"] == "top"
+    assert edge_rot(parts["J3"], "top") == 90 and edge_rot(parts["J3"], "left") == 0 and edge_rot(parts["J1"], "top") == 0
+    assert edge_xy((-4, -2, 4, 2), "bottom", 120, B) == (120, 143.0) and edge_xy((-4, -2, 4, 2), "left", 120, B) == (104.0, 120)
+    # 8) 자리 찾기: 장애물 옆 가장 가까운 합법 자리, 구멍·보드 변 피함
+    anchor = (120, 120)
+    occ = [grow((118, 118, 122, 122), 0.25)]
+    b = find_spot(parts["C1"], anchor, "+3V3", occ, B, [], K, 3.0)
+    pz = at(parts["C1"], b[1], b[2], b[3])
+    assert legal(pz, occ, B, [], K, 3.0) and min(math.hypot(q[2] - 120, q[3] - 120) for q in pz["pads"] if q[0] == "+3V3") < 4.5, b
+    assert find_spot(parts["C1"], (100.5, 100.5), "+3V3", [], B, [], K, 3.0)[1] >= 104.5 - 1.5  # 보드 변에서 3mm 안쪽
+    assert not legal(at(parts["C1"], 104, 104, 0), [], B, [(104, 104)], K, 0)
+    # 9) 전체 계획: 모든 부품이 겹치지 않고 놓이고 장착 구멍·외곽 검사 통과
+    plan = make_plan(parts, B, 4, {}, K)
+    pl = plan["placed"]
+    assert not plan["fail"] and not plan["rest"] and set(pl) == {"U1", "U2", "U3", "J1", "J3", "SW1", "C1", "C2", "C3", "R1", "R2"}, plan["todo"]
+    assert plan["steps"][0][:3] == ["pcb", "outline", "rect"] and sum(1 for s in plan["steps"] if s[1] == "move" and s[2] == "H1") == 1 and sum(1 for s in plan["steps"] if s[1] == "hole") == 3
+    refs = sorted(pl)
+    for i, a in enumerate(refs):
+        for r in refs[i + 1:]:
+            assert not any(hit(o1, o2) for o1 in pl[a]["obst"] for o2 in pl[r]["obst"]), (a, r)
+    for r, z in pl.items():
+        assert inside(z["solid"], B) and all(dist(z["solid"], hx, hy) >= K["hole_keep_mm"] for hx, hy in hole_pts(B, 4, 3.5)), r
+    assert pl["J1"]["court"][3] <= 145 and 145 - pl["J1"]["court"][3] < K["edge_gap_mm"] and pl["U1"]["solid"][1] >= 100 and pl["U1"]["rot"] == 0
+    print("selftest 통과")
+
+
+# 11. 실행
+def die(msg):  # 실행 못 함: 종료 코드 2
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def kce(pro, *args):  # kce --json 호출: (종료 코드, JSON 또는 None, 마지막 줄 메시지)
+    r = subprocess.run(["kce", "--json", "-p", pro, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=RUN_TIMEOUT)
+    try:
+        js = json.loads(r.stdout)
+    except ValueError:
+        js = None
+    if not r.returncode:
+        return 0, js, ""
+    msg = js.get("error") if isinstance(js, dict) else None
+    return r.returncode, js, (msg or (r.stderr or r.stdout).strip().splitlines()[-1:] or ["출력 없음"])[0][:160]
+
+
+def parse(a):  # (프로젝트 경로, 옵션 dict). 사용법 오류는 ValueError
+    o = dict(size=None, at=(100.0, 100.0), holes=4, edge={}, dry=False)
+    path, i = None, 0
+    while i < len(a):
+        t = a[i]
+        if t == "--dry-run":
+            o["dry"] = True
+        elif t in ("--size", "--at", "--holes", "--edge") and i + 1 < len(a):
+            v = a[i + 1]
+            if t == "--edge":
+                while i + 1 < len(a) and "=" in a[i + 1] and not a[i + 1].startswith("--"):
+                    ref, _, s = a[i + 1].partition("=")
+                    if s not in SIDES:
+                        raise ValueError("--edge 는 REF=bottom|top|left|right 형식: %s" % a[i + 1])
+                    o["edge"][ref] = s
+                    i += 1
+            elif t == "--holes":
+                if v not in ("0", "2", "4"):
+                    raise ValueError("--holes 는 0, 2, 4 중 하나: %s" % v)
+                o["holes"] = int(v)
+            else:
+                p = [float(x) for x in v.split(",")]
+                if len(p) != 2:
+                    raise ValueError("%s 는 X,Y 형식: %s" % (t, v))
+                o["size" if t == "--size" else "at"] = tuple(p)
+            i += 1
+        elif t.startswith("--") or path:
+            raise ValueError("알 수 없는 인자 또는 값 없음: %s" % t)
+        else:
+            path = t
+        i += 1
+    if not path or not o["size"] or min(o["size"]) <= 0:
+        raise ValueError("프로젝트 경로와 --size W,H 가 필요함")
+    return path, o
+
+
+def project(path):  # .kicad_pro 경로, 못 찾으면 ValueError
+    if os.path.isdir(path):
+        pro = glob.glob(os.path.join(path, "*.kicad_pro"))
+        if len(pro) != 1:
+            raise ValueError("폴더에 .kicad_pro 가 정확히 하나 있어야 함: %s" % path)
+        return os.path.abspath(pro[0])
+    if path.endswith(".kicad_pro") and os.path.isfile(path):
+        return os.path.abspath(path)
+    raise ValueError("프로젝트 폴더 또는 .kicad_pro 가 아님: %s" % path)
+
+
+def load_parts(pro, K):  # kce 로 풋프린트를 읽어 {ref: 부품}. 실패는 RuntimeError
+    # pcb footprint 를 병렬로 부르면 가끔 멈추므로 읽기 단계만 담은 계획 하나를 kce run 으로 한 번에 읽음(보드 파일은 바뀌지 않음)
+    rc, fps, msg = kce(pro, "pcb", "footprints")
+    if rc or not isinstance(fps, list):
+        raise RuntimeError("kce pcb footprints 실패: %s" % msg)
+    refs = [f["reference"] for f in fps if f.get("side", "top") == "top" and not f.get("locked")]
+    with tempfile.TemporaryDirectory() as d:
+        plan = os.path.join(d, "read.json")
+        with open(plan, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "steps": [{"args": ["pcb", "footprint", r]} for r in refs]}, fh)
+        rc, js, msg = kce(pro, "run", plan)
+    if rc or not isinstance(js, dict) or len(js.get("steps", [])) != len(refs):
+        raise RuntimeError("kce run(풋프린트 읽기) 실패: %s" % msg)
+    try:
+        text = open(os.path.splitext(pro)[0] + ".kicad_pcb", encoding="utf-8").read()
+    except OSError:
+        text = ""
+    parts = {}
+    for r, st in zip(refs, js["steps"]):
+        j = st["result"]
+        parts[r] = make_part(j, K, fab_box(text, r, j["rotation"]) if j["fpid"].startswith("RF_Module:") else None)
+    return parts
+
+
+def main(a):
+    try:
+        path, o = parse(a)
+        pro = project(path)
+        K = {**EXTRA, **layout.load_cfg(os.path.dirname(pro))}
+    except ValueError as ex:
+        die("실행 못 함: %s" % ex)
+    if not shutil.which("kce"):
+        die("실행 못 함: kce 를 찾지 못함(PATH)")
+    try:
+        parts = load_parts(pro, K)
+    except (RuntimeError, subprocess.TimeoutExpired) as ex:
+        die("실행 못 함: %s" % ex)
+    B = (o["at"][0], o["at"][1], o["at"][0] + o["size"][0], o["at"][1] + o["size"][1])
+    bad = sorted(set(o["edge"]) - set(parts))
+    if bad:
+        die("실행 못 함: --edge 참조 문자가 보드에 없음: %s" % ", ".join(bad))
+    plan = make_plan(parts, B, o["holes"], o["edge"], K)
+    pj = os.path.join(os.path.dirname(pro), "place.json")
+    save = lambda steps: open(pj, "w", encoding="utf-8").write(json.dumps({"version": 1, "steps": [{"args": s} for s in steps]}, indent=1))
+    save(plan["steps"])
+    print("\n".join(plan["lines"]))
+    todo, rc = list(plan["todo"]), 1 if plan["fail"] else 0
+    if o["dry"]:
+        print("--dry-run: %s 만 저장, 보드는 그대로" % pj)
+        if plan["rest"]:
+            todo.append("앵커 없는 부품 %s: 적용 뒤 kce pcb place grid --only-unplaced --refs ... 와 pcb legalize --refs ..." % ", ".join(plan["rest"]))
+    else:
+        r, js, msg = kce(pro, "run", pj)
+        if r:
+            die("실행 못 함: kce run 실패: %s" % msg)
+        print("6) 적용 완료: %s (명령 %d개)" % (pj, len(plan["steps"])))
+        if plan["rest"]:  # 앵커 없는 부품은 남은 빈 곳에 채우고 겹침 해소
+            refs = ",".join(plan["rest"])
+            ok = True
+            for cmd in (["pcb", "place", "grid", "--only-unplaced", "--refs", refs], ["pcb", "legalize", "--refs", refs]):
+                r, js, msg = kce(pro, *cmd)
+                if r:
+                    todo.append("%s 실패(%s): %s" % (" ".join(cmd[:3]), refs, msg))
+                    ok, rc = False, 1
+                    break
+            if ok:
+                save(plan["steps"] + [["pcb", "place", "grid", "--only-unplaced", "--refs", refs], ["pcb", "legalize", "--refs", refs]])
+            print("   앵커 없는 부품 %s: place grid + legalize %s" % (refs, "완료" if ok else "실패"))
+        r, js, msg = kce(pro, "pcb", "score")
+        if not r and isinstance(js, dict):
+            print("   배치 확인: 겹침 %d건, 외곽 밖 %d건, HPWL %.1f" % (js["courtyard_overlaps"]["count"], js["outside_outline"]["count"], js["hpwl"]["total"]))
+    print("남은 일:" if todo else "남은 일: 없음")
+    for t in todo:
+        print("  - " + t)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+        sys.exit(0)
+    if len(sys.argv) < 2:
+        die(open(__file__, encoding="utf-8").read().split("\nimport")[0])
+    main(sys.argv[1:])

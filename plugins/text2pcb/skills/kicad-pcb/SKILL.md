@@ -35,6 +35,7 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | Silkscreen text, shapes | `kce pcb text`, `kce pcb graphic`, delete with `drawings` → `delete-item` |
 | Footprint attributes, 3D models | `kce pcb set-attr`, `kce pcb model set`, check with `kce pcb models --missing` |
 | Schematic fields, values, footprints | `kce sch set-field/set-value/set-footprint` |
+| Draft placement (outline, holes, edge parts, decoupling) | `python scripts/place.py $P --size W,H` |
 | Many tracks/vias | `scripts/route.py plan.json` (45° check) |
 | Open-board edits (delete vias/zones, reference text, flip) | `scripts/kp.py` |
 | BOM, Gerber, `sch verify`, `pcb score` | kce (`kicad-cli-extended` skill) |

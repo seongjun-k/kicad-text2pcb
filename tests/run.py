@@ -185,6 +185,18 @@ def t_layout():
     check(rc in (0, 1), "종료 코드 %d (0 또는 1 기대): %s" % (rc, tail(out, err)))
 
 
+def t_place():
+    pro = project()
+    rc, out, err = py(SCRIPTS / "place.py", pro, "--size", "120,90", "--dry-run")
+    check(rc in (0, 1), "종료 코드 %d (0 또는 1 기대): %s" % (rc, tail(out, err)))
+    f = pro.parent / "place.json"
+    check(f.is_file(), "place.json 없음")
+    steps = [s["args"] for s in json.loads(f.read_text(encoding="utf-8"))["steps"]]
+    n = len(kce(pro, "pcb", "footprints"))
+    check(steps[0][:3] == ["pcb", "outline", "rect"], "첫 단계가 외곽이 아님: %s" % steps[0])
+    check(sum(1 for s in steps if s[1] == "move") >= n - 1, "이동 단계 %d개, 풋프린트 %d개" % (sum(1 for s in steps if s[1] == "move"), n))
+
+
 # 7. order.py 결과 폴더는 한 번만 만들어 bom_xlsx 항목이 씀. 만들지 못하면 order 항목이 실패로 잡히므로 bom_xlsx 는 건너뜀
 def order_dir():
     if "order" not in CACHE:
@@ -237,7 +249,7 @@ K, KCE = ("kicad",), ("kicad", "kce")
 XL, REN = ("openpyxl",), ("pypdfium2", "PIL")
 CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN, t_doctor), ("통합 drc.py", KCE, t_drc),
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
-         ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
+         ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
          ("통합 render.py", K + REN, t_render)]
 
 
