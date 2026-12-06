@@ -101,5 +101,5 @@ Load the `kicad-pcb` skill and follow its `references/new-board.md` procedure to
 - Order prep (JLC assembly): `python order.py <name>` → gerber zip, BOM csv, CPL csv in `order-jlcpcb/`. Upload order: gerber zip (quote page) → BOM → CPL (assembly step). Upload, quote check, and payment are done by the user.
 - Human-readable BOM·quote: commands in the BOM·quote entry of kicad-pcb `references/tools.md` (csv at `<name>/order-jlcpcb/<board>-bom.csv`, output `<name>/<board>_BOM.xlsx`). Stock·price are reference values and the board price is a cell the user fills in.
 - Pin map: `python pins.py <name>` → `pins.md`. Hand this file as is when writing firmware.
-- Report: generated files (fab folder, order folder, BOM xlsx, pins.md included), the gate.py verdict and numbers, warnings left and their reasons, key AI-decided items, key parts (LCSC numbers), remaining problems. Short.
+- Report: generated files (fab folder, order folder, BOM xlsx, pins.md included), the gate.py verdict and numbers, warnings left and their reasons, key AI-decided items, key parts (LCSC numbers), remaining problems. Short. Write it in the language of the user's request (a Korean request gets a Korean report), even though these skill files are in English.
 - Update the part card's "실사용 메모" (date·project·what was learned) and "사용 프로젝트", and fill the `INDEX.md` description if empty.
