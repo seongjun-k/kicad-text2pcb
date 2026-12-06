@@ -43,14 +43,14 @@ Required:
 1. KiCad 10 (if not in the default location, set `KICAD10_BIN` to the folder with the executables)
 2. Python 3.10+, `pip install pypdfium2 pillow openpyxl` (on Linux and Mac, read `python` in the docs as `python3` if there is no `python` command)
 3. git
-4. kce: `pip install git+https://github.com/Hybirdss/kicad-cli-extended` → `kce skill install --target claude` (`--target codex` for Codex). Check: `kce --json info doctor`
+4. kce: `pip install git+https://github.com/Hybirdss/kicad-cli-extended` → `kce skill install --target claude` (`--target codex` for Codex). The kce skill is installed for your whole user account (`~/.claude/skills`), not per project. Check: `kce --json info doctor`
 5. kicad-happy for the pre-order review: `git clone https://github.com/aklofas/kicad-happy ~/kicad-happy` (set `KICAD_HAPPY_DIR` for another location)
 
-You do not have to do 2, 4 and 5 yourself. After installing the plugin, tell the agent "check the setup" ("설치 점검해줘"). It checks the KiCad path, required tools and a demo board DRC, and installs everything missing (`doctor.py --install`). The same check also runs first when you make your first board.
+You do not have to do 2, 4 and 5 yourself. After installing the plugin, tell the agent "check the setup" ("설치 점검해줘"). It checks the KiCad path, required tools and a demo board DRC, and installs everything missing (`doctor.py --install`). The same check also runs first when you make your first board. In a non-interactive run such as `claude -p` no approval prompt appears, so nothing gets installed. In that case run the check in an interactive session, or run `skills/kicad-pcb/scripts/doctor.py --install` from the plugin folder yourself.
 
 Optional:
 - Running inside an [Orca](https://github.com/stablyai/orca) terminal adds DigiKey, JLCPCB and Octopart web search. It works without Orca, using only the KiCad library search and the unofficial JLC API.
-- To edit a board that is open in KiCad: turn on the IPC API server in KiCad `Preferences > Plugins`, and `pip install kicad-python`
+- To let the agent edit a board that is open in a KiCad window (not needed for making a new board): this needs KiCad's IPC API server and `kicad-python`. The setup check (`doctor.py --install`) turns on the server and installs the package when KiCad is closed. If KiCad is running, turn it on in `Preferences > Plugins` yourself.
 
 ### 2-A. Install in Claude Code
 

@@ -14,6 +14,7 @@ PASS, FAIL, NOCOV, SKIP = "PASS", "FAIL", "NO_COVERAGE", "SKIPPED"
 ITEMS_MAX = 20     # [개] gate.json 에 적는 위반 항목 수 상한
 Z_FRAC_MIN = 0.8   # 팬아웃을 뺀 차동쌍 길이 중 목표 임피던스 안이어야 하는 비율
 SCREEN_MAX = 26    # [줄] 화면 상한
+MODEL_FIX = "라이브러리에 STEP 이 없으면 다른 풋프린트, 또는 KiCad demos 폴더의 같은 이름 STEP 을 프로젝트 3d/ 로 복사 후 kce pcb model set"
 RUN_TIMEOUT = 300  # [s] 외부 명령 하나의 제한 시간 (임의 값, 큰 보드에서 확인 후 조정 필요)
 
 
@@ -160,7 +161,7 @@ def check_models(pro, nfp):
         m = kce(pro, "pcb", "models", "--missing")
     except RuntimeError as e:
         return res("3D 모델", SKIP, reason=str(e))
-    return judge("3D 모델", nfp, m["models"], m["missing"], "",
+    return judge("3D 모델", nfp, m["models"], m["missing"], MODEL_FIX if m["missing"] else "",
                  ["%s %s" % (x["reference"], x["file"].rsplit("/", 1)[-1]) for x in m["missing_models"]])
 
 
@@ -282,7 +283,7 @@ def run_all(pro):
             out = judge("외곽 밖", nfp, nfp, len(real), "코트야드만 나간 %d개 제외" % (len(out["items"]) - len(real)), real)
         md = check_models(pro, nfp)
         if g is not None and g.get("nomodel") and md["status"] != SKIP:  # kce 는 모델 파일이 없는 것만 봄. 모델 항목 자체가 없는 실장 부품을 더함
-            md = judge("3D 모델", nfp, md["checked"] + len(g["nomodel"]), md["violations"] + len(g["nomodel"]), "",
+            md = judge("3D 모델", nfp, md["checked"] + len(g["nomodel"]), md["violations"] + len(g["nomodel"]), MODEL_FIX,
                        md["items"] + ["%s 모델 항목 없음" % r for r in g["nomodel"]])
         checks += [ov, out, md]
     else:

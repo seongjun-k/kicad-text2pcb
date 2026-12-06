@@ -4,12 +4,14 @@
 #   옵션 없이 실행하면 설치하지 않고 설치 명령만 보여 준다
 #   DRC 상세는 임시 폴더의 text2pcb_doctor_drc.txt 에 저장
 #   종료 코드: 0 필수 도구 모두 있고 DRC 실행됨, 1 필수 도구 없음·DRC 실행 실패
-import sys, os, re, shutil, platform, subprocess, tempfile, importlib.util
+import sys, os, re, json, shutil, platform, subprocess, tempfile, importlib.util
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kpaths, review
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "kicad-restart"))
+import restart
 
 KCE_FIX_BELOW = (10, 0, 7)  # (임의 값, kce 문서가 측정한 버전일 뿐 근거 없음 — 풋프린트 교체 시험 후 조정 필요)
 PIP = [sys.executable, "-m", "pip", "install"]
@@ -38,6 +40,32 @@ def demo_board(demos):
     return min(boards, key=lambda b: b.stat().st_size) if boards else None
 
 
+# 3-1. KiCad 사용자 설정 폴더(전역 라이브러리 표 위치). KiCad 를 처음 실행할 때 share/kicad/template 의 표가 여기 생김
+def config_dir():
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Preferences"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "kicad" / "10.0"  # shortcut: KICAD_CONFIG_HOME 으로 옮긴 설정 폴더는 보지 않음, 그런 사용자가 나오면 추가
+
+
+# 3-2. kicad_common.json 의 IPC API 서버 설정: True 켜짐 / False 꺼짐 / None 파일 없음·읽기 실패
+def api_enabled(path):
+    try:
+        return bool(json.load(open(path, encoding="utf-8")).get("api", {}).get("enable_server"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+# 3-3. IPC API 서버를 켜는 함수. KiCad 가 꺼져 있을 때만 부름(실행 중이면 종료 때 설정 파일을 다시 써서 덮을 수 있음)
+def enable_api(path):
+    d = json.load(open(path, encoding="utf-8"))
+    d.setdefault("api", {})["enable_server"] = True
+    Path(path).write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 # 4. 점검 한 줄을 출력하는 함수
 def row(ok, name, detail=""):
     print(f"  [{'OK' if ok else '--'}] {name:14} {detail}")
@@ -45,7 +73,7 @@ def row(ok, name, detail=""):
 
 
 def main(install=False):
-    missing, extra, notes = [], [], []  # 필수 설치 명령(인자 목록), 선택 설치 명령, 직접 설치할 수 없는 것의 안내
+    missing, extra, notes, tables = [], [], [], []  # 필수 설치 명령(인자 목록), 선택 설치 명령, 직접 설치할 수 없는 것의 안내, 복사할 라이브러리 표 (원본, 대상)
     print(f"OS: {platform.system()} {platform.release()} {platform.machine()} | Python {platform.python_version()}")
 
     print("\nKiCad")
@@ -58,6 +86,10 @@ def main(install=False):
         row(bool(p), k, f"{p} ({why})" if p else f"없음 ({why})")
     if kv and ver(kv) < KCE_FIX_BELOW:
         print(f"  경고: KiCad {kv} — `kce pcb update` 풋프린트 교체가 실패할 수 있음(10.0.1에서 확인)")
+    cfg, (dm, _) = config_dir(), kpaths.locate("demos")
+    for t in ("sym-lib-table", "fp-lib-table"):
+        if not row((cfg / t).is_file(), t, str(cfg / t) if (cfg / t).is_file() else f"없음 ({cfg}) — KiCad 를 한 번도 실행하지 않은 PC, ERC 가 라이브러리 오류를 냄"):
+            tables.append((Path(dm).parent / "template" / t if dm else None, cfg / t))
 
     print("\n필수")
     ke = first_line(["kce", "--version"]) if shutil.which("kce") else None
@@ -74,6 +106,11 @@ def main(install=False):
     print("\n선택")
     if not row(bool(importlib.util.find_spec("kipy")), "kicad-python", "" if importlib.util.find_spec("kipy") else "없음 (열린 보드 IPC 용)"):
         extra.append(PIP + ["kicad-python"])
+    api = config_dir() / "kicad_common.json"
+    on = api_enabled(api)
+    apifix = None
+    if not row(bool(on), "IPC API 서버", "켜짐" if on else "꺼짐 (열린 보드 편집용, KiCad 환경설정 > 플러그인)" if on is False else "설정 파일 없음 — KiCad 를 한 번 실행한 뒤 다시 점검"):
+        apifix = api if on is False else None
     ee = shutil.which("easyeda2kicad")
     if not row(bool(ee), "easyeda2kicad", ee or "없음 (라이브러리에 없는 부품용)"):
         extra.append(PIP + ["easyeda2kicad"])
@@ -97,8 +134,19 @@ def main(install=False):
 
     for n in notes:
         print("  안내: " + n)
-    if install and (missing or extra):
+    if install and (missing or extra or tables or apifix):
         print("\n설치")
+        for src, dst in tables:  # KiCad 첫 실행과 같은 결과. 참조형(Table) 표 대신 전체를 복사함(kce 라이브러리 검색이 참조형에서 빈 결과)
+            ok = bool(src and src.is_file())
+            if ok:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            row(ok, "copy", f"{dst.name} ← {src}" if ok else f"{dst.name} — KiCad template 폴더를 찾지 못함, KiCad 를 한 번 실행해 주세요")
+        if apifix:
+            busy = restart.running()
+            if not busy:
+                enable_api(apifix)
+            row(not busy, "IPC API 서버", "켬" if not busy else "KiCad 실행 중(%s) — 종료한 뒤 다시 --install, 또는 KiCad 환경설정 > 플러그인에서 켜기" % ", ".join(busy))
         for cmd in missing + extra:
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900)
@@ -109,11 +157,13 @@ def main(install=False):
         importlib.invalidate_caches()
         print("\n다시 점검")
         return main()
-    if missing or extra:
+    if missing or extra or tables:
         print("\n빠진 도구 설치 명령 (python doctor.py --install 이 모두 실행):")
+        for src, dst in tables:
+            print(f"  copy {src or '<KiCad share/kicad/template>/' + dst.name} {dst}")
         for m in missing + extra:
             print("  " + subprocess.list2cmdline(m))
-    return 1 if missing or not kv or not drc_ok else 0
+    return 1 if missing or tables or not kv or not drc_ok else 0
 
 
 def selftest():
@@ -128,6 +178,15 @@ def selftest():
                 (d / f"{n}.kicad_pro").write_text("")
         assert demo_board(t).name == "b.kicad_pcb"
         assert demo_board(Path(t) / "없음") is None
+    assert config_dir().parts[-2:] == ("kicad", "10.0")
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / "kicad_common.json"
+        assert api_enabled(p) is None
+        p.write_text('{"api": {"enable_server": false, "interpreter_path": "x"}, "a": 1}', encoding="utf-8")
+        assert api_enabled(p) is False
+        enable_api(p)
+        d = json.load(open(p, encoding="utf-8"))
+        assert api_enabled(p) is True and d["a"] == 1 and d["api"]["interpreter_path"] == "x"  # 다른 설정은 그대로
     print("doctor selftest 통과")
 
 

@@ -43,14 +43,14 @@ EDA를 처음 해 보는 분이나 바이브 코딩으로 무언가를 만들어
 1. KiCad 10 (기본 위치가 아니면 환경 변수 `KICAD10_BIN`에 실행 파일 폴더)
 2. Python 3.10+, `pip install pypdfium2 pillow openpyxl` (Linux·Mac에서 `python` 명령이 없으면 문서의 `python`을 `python3`으로 읽어 주세요)
 3. git
-4. kce: `pip install git+https://github.com/Hybirdss/kicad-cli-extended` → `kce skill install --target claude` (Codex면 `--target codex`). 확인: `kce --json info doctor`
+4. kce: `pip install git+https://github.com/Hybirdss/kicad-cli-extended` → `kce skill install --target claude` (Codex면 `--target codex`). kce 스킬은 프로젝트가 아니라 사용자 전체(`~/.claude/skills`)에 설치됩니다. 확인: `kce --json info doctor`
 5. 주문 전 검토용 kicad-happy: `git clone https://github.com/aklofas/kicad-happy ~/kicad-happy` (다른 위치면 환경 변수 `KICAD_HAPPY_DIR`)
 
-2·4·5번은 직접 하지 않아도 됩니다. 플러그인을 설치한 뒤 에이전트에게 "설치 점검해줘"라고 하면 KiCad 경로, 필수 도구, 데모 보드 DRC를 확인하고 빠진 것을 모두 설치합니다(`doctor.py --install`). 새 보드를 처음 만들 때도 같은 점검을 먼저 합니다.
+2·4·5번은 직접 하지 않아도 됩니다. 플러그인을 설치한 뒤 에이전트에게 "설치 점검해줘"라고 하면 KiCad 경로, 필수 도구, 데모 보드 DRC를 확인하고 빠진 것을 모두 설치합니다(`doctor.py --install`). 새 보드를 처음 만들 때도 같은 점검을 먼저 합니다. `claude -p` 같은 비대화형 실행에서는 명령 승인 창이 뜨지 않아 설치가 진행되지 않습니다. 그때는 대화형 세션에서 점검하거나, 플러그인 폴더의 `skills/kicad-pcb/scripts/doctor.py --install`을 직접 실행해 주세요.
 
 선택:
 - [Orca](https://github.com/stablyai/orca) 터미널에서 실행하면 DigiKey·JLCPCB·Octopart 웹 검색까지 됩니다. 없어도 동작하며, 그때는 KiCad 라이브러리 검색과 JLC 비공식 API를 씁니다.
-- KiCad에 열어 둔 보드를 직접 편집할 때: KiCad `환경설정 > 플러그인`에서 IPC API 서버 켜기, `pip install kicad-python`
+- KiCad 창에 띄워 둔 보드를 에이전트가 바로 고치게 할 때(새 보드 만들기에는 필요 없음): KiCad의 IPC API 서버와 `kicad-python`이 필요합니다. 설치 점검(`doctor.py --install`)이 KiCad가 꺼져 있으면 둘 다 켜고 설치합니다. KiCad가 켜져 있으면 `환경설정 > 플러그인`에서 직접 켜 주세요.
 
 ### 2-A. Claude Code에 설치
 
