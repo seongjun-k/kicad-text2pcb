@@ -25,6 +25,8 @@ def clause(prepreg, core, er, core_er, cu, inner_cu):
 
 # 2. 보드 글에 스택업을 넣거나 바꾸는 함수. 반환 (새 글, 전체 두께 mm)
 def apply(text, prepreg, core, er, core_er, cu, inner_cu):
+    crlf = "\r\n" in text  # Windows 에서 만든 보드는 CRLF. 정규식은 \n 기준이라 바꿨다가 되돌림
+    text = text.replace("\r\n", "\n")
     n = len(re.findall(r'^\s*\(\d+ "[^"]+" (?:signal|power|mixed|jumper)', text, re.M))
     if n != 4:
         raise ValueError("구리 %d층 보드 (4층만 지원, 먼저 kce pcb set-layers 4)" % n)
@@ -37,7 +39,8 @@ def apply(text, prepreg, core, er, core_er, cu, inner_cu):
         if not m:
             raise ValueError("(setup 절 없음")
         text = text[:m.end()] + "\t\t" + new + "\n" + text[m.end():]
-    return re.sub(r"(\(general\s*\(thickness )[\d.]+", lambda g: g.group(1) + "%g" % round(total, 4), text, count=1), total
+    text = re.sub(r"(\(general\s*\(thickness )[\d.]+", lambda g: g.group(1) + "%g" % round(total, 4), text, count=1)
+    return (text.replace("\n", "\r\n") if crlf else text), total
 
 
 def selftest():
@@ -49,6 +52,8 @@ def selftest():
     assert abs(total - 1.5888) < 1e-6 and "(thickness 1.5888)" in t and "(pad_to_mask_clearance 0)" in t
     t2, _ = apply(t, 0.2104, 1.065, 4.4, 4.6, 0.035, 0.0175)  # 다시 실행하면 바꿔 씀
     assert t2.count("(stackup") == 1 and boardcheck.outer_stack(t2)["F.Cu"] == (0.2104, 0.035, 4.4)
+    t3, _ = apply(base.replace("\n", "\r\n"), 0.0994, 1.265, 4.1, 4.6, 0.035, 0.0175)  # CRLF 보드
+    assert "(stackup" in t3 and "\r\n" in t3 and "\n" not in t3.replace("\r\n", "")
     try:
         apply(base.replace('\t\t(4 "In1.Cu" signal)\n\t\t(6 "In2.Cu" signal)\n', ""), 0.1, 1.2, 4.4, 4.6, 0.035, 0.0175)
         assert False
