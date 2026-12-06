@@ -43,7 +43,7 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | DRC only | `scripts/drc.py board` |
 | Placement/silk check, auto reference-text placement | `scripts/layout.py check/silk` (`$KPY`) |
 | Electrical/manufacturing review | `scripts/review.py <board folder>` |
-| Pad coordinates | `scripts/pads.py REF...` (never estimate) |
+| Pad coordinates | board open in KiCad: `scripts/pads.py REF...` (plain `python`, IPC); board file (new-board flow): `kce --json -p $P pcb footprint REF` (never estimate) |
 | Viewing | `scripts/render.py board out.png` (plain `python`, not `$KPY`: it needs pypdfium2), schematic with `kicad-cli sch export pdf` |
 | Schematic cleanup drawing | `scripts/schstyle.py $P intent.json sch-style.json` |
 | Parts, datasheets, stock, cards | `scripts/parts.py` |
