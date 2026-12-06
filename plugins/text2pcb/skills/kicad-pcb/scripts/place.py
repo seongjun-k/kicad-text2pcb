@@ -380,8 +380,8 @@ def make_plan(parts, B, n_holes, forced, K):
             fail.append(r)
             todo.append("%s: RF 모듈을 %s 변에 놓을 자리가 없음" % (r, SIDE_KO[s]))
     has_rf = rf_side == "top"
-    walls = [o for pz in placed.values() for o in pz["obst"]]  # 구멍은 안테나 금지영역(과 RF 몸체)에서 지름 절반 + 여유만큼 떨어뜨림
-    pts = [hole_clear(pt, B, K["hole_keep_mm"], walls, K["hole_drill_mm"] / 2 + 2 * gap) for pt in pts]
+    walls = [o for pz in placed.values() for o in pz["obst"]]  # 구멍은 안테나 금지영역(과 RF 몸체)에서 떨어뜨림
+    pts = [hole_clear(pt, B, K["hole_keep_mm"], walls, K["hole_keep_mm"]) for pt in pts]  # 구멍 코트야드(M3 반지름 약 3.45)가 금지영역에 닿지 않게 와셔 반지름만큼
     holes = pts + holes[len(pts):]
     free = ("H%d" % n for n in range(1, 1000) if "H%d" % n not in parts)
     for i, (hx, hy) in enumerate(pts):
@@ -709,7 +709,13 @@ def main(a):
             print("   앵커 없는 부품 %s: place grid + legalize %s" % (refs, "완료" if ok else "실패"))
         r, js, msg = kce(pro, "pcb", "score")
         if not r and isinstance(js, dict):
-            print("   배치 확인: 겹침 %d건, 외곽 밖 %d건, HPWL %.1f" % (js["courtyard_overlaps"]["count"], js["outside_outline"]["count"], js["hpwl"]["total"]))
+            ov = ["%s-%s" % (p["a"], p["b"]) for p in js["courtyard_overlaps"]["pairs"]]
+            out = [f["reference"] for f in js["outside_outline"]["footprints"]]
+            rf = [r for r in out if parts.get(r, {}).get("rf")]  # 안테나 금지영역이 든 코트야드만 나감, gate 는 세지 않음
+            print("   배치 확인: 겹침 %d건%s, 외곽 밖 %d건%s, HPWL %.1f" % (
+                len(ov), " (%s)" % ", ".join(ov) if ov else "", len(out) - len(rf), " (%s)" % ", ".join(r for r in out if r not in rf) if len(out) > len(rf) else "", js["hpwl"]["total"]))
+            if rf:
+                print("   %s: 코트야드(안테나 금지영역 포함)가 외곽 밖으로 나간 것은 정상, gate 도 위반으로 세지 않음" % ", ".join(rf))
     print("남은 일:" if todo else "남은 일: 없음")
     for t in todo:
         print("  - " + t)
