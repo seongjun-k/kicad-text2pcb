@@ -16,6 +16,7 @@ import restart
 KCE_FIX_BELOW = (10, 0, 7)  # (임의 값, kce 문서가 측정한 버전일 뿐 근거 없음 — 풋프린트 교체 시험 후 조정 필요)
 PIP = [sys.executable, "-m", "pip", "install"]
 HAPPY = ["git", "clone", "https://github.com/aklofas/kicad-happy", str(Path.home() / "kicad-happy")]
+LIBTABLE = ["kce", "lib", "init-global-tables"]  # KiCad 첫 실행과 같은 결과(기본 표를 통째로 복사, design-block 표 포함)
 OUT = Path(tempfile.gettempdir()) / "text2pcb_doctor_drc.txt"
 
 
@@ -73,7 +74,7 @@ def row(ok, name, detail=""):
 
 
 def main(install=False):
-    missing, extra, notes, tables = [], [], [], []  # 필수 설치 명령(인자 목록), 선택 설치 명령, 직접 설치할 수 없는 것의 안내, 복사할 라이브러리 표 (원본, 대상)
+    missing, extra, notes, tables = [], [], [], []  # 필수 설치 명령(인자 목록), 선택 설치 명령, 직접 설치할 수 없는 것의 안내, 없는 라이브러리 표 이름
     print(f"OS: {platform.system()} {platform.release()} {platform.machine()} | Python {platform.python_version()}")
 
     print("\nKiCad")
@@ -86,10 +87,10 @@ def main(install=False):
         row(bool(p), k, f"{p} ({why})" if p else f"없음 ({why})")
     if kv and ver(kv) < KCE_FIX_BELOW:
         print(f"  경고: KiCad {kv} — `kce pcb update` 풋프린트 교체가 실패할 수 있음(10.0.1에서 확인)")
-    cfg, (dm, _) = config_dir(), kpaths.locate("demos")
+    cfg = config_dir()
     for t in ("sym-lib-table", "fp-lib-table"):
         if not row((cfg / t).is_file(), t, str(cfg / t) if (cfg / t).is_file() else f"없음 ({cfg}) — KiCad 를 한 번도 실행하지 않은 PC, ERC 가 라이브러리 오류를 냄"):
-            tables.append((Path(dm).parent / "template" / t if dm else None, cfg / t))
+            tables.append(t)
 
     print("\n필수")
     ke = first_line(["kce", "--version"]) if shutil.which("kce") else None
@@ -136,32 +137,24 @@ def main(install=False):
         print("  안내: " + n)
     if install and (missing or extra or tables or apifix):
         print("\n설치")
-        for src, dst in tables:  # KiCad 첫 실행과 같은 결과. 참조형(Table) 표 대신 전체를 복사함(kce 라이브러리 검색이 참조형에서 빈 결과)
-            ok = bool(src and src.is_file())
-            if ok:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
-            row(ok, "copy", f"{dst.name} ← {src}" if ok else f"{dst.name} — KiCad template 폴더를 찾지 못함, KiCad 를 한 번 실행해 주세요")
         if apifix:
             busy = restart.running()
             if not busy:
                 enable_api(apifix)
             row(not busy, "IPC API 서버", "켬" if not busy else "KiCad 실행 중(%s) — 종료한 뒤 다시 --install, 또는 KiCad 환경설정 > 플러그인에서 켜기" % ", ".join(busy))
-        for cmd in missing + extra:
+        for cmd in missing + extra + ([LIBTABLE] if tables else []):  # 표 설치는 pip 로 kce 를 설치한 뒤라 맨 끝
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900)
                 why = "" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["출력 없음"])[-1][:120]
             except (OSError, subprocess.TimeoutExpired) as e:
                 r, why = None, str(e)[:120]
-            row(r is not None and r.returncode == 0, "git" if cmd is HAPPY else "pip", cmd[-1] + (" — " + why if why else ""))
+            row(r is not None and r.returncode == 0, "git" if cmd is HAPPY else "kce" if cmd is LIBTABLE else "pip", cmd[-1] + (" — " + why if why else ""))
         importlib.invalidate_caches()
         print("\n다시 점검")
         return main()
     if missing or extra or tables:
         print("\n빠진 도구 설치 명령 (python doctor.py --install 이 모두 실행):")
-        for src, dst in tables:
-            print(f"  copy {src or '<KiCad share/kicad/template>/' + dst.name} {dst}")
-        for m in missing + extra:
+        for m in missing + extra + ([LIBTABLE] if tables else []):
             print("  " + subprocess.list2cmdline(m))
     return 1 if missing or tables or not kv or not drc_ok else 0
 
