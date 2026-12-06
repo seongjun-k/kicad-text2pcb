@@ -22,6 +22,7 @@ Format of `kce --json info schema netlist-intent`:
 
 ## 2. Schematic tidying = sch-style.json + `schstyle.py` (intent.json is the net authority, style only sets appearance)
 `python scripts/schstyle.py $P $P/intent.json $P/sch-style.json` → redraws from an empty schematic and runs `sch verify` (full intent); exit code 1 unless match and ERC 0. If verify mismatches, it redraws once with kce's per-step net-merge check on, so a `kce run 실패` message names the step that merged nets. Format: first-line comment of the script; example: `scripts/sch-style.example.json` (ESP32-C3 temperature/humidity board).
+Write each symbol's coordinates once, as `at` (plus `angle`) in intent.json. `place` in the style is optional: it overrides `at` only for the refs it lists, so use it for the few parts you move while tidying, not as a second full coordinate list.
 
 **Schematic rules** (user-confirmed, 2026-12-05):
 - Split an area per block (power input / regulator / MCU / sensor / connector·UI) and add a block title (size 2.0) with `texts`. Signals left→right, higher voltage on top, GND at the bottom.
