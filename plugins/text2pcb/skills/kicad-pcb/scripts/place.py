@@ -383,8 +383,15 @@ def make_plan(parts, B, n_holes, forced, K):
     walls = [o for pz in placed.values() for o in pz["obst"]]  # 구멍은 안테나 금지영역(과 RF 몸체)에서 지름 절반 + 여유만큼 떨어뜨림
     pts = [hole_clear(pt, B, K["hole_keep_mm"], walls, K["hole_drill_mm"] / 2 + 2 * gap) for pt in pts]
     holes = pts + holes[len(pts):]
+    free = ("H%d" % n for n in range(1, 1000) if "H%d" % n not in parts)
     for i, (hx, hy) in enumerate(pts):
-        steps.append(["pcb", "move", old[i], "--at", "%s,%s" % (num(hx), num(hy))] if i < len(old) else ["pcb", "hole", "--at", "%s,%s" % (num(hx), num(hy)), "--drill", num(K["hole_drill_mm"])])
+        xy = "%s,%s" % (num(hx), num(hy))
+        if i < len(old):
+            steps.append(["pcb", "move", old[i], "--at", xy])
+        elif K["hole_drill_mm"] == 3.2:  # M3 는 라이브러리 풋프린트(라이브러리 링크 유지). kce pcb hole 은 링크 없는 보드 전용 풋프린트를 만듦
+            steps.append(["pcb", "add-footprint", "MountingHole:MountingHole_3.2mm_M3", "--ref", next(free), "--at", xy])
+        else:
+            steps.append(["pcb", "hole", "--at", xy, "--drill", num(K["hole_drill_mm"])])
 
     lines.append("1) 외곽 %gx%g (%g,%g 시작), 장착 구멍 %d개%s" % (B[2] - B[0], B[3] - B[1], B[0], B[1], n_holes, (": " + " ".join("(%g,%g)" % p for p in pts)) if pts else ""))
 
@@ -551,7 +558,7 @@ def selftest():
     plan = make_plan(parts, B, 4, {}, K)
     pl = plan["placed"]
     assert not plan["fail"] and not plan["rest"] and set(pl) == {"U1", "U2", "U3", "J1", "J3", "SW1", "C1", "C2", "C3", "R1", "R2"}, plan["todo"]
-    assert plan["steps"][0][:3] == ["pcb", "outline", "rect"] and sum(1 for s in plan["steps"] if s[1] == "move" and s[2] == "H1") == 1 and sum(1 for s in plan["steps"] if s[1] == "hole") == 3
+    assert plan["steps"][0][:3] == ["pcb", "outline", "rect"] and sum(1 for s in plan["steps"] if s[1] == "move" and s[2] == "H1") == 1 and [s[4] for s in plan["steps"] if s[1] == "add-footprint"] == ["H2", "H3", "H4"]
     refs = sorted(pl)
     for i, a in enumerate(refs):
         for r in refs[i + 1:]:
@@ -559,6 +566,10 @@ def selftest():
     for r, z in pl.items():
         assert inside(z["solid"], B) and all(dist(z["solid"], hx, hy) >= K["hole_keep_mm"] for hx, hy in hole_pts(B, 4, 3.5)), r
     assert pl["J1"]["court"][3] <= 145 and 145 - pl["J1"]["court"][3] < K["edge_gap_mm"] and pl["U1"]["solid"][1] >= 100 and pl["U1"]["rot"] == 0
+    # 10) 인자: --edge 를 여러 번 주든 한 번에 여러 값을 주든 같음
+    e = {"J1": "bottom", "J2": "right", "SW1": "left"}
+    assert parse(["p", "--size", "50,40", "--edge", "J1=bottom", "--edge", "J2=right", "--edge", "SW1=left", "--holes", "2"])[1]["edge"] == e
+    assert parse(["p", "--edge", "J1=bottom", "J2=right", "SW1=left", "--size", "50,40"])[1]["edge"] == e
     print("selftest 통과")
 
 
@@ -596,6 +607,7 @@ def parse(a):  # (프로젝트 경로, 옵션 dict). 사용법 오류는 ValueEr
                         raise ValueError("--edge 는 REF=bottom|top|left|right 형식: %s" % a[i + 1])
                     o["edge"][ref] = s
                     i += 1
+                i -= 1  # 아래 공통 i += 1 이 값 하나를 건너뛰지 않게(--edge 를 여러 번 줄 때)
             elif t == "--holes":
                 if v not in ("0", "2", "4"):
                     raise ValueError("--holes 는 0, 2, 4 중 하나: %s" % v)
