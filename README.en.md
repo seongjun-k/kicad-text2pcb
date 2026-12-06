@@ -13,8 +13,8 @@ From one request such as "make an ESP32-C3 temperature/humidity logger", the age
 
 - **Not verified on real hardware**: no board made with this harness has been fabricated and tested yet. Before ordering, a person should review the schematic and the "to check" items in the final report.
 - **Claude Code**: tested end to end on an ESP32 board (ERC/DRC 0, fab files generated). About 40 minutes and about $10 of usage per board.
-- **Codex**: the manifest and skills are included, and only plugin installation (marketplace add and install) was checked. **Making a board with Codex has not been tested, and the author has no plan to test it.** If you try it, please report the result in an issue.
-- **Tested on Windows only**: KiCad path lookup and process control have per-OS code for Linux and Mac, but **they have never been run, and the author has no plan to test them.** Please report what breaks in an issue and it will be fixed.
+- **Codex**: the manifest and skills are included, and plugin installation (marketplace add and install) has been checked. Making a board with Codex has not been tried yet, and the author has no near-term plan to test it. If you try it, a short note in an issue would help a lot.
+- **Tested on Windows only**: there is per-OS code for KiCad path lookup and process control on Linux and Mac, but it has not been run yet, and the author has no near-term plan to test it. If something breaks, please open an issue and it will be fixed.
 
 ## What it does
 
@@ -137,7 +137,7 @@ Load the `kicad-pcb` skill before KiCad work; use the `kicad-restart` skill to r
 
 ## Contributing
 
-Issues and PRs are welcome. Rules are in [CONTRIBUTING.md](CONTRIBUTING.md). After changes, check with `claude plugin validate .`.
+Issues and PRs are very welcome. Bug reports and notes from real use help a lot. See [CONTRIBUTING.md](CONTRIBUTING.md) for details (written in Korean; issues in English are fine).
 
 ## License
 
