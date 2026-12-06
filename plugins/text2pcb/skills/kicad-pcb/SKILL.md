@@ -44,7 +44,7 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | Placement/silk check, auto reference-text placement | `scripts/layout.py check/silk` (`$KPY`) |
 | Electrical/manufacturing review | `scripts/review.py <board folder>` |
 | Pad coordinates | `scripts/pads.py REF...` (never estimate) |
-| Viewing | `scripts/render.py board out.png`, schematic with `kicad-cli sch export pdf` |
+| Viewing | `scripts/render.py board out.png` (plain `python`, not `$KPY`: it needs pypdfium2), schematic with `kicad-cli sch export pdf` |
 | Schematic cleanup drawing | `scripts/schstyle.py $P intent.json sch-style.json` |
 | Parts, datasheets, stock, cards | `scripts/parts.py` |
 | Install check, KiCad paths | `scripts/doctor.py`, `scripts/kpaths.py` (`setup` skill) |
