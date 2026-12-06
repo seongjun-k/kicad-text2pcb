@@ -1,0 +1,160 @@
+# kicad-text2pcb
+
+[![lang 한국어](https://img.shields.io/badge/lang-%ED%95%9C%EA%B5%AD%EC%96%B4-blue)](README.md) [![lang English](https://img.shields.io/badge/lang-English-red)](README.en.md)
+
+[![License MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE) ![KiCad 10](https://img.shields.io/badge/KiCad-10-314CB0?logo=kicad&logoColor=white) ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white) ![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white) ![tested on Windows](https://img.shields.io/badge/tested_on-Windows-0078D6)
+
+KiCad 10으로 PCB를 설계하는 AI 에이전트(Claude Code, Codex)용 플러그인입니다.
+"ESP32-C3 온습도 로거 만들어줘" 한 마디로 요구사항 정리 → 부품 선정 → 회로도 → 배치·배선 → 검사 → 제조 파일까지 에이전트가 끝까지 만듭니다.
+
+**언어**: 한국어와 영어를 지원합니다. 에이전트는 사용자가 쓴 언어로 묻고 보고합니다. 스킬 문서는 영어이고, 스크립트 출력은 한국어입니다(에이전트가 읽어 사용자 언어로 요약합니다).
+
+## 상태
+
+- **실물 미검증**: 이 하네스로 만든 보드를 실제로 제작해 동작을 확인한 적은 아직 없습니다. 주문 전에 회로도와 마지막 보고의 "확인할 것"을 사람이 직접 확인해 주세요.
+- **Claude Code**: ESP32 보드로 처음부터 끝까지 시험했습니다(ERC/DRC 0, 제조 파일 생성). 보드 하나에 약 40분, 사용량은 약 $10입니다.
+- **Codex**: 쓸 수 있게 매니페스트와 스킬을 넣어 두었고 플러그인 설치(마켓플레이스 등록·설치)까지만 확인했습니다. **Codex로 보드를 만들어 보는 시험은 하지 않았고, 작성자가 할 계획도 없습니다.** 써 보셨다면 이슈로 결과를 알려 주세요.
+- **Windows에서만 시험했습니다**: Linux·Mac은 돌아가도록 KiCad 경로 탐색과 프로세스 제어 코드를 OS별로 넣어 두었지만 **실행해 본 적이 없고, 작성자가 시험할 계획도 없습니다.** 안 되는 곳은 이슈로 알려 주시면 고치겠습니다.
+
+## 무엇을 하나
+
+```
+요청 한 줄
+ └ 요구사항 정리 (design-spec.md, 모르는 항목은 AI가 정하고 근거를 적음)
+ └ 부품 선정: KiCad 라이브러리 → JLCPCB 재고·Basic 여부 → 데이터시트 → 부품 카드(DB)
+ └ 회로도: intent.json → kce sch apply → 블록별로 정리해 그리기 → ERC 0
+ └ 배치: 커넥터·버튼은 가장자리, 디커플링 2mm 안, 장착 구멍 여유 → layout.py check
+ └ 배선: 45° 검사 후 일괄 삽입(route.py) → GND 존
+ └ 실크: 참조 문자 자동 배치, 버튼·커넥터 역할 표시
+ └ 검사: DRC 0, 미연결 0, 3D 모델, 주문 전 전기·제조 검토(review.py)
+ └ 제조 파일(JLCPCB 거버·BOM·CPL), 엑셀 BOM·견적, 핀 맵(pins.md)과 보고 (판정: 주문 가능 / 조건부 / 아직)
+```
+
+## 빠른 시작
+
+### 1. 준비물
+
+필수:
+1. KiCad 10 (기본 위치가 아니면 환경 변수 `KICAD10_BIN`에 실행 파일 폴더)
+2. Python 3.10+, `pip install pypdfium2 pillow openpyxl` (Linux·Mac에서 `python` 명령이 없으면 문서의 `python`을 `python3`으로 읽어 주세요)
+3. git
+4. kce: `pip install git+https://github.com/Hybirdss/kicad-cli-extended` → `kce skill install --target claude` (Codex면 `--target codex`). 확인: `kce --json info doctor`
+5. 주문 전 검토용 kicad-happy: `git clone https://github.com/aklofas/kicad-happy ~/kicad-happy` (다른 위치면 환경 변수 `KICAD_HAPPY_DIR`)
+
+2·4·5번은 직접 하지 않아도 됩니다. 플러그인을 설치한 뒤 에이전트에게 "설치 점검해줘"라고 하면 KiCad 경로, 필수 도구, 데모 보드 DRC를 확인하고 빠진 것을 모두 설치합니다(`doctor.py --install`). 새 보드를 처음 만들 때도 같은 점검을 먼저 합니다.
+
+선택:
+- [Orca](https://github.com/stablyai/orca) 터미널에서 실행하면 DigiKey·JLCPCB·Octopart 웹 검색까지 됩니다. 없어도 동작하며, 그때는 KiCad 라이브러리 검색과 JLC 비공식 API를 씁니다.
+- KiCad에 열어 둔 보드를 직접 편집할 때: KiCad `환경설정 > 플러그인`에서 IPC API 서버 켜기, `pip install kicad-python`
+
+### 2-A. Claude Code에 설치
+
+보드 작업용 폴더(작업 공간)를 만들고 그 안에만 설치합니다.
+
+```bash
+mkdir my-boards && cd my-boards && git init
+claude plugin marketplace add seongjun-k/kicad-text2pcb --scope project
+claude plugin install text2pcb@kicad-text2pcb --scope project
+```
+
+설정이 `.claude/settings.json`에 들어가므로 이 폴더를 git으로 공유하면 받는 사람도 같은 플러그인을 씁니다.
+
+### 2-B. Codex에 설치 (시험 전)
+
+```bash
+codex plugin marketplace add seongjun-k/kicad-text2pcb
+codex plugin add text2pcb@kicad-text2pcb
+```
+
+Codex 플러그인은 사용자 전체(`~/.codex`)에 설치됩니다.
+
+### 3. 보드 만들기
+
+작업 공간에서 에이전트를 열고 다음과 같이 입력합니다.
+
+```
+/text2pcb:new-board ESP32-C3 온습도 로거, USB-C 전원
+```
+
+Codex는 `new-board 스킬로 ESP32-C3 온습도 로거 만들어줘`처럼 요청합니다.
+
+- 짧은 설명이면 크기·층수·전원·부품 크기를 한 번 묻습니다(모두 "AI 결정"이 기본).
+- 아래처럼 아는 만큼 적으면 묻지 않고 바로 진행합니다. 빠진 항목은 AI가 정합니다.
+
+```
+/text2pcb:new-board
+용도: 방 온습도를 1분마다 재서 Wi-Fi로 전송
+주 IC: ESP32-C3 모듈, 센서 SHT40
+전원: USB-C 5V, 배터리 없음
+주변: 리셋·부트 버튼, 상태 LED, UART 디버그 헤더
+보드: 50x40mm 이하, 2층, M3 구멍 2개
+배치: USB-C 아래 변, 버튼 왼쪽 변, 센서는 모듈 열에서 멀리
+제조: JLCPCB 조립, 0603, Basic 부품 우선
+```
+
+- 시작하면 요구사항 요약을 한 번 보여 주고 기다리지 않고 진행합니다. 고칠 것이 있으면 그때 끊고 말해 주세요.
+- 결과: 작업 공간 아래 `<보드이름>/`에 KiCad 프로젝트, `design-spec.md`(요구사항과 AI 결정 근거), `fab/`(제조 파일), `review/`(검토 결과)가 생깁니다.
+
+## 구성
+
+| 스킬 | 하는 일 |
+|---|---|
+| `new-board` | 요청 한 줄에서 완성 보드까지 자율 진행. 회로 기본값·부품 선정·검토 체크리스트(`checklist.md`) 포함 |
+| `kicad-pcb` | KiCad 작업 규칙·도구 분담·새 보드 절차·함정. 아래 스크립트 |
+| `kicad-restart` | KiCad 저장·종료·재실행으로 IPC 연결 복구 |
+| `setup` | 설치 점검. KiCad 경로·필수 도구·데모 DRC를 확인하고 빠진 것을 모두 설치 |
+
+| 스크립트 (`kicad-pcb/scripts/`) | 하는 일 |
+|---|---|
+| `parts.py` | KiCad 라이브러리 검색, JLCPCB 재고·단가(키 없는 조회, 참고값), 데이터시트 받기, 쪽 찾기·글자 추출, 부품 카드 DB, BOM 조회 |
+| `schstyle.py` | intent.json을 블록별로 정리해 회로도 다시 그리기 |
+| `layout.py` | 배치·실크 규칙 검사, 참조 문자 자동 배치 |
+| `route.py` | 배선 계획(JSON)의 45°·간격 검사 후 트랙·비아 일괄 삽입, 넣은 뒤 넷별 미연결 확인 (열린 보드 또는 파일) |
+| `review.py` | kicad-happy 분석기로 주문 전 전기·제조 검토, 출고 판정 요약 |
+| `gate.py` | 출고 판정 한 명령: ERC·DRC·미연결·몸체 겹침·외곽 밖·3D 모델·배치·배선 각도·차동쌍 길이차·임피던스·핀-패드 번호. 검사하지 못한 구간은 "검사 없음"으로 표시 |
+| `impedance.py`, `boardcheck.py` | 차동쌍 선폭·간격 계산, 완성 보드의 배선 각도·차동쌍 길이차·임피던스 측정 |
+| `stackup.py` | 4층 보드 파일에 스택업(두께·유전율) 써넣기 |
+| `order.py`, `bom_xlsx.py`, `pins.py` | JLCPCB 주문 폴더(거버 zip·BOM·CPL), 엑셀 BOM·견적, 펌웨어용 핀 맵 |
+| `doctor.py`, `kpaths.py` | 설치 점검, KiCad 경로 탐색 |
+| `drc.py`, `pads.py`, `render.py`, `kp.py` | DRC 요약, 패드 좌표, 2D/3D 렌더, 열린 보드 편집 묶음 |
+
+### 부품 DB
+
+작업 공간의 `kicad-parts/`에 부품별 카드(핵심 사양, 핀, 레이아웃 권장, 데이터시트 쪽번호, 실사용 메모)가 쌓입니다. 다음 설계부터는 데이터시트 대신 카드를 읽어 시간과 토큰을 아낍니다. 작업 공간 저장소에 같이 커밋하면 동료와 공유됩니다. 데이터시트 PDF(`kicad-parts/datasheets/`)는 재배포하지 않도록 git에서 빼 주세요.
+
+### 기존 KiCad 프로젝트에서 쓰기
+
+그 프로젝트의 CLAUDE.md(또는 AGENTS.md)에 한 줄 넣습니다.
+
+```
+KiCad 작업 전 `kicad-pcb` 스킬을 먼저 로드하고, KiCad 재시작은 `kicad-restart` 스킬.
+```
+
+## 업데이트
+
+- Claude Code: `claude plugin marketplace update kicad-text2pcb` 후 세션 재시작
+- Codex: `codex plugin marketplace upgrade kicad-text2pcb`
+
+## 기여
+
+이슈와 PR을 환영합니다. 규칙은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있습니다. 고친 뒤 `claude plugin validate .`로 확인해 주세요.
+
+## 라이선스
+
+MIT입니다([LICENSE](LICENSE)).
+
+## 감사
+
+아래 도구는 **별도로 설치해 실행**합니다. 이 저장소에 이들의 코드는 들어 있지 않으며, 각 도구는 자기 라이선스를 따릅니다.
+
+| 도구 | 쓰는 곳 | 라이선스 |
+|---|---|---|
+| [KiCad](https://www.kicad.org/) | 회로도·PCB, `kicad-cli`, pcbnew python | GPL-3.0 |
+| [kicad-cli-extended (kce)](https://github.com/Hybirdss/kicad-cli-extended) | 파일 기반 회로도·PCB 생성, ERC/DRC, 제조 파일 | GPL-3.0 |
+| [kicad-happy](https://github.com/aklofas/kicad-happy) | `review.py`의 주문 전 분석기 | MIT |
+| [kicad-python (kipy)](https://pypi.org/project/kicad-python/) | IPC로 열린 보드 편집(선택) | MIT |
+| [easyeda2kicad](https://github.com/uPesy/easyeda2kicad.py) | 라이브러리에 없는 부품의 풋프린트·3D(필요할 때) | AGPL-3.0 |
+| [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) | 데이터시트 쪽 찾기·글자 추출, PDF→PNG | Apache-2.0 / BSD-3-Clause |
+| [Pillow](https://python-pillow.org/) | 렌더 이미지 자르기 | MIT-CMU |
+
+제조 수치는 JLCPCB 능력표(jlcpcb.com)에서 확인했습니다.

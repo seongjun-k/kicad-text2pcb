@@ -1,0 +1,59 @@
+# Design defaults and review list
+
+new-board reads only the section needed per step. If the datasheet disagrees, the datasheet wins.
+
+## 1. Circuit defaults
+| Item | Default |
+|---|---|
+| Decoupling | 100nF (X7R) per power pin, one 10µF per rail. Analog supply (VDDA): ferrite bead + 1µF + 10nF |
+| USB-C sink (5V) | 5.1k on CC1·CC2 to GND **each** (tied together fails with e-marker cables). Connect both D+ pins and both D- pins. D+/D- ESD array right next to the connector, TVS on VBUS. Shield to GND (direct or 1M ∥ 4.7nF) |
+| LDO | Input 1~10µF; output per the datasheet's minimum capacitance·ESR. Check dropout (1117 types need over 1V, so no lithium 1-cell → 3.3V) |
+| Reset·enable | 10k pullup + 0.1~1µF. Never leave an enable pin floating |
+| Boot pin | Pullup/pulldown per the MCU strapping table. BOOT·RESET buttons to GND |
+| I2C | One pullup pair per bus. 100kHz 4.7k, 400kHz 2.2k |
+| UART header | Make the crossover clear in silk, like board TX → header RX |
+| Crystal | Load capacitor C = 2 × (CL − parasitic ~3pF), C0G. Check in the datasheet whether external Rf/Rs is needed |
+| LED | 1k ≈ 1mA at 3.3V is enough. Within GPIO current limit |
+| Pins leaving the board | TVS/ESD at the connector, before any series part |
+| Test points | One per rail, one on key signals |
+
+## 2. Choosing parts
+- Stock at least 10x the build quantity. For JLC assembly: Basic → Preferred → Extended (each Extended type adds assembly fee).
+- Consolidate values: one pullup value (10k or 4.7k), one bulk value (10µF). Fewer types means less cost and fewer mistakes.
+- Same package can have a different pinout (SOT-23 LDO etc.). Match pins by name, not position.
+- Ceramic capacitors lose much capacity at DC bias. For bulk, rated voltage at least 2x the rail, or one size larger package.
+- Dielectric: C0G for crystal·filter·timing, X7R for decoupling. No Y5V.
+- Resistor power: 0402 1/16W, 0603 1/10W. Calculate for current-sense·LED resistors.
+- Connectors: mechanical fit over price. Footprint and 3D model from the same source.
+- Never invent part numbers. If search cannot find one, write that it was not found.
+- If a part number is not decided, leave the field empty, never "TBD" or similar, so the BOM check fails on it.
+- Before accepting an Extended part, search for a Basic part with the same function and package.
+- JLC assembly stock and LCSC retail stock are separate. For JLC assembly, judge by the assembly stock and say which one you used.
+- Check the footprint against the datasheet's recommended land pattern (pitch, exposed pad, pin 1 mark), not only the package name.
+- For an IC with a single manufacturer, write one substitute part (or "none found") in the part card.
+
+## 3. Schematic review (after `sch apply` matches, before the PCB)
+- Rail list: source, regulator, max load, loss P = (Vin − Vout) × I. SOT-23 LDO up to about 0.3W, SOT-223 about 1W.
+- For a regulator set by a divider, compute Vout = Vref × (1 + R1/R2) with the datasheet Vref and match it to the rail name.
+- Places that differ from the section 1 defaults, floating CMOS inputs, 5V signals going to 3.3V-only inputs.
+- Whether the programming path (USB/UART/SWD) is actually connected.
+
+## 4. PCB review (after `gate.py` passes, before fab files)
+- Decoupling within distance of its pin (reference value `design-defaults.json`), GND vias short (placement item of `gate.py`).
+- Crystal per the placement rules (kicad-pcb `references/placement.md`), GND around it.
+- USB D+/D-: 90Ω differential, length difference within about 1mm, no stubs, continuous GND underneath.
+- Switching regulator: per `packs/power.md` placement rules (loop area), FB trace away from inductor·SW.
+- Current trace width (1oz outer layer, about 10°C rise): 0.3mm ≈ 1A, 0.5mm ≈ 1.5A, 0.8mm ≈ 2A. Layer changes above 1A use 2 or more vias.
+- Via array on thermal pads. No isolated islands in GND fill.
+- Silk: rules in kicad-pcb `references/silk.md`. No text over pads, pin 1·polarity marks visible.
+- `silk_edge_clearance` on connector·antenna silk is intended (report it with the reason). For `lib_footprint_mismatch`, compare that part against the datasheet.
+
+## 5. Report format
+- Verdict: one of "주문 가능", "조건부(사람이 확인할 것 N개)", "아직(막는 문제 N개)".
+  - "주문 가능" only when blocking issues are 0, every pin of the main IC·regulator·connector was checked against the datasheet (card page number), and all checks below were run.
+  - If any part's pins were not checked or a check was skipped, use "조건부" and list them.
+- Applied rule packs (the "적용 규칙 팩" line of `gate.py`; write the power pack yourself if you read it) and the "검사 없음" zones
+- Check record: `gate.py` items (ERC, DRC 오류, 미연결, 연결(kce), 몸체 겹침, 외곽 밖 부품, 3D 모델, 배치, 배선 각도, 차동쌍 길이차·임피던스, 핀-패드 번호), `review.py`, and each pin check: ran/skipped/failed with the reason. Copy NO_COVERAGE·SKIPPED from `gate.json` and the "검사 없음" zones as they are. Never pass over a missed check silently.
+- Use "확인됨" (confirmed) only with datasheet or check-result evidence.
+- Split into 막는 문제 (blocking) / 고치면 좋은 것 (nice to fix) / 참고 (notes), with location (reference·net·coordinates) and the fix command.
+- Placement table: for each block, where it is and why.

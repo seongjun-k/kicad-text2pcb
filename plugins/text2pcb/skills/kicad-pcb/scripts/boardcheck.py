@@ -1,0 +1,273 @@
+# 완성된 보드의 기하 검사 — 외곽 밖 부품, 배선 각도, 차동쌍 경로 길이차 (닫힌 보드 파일, KiCad 내장 python = $KPY)
+# 사용: "$KPY" boardcheck.py <board.kicad_pcb>      → 표준출력에 JSON 한 덩어리 (gate.py 가 읽음)
+#       python boardcheck.py --selftest              (pcbnew 없이 도는 자체 점검)
+#   outside  몸체(Fab)+패드가 보드 외곽 밖으로 나간 부품. 풋프린트의 금지영역·코트야드가 나간 것은 세지 않음
+#   angles   45° 배수가 아닌 세그먼트, 45° 넘는 꺾임, 호. 같은 넷 패드 구리 안에 묻힌 꺾임은 제외
+#   pairs    차동쌍마다 양 끝 부품의 패드에서 패드까지 최단 경로 길이 [mm] 와 길이차.
+#            넷 전체 길이가 아님: 커넥터 핀 둘을 묶는 가지는 경로에 들지 않고 stub 으로 따로 적음
+#            한도는 design-defaults.json 의 diffpair_skew_mm (보드 폴더 design-rules.json 으로 덮어씀)
+#            임피던스: P 선을 0.2mm 마다 짚어 그 자리의 선폭·N 선까지 간격으로 Zdiff 를 계산(impedance.py 와 같은 식),
+#            목표(diffpair_z_ohm) ± 허용(diffpair_z_tol) 안인 길이 비율 z_frac. 패드에서 2mm 안(팬아웃)은 제외.
+#            외층(F.Cu·B.Cu) 마이크로스트립만 계산하고, 스택업은 보드 파일의 stackup 절에서 읽음
+#   pad_numbers  풋프린트별 패드 번호 목록 (번호 없는 패드 제외, 핀-패드 번호 검사용)
+# 종료 코드: 0 실행함(위반 여부는 JSON 으로 판단) / 2 실행 못 함
+import sys, os, re, math, json, heapq, collections
+
+try:
+    import pcbnew
+except ImportError:  # --selftest 는 pcbnew 없이 돎
+    pcbnew = None
+import layout, impedance
+from gate import diff_pairs
+
+SNAP = 0.01  # [mm] 이 안에서 만나는 끝점은 같은 점으로 봄
+
+
+# 1. 꺾임 각 [°]: 한 점에서 뻗어나가는 두 방향각 사이. 직진이면 0
+def turn(a1, a2):
+    return 180 - abs((a1 - a2 + 180) % 360 - 180)
+
+
+# 2. 각도 검사. segs = [(net, layer, x1, y1, x2, y2)], pads = [(net, (x0, y0, x1, y1))] → 위반 문장 목록
+def angle_bad(segs, pads, arcs=0):
+    bad = ["호 %d개" % arcs] if arcs else []
+    ends = collections.defaultdict(list)
+    for net, layer, x1, y1, x2, y2 in segs:
+        a = math.degrees(math.atan2(y2 - y1, x2 - x1))
+        if abs(a / 45 - round(a / 45)) > 0.02:
+            bad.append("각도 %s @(%.2f,%.2f) %.1f°" % (net, x1, y1, a))
+        ends[(net, layer, round(x1, 2), round(y1, 2))].append(a)
+        ends[(net, layer, round(x2, 2), round(y2, 2))].append((a + 180) % 360)
+    for (net, layer, x, y), a in ends.items():
+        if len(a) != 2 or turn(a[0], a[1]) <= 46:
+            continue
+        if any(n == net and r[0] <= x <= r[2] and r[1] <= y <= r[3] for n, r in pads):
+            continue
+        bad.append("꺾임 %s @(%.2f,%.2f) %.0f°" % (net, x, y, turn(a[0], a[1])))
+    return bad
+
+
+# 3. 최단 경로 길이. edges = [(a, b, 길이)], src·dst 는 노드 집합. 이어지지 않으면 None
+def shortest(edges, src, dst):
+    adj = collections.defaultdict(list)
+    for a, b, w in edges:
+        adj[a].append((b, w))
+        adj[b].append((a, w))
+    dist = {s: 0.0 for s in src}
+    pq = [(0.0, i, s) for i, s in enumerate(src)]
+    n = len(pq)
+    while pq:
+        d, _, u = heapq.heappop(pq)
+        if d > dist.get(u, 1e18):
+            continue
+        if u in dst:
+            return d
+        for v, w in adj[u]:
+            if d + w < dist.get(v, 1e18):
+                dist[v] = d + w
+                n += 1
+                heapq.heappush(pq, (d + w, n, v))
+    return None
+
+
+# 4. 한 넷의 그래프: 트랙 끝점이 노드, 비아는 층 사이를 길이 0 으로 잇고, 패드는 그 구리 안의 끝점과 길이 0 으로 이음
+#    shortcut: 다른 세그먼트의 중간에 닿는 T 분기는 잇지 못함(경로 없음으로 나옴). 그런 보드가 나오면 세그먼트를 쪼개 넣을 것
+def net_graph(b, name):
+    mm = pcbnew.ToMM
+    edges, nodes, total = [], set(), 0.0
+    cu = list(b.GetEnabledLayers().CuStack())
+    for t in b.GetTracks():
+        if t.GetNetname() != name:
+            continue
+        if t.Type() == pcbnew.PCB_VIA_T:
+            p = (round(mm(t.GetPosition().x), 2), round(mm(t.GetPosition().y), 2))
+            ls = [l for l in cu if t.IsOnLayer(l)]
+            edges += [((p, a), (p, c), 0.0) for a, c in zip(ls, ls[1:])]
+            nodes |= {(p, l) for l in ls}
+            continue
+        a = ((round(mm(t.GetStart().x), 2), round(mm(t.GetStart().y), 2)), t.GetLayer())
+        c = ((round(mm(t.GetEnd().x), 2), round(mm(t.GetEnd().y), 2)), t.GetLayer())
+        edges.append((a, c, mm(t.GetLength())))
+        nodes |= {a, c}
+        total += mm(t.GetLength())
+    return edges, nodes, total
+
+
+def pad_nodes(fp, name, nodes):  # 부품의 그 넷 패드마다 (패드 노드, [패드 구리 안의 끝점])
+    out = []
+    for p in fp.Pads():
+        if p.GetNetname() != name:
+            continue
+        r = layout.box(p.GetBoundingBox())
+        out.append((("pad", fp.GetReference(), p.GetNumber()),
+                    [n for n in nodes if p.IsOnLayer(n[1]) and r[0] - SNAP <= n[0][0] <= r[2] + SNAP and r[1] - SNAP <= n[0][1] <= r[3] + SNAP]))
+    return out
+
+
+# 5-0. 보드 파일의 stackup 절 → {외층 이름: (h, t, er)} [mm]. 외층 바로 안쪽 유전체 한 장을 기준면까지 거리로 봄
+def outer_stack(text):
+    m = re.search(r"\(stackup(.*?)\n\t\t\)", text, re.S)
+    if not m:
+        return {}
+    num = lambda blk, key: (lambda g: float(g.group(1)) if g else None)(re.search(r"\(%s ([\d.]+)\)" % key, blk))
+    ls = [(n, t, num(blk, "thickness"), num(blk, "epsilon_r"))
+          for n, t, blk in re.findall(r'\(layer "([^"]+)"\s*\(type "([^"]+)"\)(.*?)(?=\(layer "|\Z)', m.group(1), re.S)]
+    cu = [i for i, l in enumerate(ls) if l[1] == "copper"]
+    out = {}
+    for i, j in ((cu[0], cu[0] + 1), (cu[-1], cu[-1] - 1)) if len(cu) >= 2 else ():
+        d = ls[j]
+        if d[1] in ("prepreg", "core") and d[2] and d[3] and ls[i][2]:
+            out[ls[i][0]] = (d[2], ls[i][2], d[3])
+    return out
+
+
+def seg_dist(px, py, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    L = dx * dx + dy * dy
+    t = 0.0 if L == 0 else max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / L))
+    return math.hypot(px - x1 - t * dx, py - y1 - t * dy)
+
+
+# 5-1. 임피던스 표본. segP·segN = [(layer 이름, x1, y1, x2, y2, 폭)], pads = 두 넷 패드 중심, stack = outer_stack 결과
+#      → (목표 안 길이 비율, Z 최소, Z 최대) 또는 None(잴 표본 없음). 외층이 아니거나 짝 선이 1.5mm 밖이면 목표 밖으로 셈
+def z_profile(segP, segN, pads, stack, target, tol, step=0.2, clear=2.0):
+    good = tot = 0
+    zs = []
+    for layer, x1, y1, x2, y2, w in segP:
+        n = max(1, int(math.hypot(x2 - x1, y2 - y1) / step))
+        for i in range(n):
+            x, y = x1 + (x2 - x1) * (i + 0.5) / n, y1 + (y2 - y1) * (i + 0.5) / n
+            if any(math.hypot(x - px, y - py) < clear for px, py in pads):
+                continue
+            tot += 1
+            near = min(((seg_dist(x, y, a, b, c, d), wn) for l, a, b, c, d, wn in segN if l == layer), default=None)
+            if layer not in stack or near is None:
+                continue
+            wa = (w + near[1]) / 2
+            gap = near[0] - wa
+            if not 0.01 <= gap <= 1.5:
+                continue
+            h, t, er = stack[layer]
+            z = impedance.diff_microstrip(wa, gap, h, t, er)
+            zs.append(z)
+            good += abs(z - target) <= tol * target
+    return (good / tot, min(zs), max(zs)) if tot and zs else None
+
+
+# 5. 차동쌍 하나를 재는 함수. 양 끝은 두 넷에 모두 패드가 있는 부품 중 P 경로가 가장 긴 두 개
+def measure_pair(b, base, np_, nn, limit, stack, zt, ztol):
+    fps = [f for f in b.GetFootprints() if {np_, nn} <= {p.GetNetname() for p in f.Pads()}]
+    out = dict(pair=base, p=np_, n=nn, limit=limit, measured=False)
+    if len(fps) < 2:
+        return dict(out, reason="두 넷에 모두 걸린 부품이 2개 미만")
+    g = {}
+    for name in (np_, nn):
+        edges, nodes, total = net_graph(b, name)
+        g[name] = (edges, nodes, total)
+
+    def length(name, fa, fb):
+        edges, nodes, _ = g[name]
+        pa, pb = pad_nodes(fa, name, nodes), pad_nodes(fb, name, nodes)
+        extra = [(k, n, 0.0) for k, ns in pa + pb for n in ns]
+        return shortest(edges + extra, [k for k, _ in pa], {k for k, _ in pb})
+    best = None
+    for i, fa in enumerate(fps):
+        for fb in fps[i + 1:]:
+            lp = length(np_, fa, fb)
+            if lp is not None and (best is None or lp > best[0]):
+                best = (lp, fa, fb)
+    if best is None:
+        return dict(out, reason="P 넷 경로 없음(미배선이거나 세그먼트 중간 분기)")
+    lp, fa, fb = best
+    ln = length(nn, fa, fb)
+    if ln is None:
+        return dict(out, reason="N 넷 경로 없음(미배선이거나 세그먼트 중간 분기)")
+    mm = pcbnew.ToMM
+    seg = lambda name: [(b.GetLayerName(t.GetLayer()), mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y), mm(t.GetWidth()))
+                        for t in b.GetTracks() if t.GetNetname() == name and t.Type() != pcbnew.PCB_VIA_T]
+    pc = [(mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in b.GetPads() if p.GetNetname() in (np_, nn)]
+    z = z_profile(seg(np_), seg(nn), pc, stack, zt, ztol)
+    zinfo = dict(z_measured=False, z_reason="외층 스택업 없음" if not stack else "잴 구간 없음") if z is None else dict(
+        z_measured=True, z_frac=round(z[0], 3), z_min=round(z[1], 1), z_max=round(z[2], 1))
+    return dict(out, measured=True, ends=[fa.GetReference(), fb.GetReference()], lenP=round(lp, 3), lenN=round(ln, 3),
+                skew=round(abs(lp - ln), 3), stubP=round(g[np_][2] - lp, 3), stubN=round(g[nn][2] - ln, 3),
+                z_target=zt, z_tol=ztol, **zinfo)
+
+
+# 6. 보드 전체 검사 → JSON 으로 낼 dict
+def run(path):
+    b = pcbnew.LoadBoard(path)
+    mm = pcbnew.ToMM
+    K = layout.load_cfg(os.path.dirname(os.path.abspath(path)))
+    # 6-1. 외곽 밖: 몸체+패드 사각형의 네 꼭짓점이 보드 외곽 다각형 안에 있는지
+    poly = pcbnew.SHAPE_POLY_SET()
+    outside = []
+    if b.GetBoardPolygonOutlines(poly, False):
+        pt = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
+        for f in b.GetFootprints():
+            r = layout.outline(f)
+            if not all(poly.Contains(pt(x, y), -1, pcbnew.FromMM(SNAP)) for x in (r[0], r[2]) for y in (r[1], r[3])):
+                outside.append(f.GetReference())
+    # 6-2. 각도
+    tr = [t for t in b.GetTracks() if t.Type() != pcbnew.PCB_VIA_T]
+    segs = [(t.GetNetname(), t.GetLayer(), mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y))
+            for t in tr if t.Type() != pcbnew.PCB_ARC_T and t.GetLength() > 0]
+    pads = [(p.GetNetname(), layout.box(p.GetBoundingBox())) for p in b.GetPads()]
+    bad = angle_bad(segs, pads, sum(1 for t in tr if t.Type() == pcbnew.PCB_ARC_T))
+    # 6-3. 차동쌍
+    names = [n for n in b.GetNetsByName().keys()]
+    names = [str(n) for n in names if str(n)]
+    low = {n.lstrip("/"): n for n in names}
+    stack = outer_stack(open(path, encoding="utf-8", errors="replace").read())
+    pairs = []
+    for base in diff_pairs(names):
+        for sp, sn in (("P", "N"), ("p", "n"), ("+", "-")):
+            if base + sp in low and base + sn in low:
+                pairs.append(measure_pair(b, base, low[base + sp], low[base + sn], K["diffpair_skew_mm"], stack, K["diffpair_z_ohm"], K["diffpair_z_tol"]))
+    # 실장 부품(SMD·스루홀 속성)인데 3D 모델 항목이 아예 없는 풋프린트. 장착 구멍처럼 속성 없는 것은 제외
+    nomodel = sorted(f.GetReference() for f in b.GetFootprints()
+                     if f.GetAttributes() & (pcbnew.FP_SMD | pcbnew.FP_THROUGH_HOLE) and len(f.Models()) == 0)
+    # 풋프린트별 패드 번호 (번호 없는 기구·NPTH 패드는 뺌). gate.py 의 핀-패드 번호 검사가 씀
+    pads_by_ref = {f.GetReference(): sorted({p.GetNumber() for p in f.Pads() if p.GetNumber()}) for f in b.GetFootprints()}
+    return dict(outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
+                pad_numbers=pads_by_ref)
+
+
+def selftest():
+    assert turn(0, 180) == 0 and turn(0, 90) == 90 and turn(0, 135) == 45
+    s = lambda *p: ("N", 0) + p
+    assert angle_bad([s(0, 0, 5, 0), s(5, 0, 8, 3)], []) == []                      # 45° 꺾임
+    assert len(angle_bad([s(0, 0, 5, 0), s(5, 0, 5, 4)], [])) == 1                  # 직각
+    assert angle_bad([s(0, 0, 5, 0), s(5, 0, 5, 4)], [("N", (4, -1, 6, 1))]) == []  # 같은 넷 패드 안
+    assert len(angle_bad([s(0, 0, 5, 0), s(5, 0, 5, 4)], [("M", (4, -1, 6, 1))])) == 1
+    assert len(angle_bad([s(0, 0, 5, 1)], [])) == 1 and angle_bad([], [], arcs=2) == ["호 2개"]
+    e = [("a", "b", 2.0), ("b", "c", 3.0), ("a", "c", 9.0), ("x", "y", 1.0)]
+    assert shortest(e, ["a"], {"c"}) == 5.0 and shortest(e, ["a"], {"y"}) is None
+    assert shortest(e + [("p", "a", 0.0), ("p", "b", 0.0)], ["p"], {"c"}) == 3.0    # 패드에서 가까운 끝점 쪽
+    txt = '(setup\n\t\t(stackup\n\t\t\t(layer "F.Mask"\n(type "Top Solder Mask")\n(thickness 0.01)\n)(layer "F.Cu"\n(type "copper")\n(thickness 0.035)\n)' \
+          '(layer "dielectric 1"\n(type "prepreg")\n(thickness 0.1)\n(epsilon_r 4.4)\n)(layer "B.Cu"\n(type "copper")\n(thickness 0.035)\n)\n\t\t)\n'
+    st = outer_stack(txt)
+    assert st == {"F.Cu": (0.1, 0.035, 4.4), "B.Cu": (0.1, 0.035, 4.4)} and outer_stack("(kicad_pcb)") == {}, st
+    P, N = [("F.Cu", 0, 0, 20, 0, 0.17)], [("F.Cu", 0, 0.34, 20, 0.34, 0.17)]           # 간격 0.17 → 약 90Ω
+    f, lo, hi = z_profile(P, N, [(0, 0), (20, 0)], st, 90, 0.10)
+    assert f == 1.0 and 85 < lo <= hi < 95, (f, lo, hi)
+    f2 = z_profile(P, [("F.Cu", 0, 0.34, 10, 0.34, 0.17), ("F.Cu", 10, 0.34, 20, 8, 0.17)], [(0, 0), (20, 0)], st, 90, 0.10)[0]
+    assert 0.4 < f2 < 0.8, f2                                                             # 뒤 절반은 짝 선이 1.5mm 넘게 멀어져 목표 밖
+    assert z_profile(P, N, [], {}, 90, 0.10) is None and z_profile(P, [("B.Cu", 0, 0.34, 20, 0.34, 0.17)], [], st, 90, 0.10) is None
+    print("boardcheck selftest 통과")
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+        sys.exit(0)
+    if len(sys.argv) != 2 or pcbnew is None or not os.path.isfile(sys.argv[1]):
+        print("사용: \"$KPY\" boardcheck.py <board.kicad_pcb>  (KiCad 내장 python 필요)", file=sys.stderr)
+        sys.exit(2)
+    try:
+        print(json.dumps(run(sys.argv[1]), ensure_ascii=False))
+    except Exception as ex:
+        print("실행 못 함: %s" % ex, file=sys.stderr)
+        sys.exit(2)

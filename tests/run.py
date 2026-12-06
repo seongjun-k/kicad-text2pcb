@@ -1,0 +1,310 @@
+# 전체 테스트 — 스크립트들의 --selftest 모음(KiCad 불필요)과 실제 KiCad·kce 로 도는 통합 테스트(없으면 건너뜀)
+# 사용: python tests/run.py          (python tests/run.py --selftest 로 이 파일의 자체 점검)
+#   자체 점검: scripts 폴더에서 소스에 "--selftest" 가 있는 스크립트를 모두 실행
+#   통합 테스트: 임시 폴더에 KiCad 데모 ecc83 을 복사해 실제 kicad-cli·KiCad 내장 Python·kce 로 실행 (모킹 없음)
+#     KiCad 는 kpaths 로 찾고, 못 찾거나 kce·파이썬 모듈이 없으면 그 항목은 "건너뜀"(실패로 치지 않음)
+#   화면은 항목당 한 줄과 합계. 실행한 명령의 출력은 임시 폴더의 text2pcb_tests.log 에 저장
+#   종료 코드: 0 실패 없음(건너뜀 포함), 1 실패 있음
+import sys, os, re, io, json, time, shutil, hashlib, tempfile, zipfile, contextlib, subprocess, importlib.util
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "plugins" / "text2pcb" / "skills" / "kicad-pcb" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import kpaths
+
+TIMEOUT = 300  # [s] 외부 명령 하나의 제한 시간 (임의 값, 느린 PC 에서 확인 후 조정 필요)
+LOG = Path(tempfile.gettempdir()) / "text2pcb_tests.log"
+STATUS = {"PASS", "FAIL", "NO_COVERAGE", "SKIPPED"}  # gate.py 가 쓰는 검사 상태 값
+LAYER = {"top_cu": "F.Cu", "bottom_cu": "B.Cu"}      # kce 층 이름 → KiCad 층 이름
+TMP, LOGBUF, CACHE = None, [], {}
+
+
+class Fail(Exception):
+    pass
+
+
+class Skip(Exception):
+    pass
+
+
+def check(ok, msg):
+    if not ok:
+        raise Fail(msg)
+
+
+# 1. 외부 명령 실행: (종료 코드, 표준출력, 표준오류). 출력은 로그에 쌓음
+def sh(cmd, env=None):
+    cmd = [str(c) for c in cmd]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=TIMEOUT, env={**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})})
+    except subprocess.TimeoutExpired:
+        raise Fail("제한 시간(%ds) 초과: %s" % (TIMEOUT, " ".join(Path(c).name for c in cmd[:3])))
+    LOGBUF.append("$ %s\n[종료 코드 %d]\n%s%s" % (" ".join(cmd), r.returncode, r.stdout[-4000:], r.stderr[-4000:]))
+    return r.returncode, r.stdout, r.stderr
+
+
+def tail(out, err):
+    return ((err or out).strip().splitlines() or ["출력 없음"])[-1][:100]
+
+
+def kce(pro, *args):
+    rc, out, err = sh(["kce", "--json", "-p", pro, *args])
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise Fail("kce %s 실패(종료 코드 %d): %s" % (" ".join(args[:2]), rc, tail(out, err)))
+
+
+# 2. 시험 보드: 데모 ecc83 을 새 폴더에 복사(ecc83-pp_v2.* 제외)하고 cut 넷의 트랙을 지운 .kicad_pro 경로를 돌려주는 함수
+def project(cut=None):
+    d = TMP / ("p%d" % len(list(TMP.iterdir())))
+    shutil.copytree(kpaths.demos() / "ecc83", d, ignore=shutil.ignore_patterns("ecc83-pp_v2.*"))
+    pro = d / "ecc83-pp.kicad_pro"
+    if cut:
+        rc, out, err = sh(["kce", "-p", pro, "pcb", "delete-tracks", "--net", cut])
+        check(rc == 0, "kce delete-tracks 실패: " + tail(out, err))
+    return pro
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+# 3. 시험 대상 넷: 패드 2개에 트랙이 있는 첫 넷의 (이름, 패드 "REF:번호" 목록)을 찾는 함수
+def target():
+    if "net" not in CACHE:
+        nets = kce(project(), "pcb", "nets")
+        c = [n for n in nets if len(n["pads"]) == 2 and n["track_length"] > 0]
+        check(c, "패드 2개이고 트랙이 있는 넷이 데모에 없음")
+        CACHE["net"] = (c[0]["name"], c[0]["pads"], [n for n in nets if n["name"] != c[0]["name"] and n["pads"]])
+    return CACHE["net"]
+
+
+# 4. 패드 하나(좌표 x, y [mm], 구리 층 목록)를 kce 로 읽는 함수
+def pad(pro, ref_num):
+    ref, num = ref_num.rsplit(":", 1)
+    p = next(p for p in kce(pro, "pcb", "footprint", ref)["pads"] if p["number"] == num)
+    return dict(xy=(p["x"], p["y"]), layers=[LAYER[l] for l in p["layers"] if l in LAYER])
+
+
+# 5. 두 점을 45° 배수 선분으로 잇는 꼭짓점 목록(대각선 뒤 직선)을 돌려주는 함수
+def path45(a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    m = min(abs(dx), abs(dy))
+    if m == 0 or abs(dx) == abs(dy):
+        return [list(a), list(b)]
+    return [list(a), [round(a[0] + m * (1 if dx > 0 else -1), 6), round(a[1] + m * (1 if dy > 0 else -1), 6)], list(b)]
+
+
+def plan_file(net, layer, a, b):
+    f = TMP / ("plan%d.json" % len(list(TMP.glob("plan*.json"))))
+    f.write_text(json.dumps({"routes": [{"net": net, "layer": layer, "width": 0.25, "pts": path45(a, b)}]}), encoding="utf-8")
+    return f
+
+
+def py(*a):
+    return sh([sys.executable, *a])
+
+
+def kpy(*a):
+    return sh([kpaths.python(), *a])
+
+
+# 6. 항목: 자체 점검 / 통합 테스트
+def t_selftest(p):
+    rc, out, err = py(p, "--selftest")
+    check(rc == 0, "종료 코드 %d: %s" % (rc, tail(out, err)))
+
+
+def t_kpaths():
+    rc, out, err = py(SCRIPTS / "kpaths.py")
+    check(rc == 0, "종료 코드 %d: %s" % (rc, tail(out, err)))
+
+
+def t_doctor():
+    rc, out, err = py(SCRIPTS / "doctor.py")
+    check(rc == 0, "종료 코드 %d: %s" % (rc, tail(out, err)))
+
+
+def t_drc():
+    net = target()[0]
+    rc, out, err = py(SCRIPTS / "drc.py", project().with_suffix(".kicad_pcb"))
+    check(rc == 0, "원본 종료 코드 %d (0 기대): %s" % (rc, tail(out, err)))
+    rc, out, err = py(SCRIPTS / "drc.py", project(cut=net).with_suffix(".kicad_pcb"))
+    check(rc == 1, "트랙 삭제 뒤 종료 코드 %d (1 기대): %s" % (rc, tail(out, err)))
+
+
+def run_gate(pro):
+    rc, out, err = py(SCRIPTS / "gate.py", pro)
+    check(rc in (0, 1), "종료 코드 %d (0 또는 1 기대): %s" % (rc, tail(out, err)))
+    g = pro.parent / "gate.json"
+    check(g.is_file(), "gate.json 없음")
+    return json.loads(g.read_text(encoding="utf-8"))["checks"]
+
+
+def t_gate():
+    checks = run_gate(project())
+    names = [c["name"] for c in checks]
+    check(len(names) == 10 and len(set(names)) == 10, "검사 이름 10개 아님(차동쌍 없는 보드): %s" % names)
+    check(checks[-2]["name"] == "배선 각도" and checks[-2]["status"] != "SKIPPED", "boardcheck.py 가 돌지 않음: %s" % checks[-2])
+    check(checks[-1]["name"] == "핀-패드 번호" and checks[-1]["status"] == "PASS", "핀-패드 번호 검사 이상: %s" % checks[-1])
+    check(all(c["status"] in STATUS for c in checks), "정해진 값 밖의 상태: %s" % [c["status"] for c in checks])
+    st = {c["name"]: c["status"] for c in run_gate(project(cut=target()[0]))}
+    check(st.get("미연결(DRC)") == "FAIL", "트랙 삭제 뒤 미연결(DRC) 상태 %s (FAIL 기대)" % st.get("미연결(DRC)"))
+
+
+def t_route():
+    net, pads, others = target()
+    cut = project(cut=net)
+    a, b = pad(cut, pads[0]), pad(cut, pads[1])
+    c = pad(cut, others[0]["pads"][0])
+    common = [l for l in a["layers"] if l in b["layers"] and l in c["layers"]]
+    check(common, "두 패드가 공통 구리 층이 없음")
+    pcb = str(cut.with_suffix(".kicad_pcb"))
+    # 6-1) 지운 넷을 패드 좌표로 다시 이음: --check 를 통과하는 층으로 생성하면 그 넷 미연결 0
+    for layer in common:
+        plan = plan_file(net, layer, a["xy"], b["xy"])
+        if kpy(SCRIPTS / "route.py", plan, "--board", pcb, "--check")[0] == 0:
+            break
+    else:
+        raise Fail("간격 검사를 통과하는 재배선 경로를 찾지 못함(층 %s)" % common)
+    rc, out, err = kpy(SCRIPTS / "route.py", plan, "--board", pcb)
+    check(rc == 0 and "%s: 미연결 0" % net in out, "재배선 종료 코드 %d, 출력에 '%s: 미연결 0' 없음: %s" % (rc, net, tail(out, err)))
+    # 6-2) 다른 넷 패드 위로 가는 plan: 종료 코드 1, 보드 파일 그대로
+    base = project().with_suffix(".kicad_pcb")
+    before = sha(base)
+    rc, out, err = kpy(SCRIPTS / "route.py", plan_file(net, common[0], a["xy"], c["xy"]), "--board", base)
+    m = re.search(r"간격 검사: .* · 위반 (\d+)", out)
+    check(rc == 1 and m and int(m.group(1)) > 0, "다른 넷 패드 위 plan 종료 코드 %d (간격 위반 1 기대): %s" % (rc, tail(out, err)))
+    check(sha(base) == before, "간격 위반인데 보드 파일이 바뀜")
+
+
+def t_layout():
+    rc, out, err = kpy(SCRIPTS / "layout.py", "check", project().with_suffix(".kicad_pcb"))
+    check(rc in (0, 1), "종료 코드 %d (0 또는 1 기대): %s" % (rc, tail(out, err)))
+
+
+# 7. order.py 결과 폴더는 한 번만 만들어 bom_xlsx 항목이 씀. 만들지 못하면 order 항목이 실패로 잡히므로 bom_xlsx 는 건너뜀
+def order_dir():
+    if "order" not in CACHE:
+        out = TMP / "order"
+        rc, o, e = py(SCRIPTS / "order.py", project(), "-o", out)
+        CACHE["order"] = (out, None if rc == 0 else "종료 코드 %d: %s" % (rc, tail(o, e)))
+    if CACHE["order"][1]:
+        raise Fail(CACHE["order"][1])
+    return CACHE["order"][0]
+
+
+def t_order():
+    files = [f.name for f in order_dir().iterdir()]
+    check(len(files) == 3, "주문 폴더 파일 %d개 (3개 기대): %s" % (len(files), files))
+
+
+def t_bom_xlsx():
+    try:
+        d = order_dir()
+    except Fail:
+        raise Skip("order.py 결과 없음")
+    bom = next(iter(d.glob("*-bom.csv")), None)
+    check(bom, "주문 폴더에 BOM csv 없음")
+    x = TMP / "BOM.xlsx"
+    rc, out, err = py(SCRIPTS / "bom_xlsx.py", bom, "-o", x)
+    check(rc == 0 and x.is_file(), "종료 코드 %d: %s" % (rc, tail(out, err)))
+    with zipfile.ZipFile(x) as z:
+        n = len(re.findall(r"<sheet ", z.read("xl/workbook.xml").decode("utf-8")))
+    check(n == 2, "시트 %d개 (2개 기대)" % n)
+
+
+def t_pins():
+    out_md = TMP / "pins.md"
+    rc, out, err = py(SCRIPTS / "pins.py", project(), "-o", out_md)
+    check(rc == 0 and out_md.is_file(), "종료 코드 %d: %s" % (rc, tail(out, err)))
+    rows = [l for l in out_md.read_text(encoding="utf-8").splitlines() if l.startswith("| ") and not l.startswith("| 핀 번호")]
+    check(rows, "pins.md 에 표 줄 없음")
+
+
+def t_render():
+    png = TMP / "board.png"
+    # 열려 있는 KiCad 의 보드를 저장해 버리지 않도록 kipy 가 없는 소켓을 보게 함
+    rc, out, err = sh([sys.executable, SCRIPTS / "render.py", project().with_suffix(".kicad_pcb"), png],
+                      env={"KICAD_API_SOCKET": str(TMP / "no.sock")})
+    check(rc == 0 and png.is_file(), "종료 코드 %d: %s" % (rc, tail(out, err)))
+    check(png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", "PNG 파일이 아님")
+
+
+K, KCE = ("kicad",), ("kicad", "kce")
+XL, REN = ("openpyxl",), ("pypdfium2", "PIL")
+CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN, t_doctor), ("통합 drc.py", KCE, t_drc),
+         ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
+         ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
+         ("통합 render.py", K + REN, t_render)]
+
+
+# 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수
+def lack(needs):
+    for n in needs:
+        if n == "kicad":
+            if not all(kpaths.locate(k)[0] for k in ("cli", "python", "demos")):
+                return "KiCad 없음"
+        elif n == "kce":
+            if not shutil.which("kce"):
+                return "kce 없음"
+        elif not importlib.util.find_spec(n):
+            return "%s 없음" % n
+    return None
+
+
+def selftests(d):
+    return sorted(p for p in Path(d).glob("*.py") if "--selftest" in p.read_text(encoding="utf-8", errors="replace"))
+
+
+def selftest():
+    assert path45((0, 0), (10, 0)) == [[0, 0], [10, 0]] and path45((0, 0), (3, 3)) == [[0, 0], [3, 3]]
+    assert path45((0, 0), (10, 4)) == [[0, 0], [4, 4], [10, 4]] and path45((5, 5), (1, 2)) == [[5, 5], [2, 2], [1, 2]]
+    assert path45((0, 0), (-2, 7)) == [[0, 0], [-2, 2], [-2, 7]]
+    assert lack(("없는모듈",)) == "없는모듈 없음" and lack(()) is None
+    with tempfile.TemporaryDirectory() as t:
+        (Path(t) / "a.py").write_text("x = '--selftest'")
+        (Path(t) / "b.py").write_text("x = 1")
+        assert [p.name for p in selftests(t)] == ["a.py"]
+    assert "kpaths.py" in [p.name for p in selftests(SCRIPTS)]
+    print("tests/run.py selftest 통과")
+
+
+def main():
+    global TMP
+    TMP = Path(tempfile.mkdtemp(prefix="text2pcb_test_"))
+    items = [("자체 점검 %s" % p.name, (), lambda p=p: t_selftest(p)) for p in selftests(SCRIPTS)]
+    items = [("자체 점검 tests/run.py", (), selftest)] + items + CASES
+    n = {"통과": 0, "실패": 0, "건너뜀": 0}
+    try:
+        for name, needs, fn in items:
+            t0, why = time.time(), lack(needs)
+            try:
+                if why:
+                    raise Skip("%s" % why)
+                with contextlib.redirect_stdout(io.StringIO()):  # tests/run.py 자체 점검의 출력 줄을 감춤
+                    fn()
+                st, note = "통과", "(%.1fs)" % (time.time() - t0)
+            except Skip as e:
+                st, note = "건너뜀", "건너뜀(%s)" % e
+            except (Fail, AssertionError, OSError, StopIteration) as e:
+                st, note = "실패", (str(e) if isinstance(e, Fail) else "%s: %s" % (type(e).__name__, e))[:120]
+                LOGBUF.append("[실패] %s: %s" % (name, e))
+            n[st] += 1
+            print("%-26s %s %s" % (name, st, note) if st != "건너뜀" else "%-26s %s" % (name, note), flush=True)
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+        LOG.write_text("\n\n".join(LOGBUF), encoding="utf-8")
+    print("합계: 통과 %d · 실패 %d · 건너뜀 %d  (로그: %s)" % (n["통과"], n["실패"], n["건너뜀"], LOG))
+    return 1 if n["실패"] else 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+        sys.exit(0)
+    sys.exit(main())

@@ -1,0 +1,160 @@
+# kicad-text2pcb
+
+[![lang 한국어](https://img.shields.io/badge/lang-%ED%95%9C%EA%B5%AD%EC%96%B4-blue)](README.md) [![lang English](https://img.shields.io/badge/lang-English-red)](README.en.md)
+
+[![License MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE) ![KiCad 10](https://img.shields.io/badge/KiCad-10-314CB0?logo=kicad&logoColor=white) ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white) ![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white) ![tested on Windows](https://img.shields.io/badge/tested_on-Windows-0078D6)
+
+A plugin for AI agents (Claude Code, Codex) that design PCBs with KiCad 10.
+From one request such as "make an ESP32-C3 temperature/humidity logger", the agent goes all the way: requirements → part selection → schematic → placement and routing → checks → fab files.
+
+**Language**: Korean and English. The agent asks and reports in the language you write in. Skill docs are in English; script output is in Korean (the agent reads it and summarizes it in your language).
+
+## Status
+
+- **Not verified on real hardware**: no board made with this harness has been fabricated and tested yet. Before ordering, a person should review the schematic and the "to check" items in the final report.
+- **Claude Code**: tested end to end on an ESP32 board (ERC/DRC 0, fab files generated). About 40 minutes and about $10 of usage per board.
+- **Codex**: the manifest and skills are included, and only plugin installation (marketplace add and install) was checked. **Making a board with Codex has not been tested, and the author has no plan to test it.** If you try it, please report the result in an issue.
+- **Tested on Windows only**: KiCad path lookup and process control have per-OS code for Linux and Mac, but **they have never been run, and the author has no plan to test them.** Please report what breaks in an issue and it will be fixed.
+
+## What it does
+
+```
+One-line request
+ └ Requirements (design-spec.md; the AI decides unknown items and writes the reason)
+ └ Part selection: KiCad library → JLCPCB stock and Basic status → datasheet → part card (DB)
+ └ Schematic: intent.json → kce sch apply → redraw block by block → ERC 0
+ └ Placement: connectors and buttons on edges, decoupling within 2mm, mounting hole clearance → layout.py check
+ └ Routing: 45° check, then batch insert (route.py) → GND zone
+ └ Silkscreen: automatic reference placement, button and connector labels
+ └ Checks: DRC 0, unconnected 0, 3D models, pre-order electrical and fab review (review.py)
+ └ Fab files (JLCPCB Gerber, BOM, CPL), Excel BOM and quote, pin map (pins.md) and report (verdict: ready to order / conditional / not yet)
+```
+
+## Quick start
+
+### 1. Requirements
+
+Required:
+1. KiCad 10 (if not in the default location, set `KICAD10_BIN` to the folder with the executables)
+2. Python 3.10+, `pip install pypdfium2 pillow openpyxl` (on Linux and Mac, read `python` in the docs as `python3` if there is no `python` command)
+3. git
+4. kce: `pip install git+https://github.com/Hybirdss/kicad-cli-extended` → `kce skill install --target claude` (`--target codex` for Codex). Check: `kce --json info doctor`
+5. kicad-happy for the pre-order review: `git clone https://github.com/aklofas/kicad-happy ~/kicad-happy` (set `KICAD_HAPPY_DIR` for another location)
+
+You do not have to do 2, 4 and 5 yourself. After installing the plugin, tell the agent "check the setup" ("설치 점검해줘"). It checks the KiCad path, required tools and a demo board DRC, and installs everything missing (`doctor.py --install`). The same check also runs first when you make your first board.
+
+Optional:
+- Running inside an [Orca](https://github.com/stablyai/orca) terminal adds DigiKey, JLCPCB and Octopart web search. It works without Orca, using only the KiCad library search and the unofficial JLC API.
+- To edit a board that is open in KiCad: turn on the IPC API server in KiCad `Preferences > Plugins`, and `pip install kicad-python`
+
+### 2-A. Install in Claude Code
+
+Make a folder (workspace) for board work and install only there.
+
+```bash
+mkdir my-boards && cd my-boards && git init
+claude plugin marketplace add seongjun-k/kicad-text2pcb --scope project
+claude plugin install text2pcb@kicad-text2pcb --scope project
+```
+
+The settings go into `.claude/settings.json`, so anyone who gets this folder through git uses the same plugin.
+
+### 2-B. Install in Codex (untested)
+
+```bash
+codex plugin marketplace add seongjun-k/kicad-text2pcb
+codex plugin add text2pcb@kicad-text2pcb
+```
+
+Codex plugins are installed for the whole user (`~/.codex`).
+
+### 3. Make a board
+
+Open the agent in the workspace and run:
+
+```
+/text2pcb:new-board ESP32-C3 temperature/humidity logger, USB-C power
+```
+
+In Codex, ask like `make an ESP32-C3 temperature/humidity logger with the new-board skill`.
+
+- With a short description, it asks once about size, layers, power and part size ("AI decides" is the default for all).
+- If you write what you know as below, it starts without asking. The AI decides missing items.
+
+```
+/text2pcb:new-board
+Purpose: measure room temperature/humidity every minute and send it over Wi-Fi
+Main IC: ESP32-C3 module, sensor SHT40
+Power: USB-C 5V, no battery
+Extras: reset and boot buttons, status LED, UART debug header
+Board: 50x40mm or smaller, 2 layers, two M3 holes
+Placement: USB-C on the bottom edge, buttons on the left edge, sensor away from the module's heat
+Manufacturing: JLCPCB assembly, 0603, Basic parts first
+```
+
+- When it starts, it shows a requirements summary once and continues without waiting. If something is wrong, interrupt and say so.
+- Result: under the workspace, `<board name>/` holds the KiCad project, `design-spec.md` (requirements and the reasons for AI decisions), `fab/` (fab files) and `review/` (review results).
+
+## Contents
+
+| Skill | What it does |
+|---|---|
+| `new-board` | Goes from a one-line request to a finished board on its own. Includes circuit defaults, part selection and the review checklist (`checklist.md`) |
+| `kicad-pcb` | KiCad work rules, tool split, new-board procedure, pitfalls. The scripts below |
+| `kicad-restart` | Save, quit and restart KiCad to restore the IPC connection |
+| `setup` | Setup check. Checks the KiCad path, required tools and a demo DRC, and installs everything missing |
+
+| Script (`kicad-pcb/scripts/`) | What it does |
+|---|---|
+| `parts.py` | KiCad library search, JLCPCB stock and price (keyless lookup, reference values), datasheet download, page finding and text extraction, part card DB, BOM lookup |
+| `schstyle.py` | Redraw the schematic from intent.json, block by block |
+| `layout.py` | Placement and silkscreen rule check, automatic reference placement |
+| `route.py` | Check a routing plan (JSON) for 45° and clearance, batch insert tracks and vias, then check unconnected items per net (open board or file) |
+| `review.py` | Pre-order electrical and fab review with the kicad-happy analyzers, release verdict summary |
+| `gate.py` | Release verdict in one command: ERC, DRC, unconnected, body overlap, outside outline, 3D models, placement, routing angle, diff-pair length difference, impedance, pin-pad numbers. Areas it could not check are marked "검사 없음" (not checked) |
+| `impedance.py`, `boardcheck.py` | Diff-pair width and gap calculation; routing angle, diff-pair length difference and impedance measured on the finished board |
+| `stackup.py` | Write the stackup (thickness, permittivity) into a 4-layer board file |
+| `order.py`, `bom_xlsx.py`, `pins.py` | JLCPCB order folder (Gerber zip, BOM, CPL), Excel BOM and quote, pin map for firmware |
+| `doctor.py`, `kpaths.py` | Setup check, KiCad path lookup |
+| `drc.py`, `pads.py`, `render.py`, `kp.py` | DRC summary, pad coordinates, 2D/3D render, open-board editing helpers |
+
+### Parts DB
+
+Part cards (key specs, pins, layout recommendations, datasheet page numbers, field notes) build up in `kicad-parts/` in the workspace. From the next design on, the agent reads the card instead of the datasheet and saves time and tokens. Commit it to the workspace repository to share it with colleagues. Keep the datasheet PDFs (`kicad-parts/datasheets/`) out of git so they are not redistributed.
+
+### Use in an existing KiCad project
+
+Add one line to that project's CLAUDE.md (or AGENTS.md):
+
+```
+Load the `kicad-pcb` skill before KiCad work; use the `kicad-restart` skill to restart KiCad.
+```
+
+## Update
+
+- Claude Code: `claude plugin marketplace update kicad-text2pcb`, then restart the session
+- Codex: `codex plugin marketplace upgrade kicad-text2pcb`
+
+## Contributing
+
+Issues and PRs are welcome. Rules are in [CONTRIBUTING.md](CONTRIBUTING.md). After changes, check with `claude plugin validate .`.
+
+## License
+
+MIT ([LICENSE](LICENSE)).
+
+## Acknowledgements
+
+The tools below are **installed and run separately**. None of their code is in this repository, and each follows its own license.
+
+| Tool | Used for | License |
+|---|---|---|
+| [KiCad](https://www.kicad.org/) | Schematic and PCB, `kicad-cli`, pcbnew python | GPL-3.0 |
+| [kicad-cli-extended (kce)](https://github.com/Hybirdss/kicad-cli-extended) | File-based schematic and PCB generation, ERC/DRC, fab files | GPL-3.0 |
+| [kicad-happy](https://github.com/aklofas/kicad-happy) | Pre-order analyzers in `review.py` | MIT |
+| [kicad-python (kipy)](https://pypi.org/project/kicad-python/) | Editing an open board over IPC (optional) | MIT |
+| [easyeda2kicad](https://github.com/uPesy/easyeda2kicad.py) | Footprints and 3D models for parts not in the library (when needed) | AGPL-3.0 |
+| [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) | Datasheet page finding and text extraction, PDF→PNG | Apache-2.0 / BSD-3-Clause |
+| [Pillow](https://python-pillow.org/) | Cropping render images | MIT-CMU |
+
+Fab values were checked against the JLCPCB capabilities page (jlcpcb.com).

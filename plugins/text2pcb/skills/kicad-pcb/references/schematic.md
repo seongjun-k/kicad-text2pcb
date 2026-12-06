@@ -1,0 +1,37 @@
+# Making and tidying the schematic
+
+Read at the schematic stage of a new board (step 2 of `new-board.md`) or when redrawing an existing schematic. `P=<project folder>`; `KPY` is the same as at the top of `new-board.md`.
+
+## 1. intent.json → `sch apply` (for net verification)
+Format of `kce --json info schema netlist-intent`:
+```json
+{"version":1,
+ "components":[{"ref":"U1","lib_id":"RF_Module:ESP32-C3-WROOM-02","footprint":"RF_Module:ESP32-C3-WROOM-02","value":"ESP32-C3-WROOM-02","fields":{"MPN":"ESP32-C3-WROOM-02-N4","LCSC":"C2934560"},"at":[101.6,76.2]},
+               {"ref":"R1","lib_id":"Device:R","footprint":"Resistor_SMD:R_0603_1608Metric","value":"10k","at":[127.0,76.2]}],
+ "nets":[{"name":"+3V3","pins":["U1:1","R1:1"]},{"name":"EN","pins":["U1:2","R1:2"]}],
+ "no_connect":["U1:18"]}
+```
+- For every mounted part put `MPN` (manufacturer part number, 2nd column of the `parts.py jlc` result) and `LCSC` in `fields`. Same for resistors and capacitors. The `review.py` ship verdict counts parts with an empty MPN as FAIL.
+- Pins are `REF:number` (name also works). Include every GND pin of the same net and the exposed pad (EP). Check pin numbers in the symbol: find the lib_id with `parts.py lib`, then `kce --json lib sym show <lib_id>`.
+- Give every part `at` (schematic coordinates in mm, multiples of 2.54). If omitted, auto-placement stacks symbols on top of each other, labels of different nets touch and short them; if not a multiple of 2.54, ERC `endpoint_off_grid` floods. Group by block and space blocks 25mm or more apart.
+- Add power flags only with the `--power-flags` option. Also writing `power_flags` in intent adds them twice, giving ERC `pin_to_pin` errors.
+- `kce --json -p $P sch apply $P/intent.json --power-flags` → until `match` in the result is true, read `missing_nets`, `extra_nets`, `unconnected_pins`, fix intent and apply again.
+- If you change a net's pins and apply again, old labels and power flags remain (`--prune` does not remove labels either). Reset to an empty schematic, then apply: copy an empty `.kicad_sch` made with `kce project new` in a temp folder over it.
+- Bulk unused pins: `kce -p $P sch no-connect --all-unconnected --ref U1`. ERC: `kce --json -p $P check erc` 0 errors (each violation comes with a `fix` command).
+- The apply above is for net verification. Redraw the schematic shown to people in section 2 (with apply alone every net is a label and parts are scattered).
+
+## 2. Schematic tidying = sch-style.json + `schstyle.py` (intent.json is the net authority, style only sets appearance)
+`python scripts/schstyle.py $P $P/intent.json $P/sch-style.json` → redraws from an empty schematic and runs `sch verify` (full intent); exit code 1 unless match and ERC 0. If verify mismatches, it redraws once with kce's per-step net-merge check on, so a `kce run 실패` message names the step that merged nets. Format: first-line comment of the script; example: `scripts/sch-style.example.json` (ESP32-C3 temperature/humidity board).
+
+**Schematic rules** (user-confirmed, 2026-12-05):
+- Split an area per block (power input / regulator / MCU / sensor / connector·UI) and add a block title (size 2.0) with `texts`. Signals left→right, higher voltage on top, GND at the bottom.
+- Passives next to their pin: decoupling vertical next to the IC power pin, pull-up next to the signal pin, divider next to FB. Same kind: same direction, same row.
+- GND and power rails are `power` nets with power symbols (GND below, rail above). Do not join with labels. If pins of the same net are adjacent, join them with `power_wires` into one symbol.
+- 2~4-pin nets inside one block (SW, FB, CC, EN RC, LED resistor-LED) use solid `wires`. Nets between blocks use labels (apply adds them).
+- Keep R, C, L vertical (0°·180°). Laid at 90° the reference and value text overlaps the symbol (seen on L1). If other parts were rotated, check field overlap in the PDF.
+- If text, symbols or lines overlap, move coordinates or set the reference/value position with `fields`. Title block via `title` (title, date, revision).
+- When done, zoom into each block in the PDF render and check for overlaps by eye.
+- Using power symbols renames nets such as `/GND` → `GND`. If a routed PCB already exists, `unrouted` grows in `pcb update --dry-run`, so first rename names like `"/GND"`, `"/+3V3"` in the PCB file to the new names, then sync.
+- Korean text in the schematic needs `(font (face "Malgun Gothic"))` to appear in the PDF.
+
+Schematic pitfalls (symbol mirror, field angle, `set-field Footprint`) are in `pitfalls.md`.

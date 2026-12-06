@@ -1,0 +1,37 @@
+# Pitfalls (encountered)
+
+Read before using kce write commands and when stuck.
+
+## kce
+- kce `pcb update` fails with a `SetUuid` error if there is even one footprint replacement (file unchanged, kce 0.2.0, KiCad 10.0.1). Always use `--no-replace`. `pcb update-footprints` (including `--force`) gives the same error, so do not use it.
+  - To change a footprint type: `sch set-footprint REF Lib:FP` → `pcb delete-footprint REF` → `pcb update --no-replace --no-place` → `pcb move REF --at x,y` (new parts land at 0,0).
+  - New parts added with `--no-replace` get `(attr)` and a 3D model. If missing, find with `pcb models --missing` and recover with `model set`/`set-attr`.
+  - Auto-placement of a new part may land on the ground plane and cause DRC violations. Add with `--no-place` and place by hand.
+- kce `pcb batch` action names (`move_fp` etc.) are not in `--help` (follow the example in `tools.md`). Tracks do not follow moved parts, so recheck DRC and `pcb connectivity`.
+- After changing the outline with kce `pcb outline`, zones are not refilled. Call `pcb zone fill`.
+- kce silk deletion needs a uuid. It cannot delete by text content.
+- kce `sch set-field REF Footprint name` does no library check. Use `sch set-footprint` for footprints. On first save the whole schematic file is re-sorted, so the diff is large.
+- Most kce write commands save without DRC (only `place`, `legalize` and `update` exit with code 3 without saving if a new DRC error appears). After writing, recheck with `check drc`.
+- If the folder has two or more `.kicad_pro`, kce requires `-p`.
+- Autorouting: kce `pcb autoroute` completed the connections on the demo board but not at exact 45° (24 of 31 segments). The default is hand routing + route.py. kce `pcb route` and `pcb diffpair route` report success without avoiding obstacles, so DRC right after is mandatory.
+- In Git Bash, a net name starting with `/` (`/VPACK`) passed as an argument is converted to a path. Prefix with `MSYS_NO_PATHCONV=1`.
+
+## kipy·pcbnew
+- Custom pads such as TOLL cannot be added over IPC. After adding with GUI F8, check that the sync dry-run is a noop (F8 once attached a stale net).
+- Adding a 3D model with kipy sets opacity to 0. Set it to 1.
+- kipy units: lengths are integer nm (`Zone.clearance`), text angle (`TextAttributes.angle`) is a float in degrees.
+- Changing only the footprint `layer` with kipy gives a broken state, not a flip. Open board: `kp.py flip`; closed file: `kce pcb flip`.
+- In a pcbnew script, calling `b.Remove()` on an item obtained from `GetDrawings()` frees that Python object, and later `Pads()` etc. return `SwigPyObject` and break. Do not delete; reuse, or keep deleted items in a list until the process ends. For newly created items, set `thisown = 0` after `b.Add()`.
+
+## DRC·naming
+- KiCad DRC does not flag a via of the same net placed inside a pad. Keep vias out of SMD pads; nothing reports it.
+- KiCad (and `gate.py`) treat two nets as a differential pair only when their names end in P/N or +/- with a matching mate (`USB_DP`/`USB_DN`, `D+`/`D-`). Name pair nets this way in intent.json, or length/impedance checks skip them.
+
+## Schematic
+- A schematic symbol mirror is not resolved by rotation. If needed, remove the `(mirror ...)` line from the file directly (`kce sch mirror REF none` was not tested on a mirrored symbol).
+- Schematic field angles are displayed combined with the symbol rotation. Check the result in PDF.
+
+## Parts·manufacturing
+- EasyEDA/LCSC component lookups (easyeda2kicad and similar) start refusing after about 25 requests in a row. Look up only the parts you need, reuse part cards, and do not retry in a loop.
+- Do not trust pad numbers and courtyard (it only wraps the body) of footprints from easyeda2kicad. Compare with datasheet pin numbers, and if possible use the KiCad default footprint (take only the 3D model).
+- If an IC is rotated 90°/180° in the JLC assembly preview, JLC's footprint reference differs. Make a rotation-fix file and fix only the CPL with `kce fab package --rotation-fix`.

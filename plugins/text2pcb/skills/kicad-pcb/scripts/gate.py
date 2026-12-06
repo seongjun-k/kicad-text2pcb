@@ -1,0 +1,363 @@
+# 출고 판정 — ERC·DRC·미연결·몸체 겹침·외곽 밖·3D 모델·배치·배선 각도·차동쌍 길이차·임피던스·핀-패드 번호 검사를 한 명령으로 돌리고 한 화면으로 판정
+# 사용: python gate.py <프로젝트 폴더 또는 .kicad_pro>      (python gate.py --selftest 로 자체 점검)
+#   검사: 회로도 ERC, DRC 오류, DRC 미연결 (kicad-cli) / kce pcb connectivity, pcb score 겹침·외곽 밖, pcb models --missing /
+#         layout.py check, boardcheck.py (KiCad 내장 Python 은 kpaths 로 찾음) / 핀-패드 번호 (kce sch components 의 핀 번호가 풋프린트 패드에 있는지)
+#   검사마다 상태 PASS / FAIL / NO_COVERAGE(검사한 대상 0) / SKIPPED(도구 없음·실행 실패). NO_COVERAGE·SKIPPED 는 통과가 아님
+#   세부는 <프로젝트 폴더>/gate.json (검사마다 target·checked·excluded·violations 네 수와 위반 항목)
+#   종료 코드: 0 통과, 1 위반 또는 통과 아님 항목 있음, 2 실행 못 함(입력 오류, 모든 검사가 SKIPPED)
+#   전기·제조 검토(kicad-happy)는 review.py 가 맡아 여기서 부르지 않음
+import sys, os, re, json, shutil, tempfile, subprocess
+from pathlib import Path
+import kpaths, drc
+
+PASS, FAIL, NOCOV, SKIP = "PASS", "FAIL", "NO_COVERAGE", "SKIPPED"
+ITEMS_MAX = 20     # [개] gate.json 에 적는 위반 항목 수 상한
+Z_FRAC_MIN = 0.8   # 팬아웃을 뺀 차동쌍 길이 중 목표 임피던스 안이어야 하는 비율
+SCREEN_MAX = 26    # [줄] 화면 상한
+RUN_TIMEOUT = 300  # [s] 외부 명령 하나의 제한 시간 (임의 값, 큰 보드에서 확인 후 조정 필요)
+
+
+# 1. 검사 결과 한 건을 만드는 함수. target 대상 / checked 검사함 / excluded 제외 / violations 위반, 셀 수 없는 검사는 None
+def res(name, status, target=None, checked=None, excluded=None, violations=None, reason="", items=()):
+    return dict(name=name, status=status, target=target, checked=checked, excluded=excluded,
+                violations=violations, reason=reason, items=list(items)[:ITEMS_MAX])
+
+
+# 2. 셀 수 있는 검사의 상태를 정하는 함수: 위반 있으면 FAIL, 검사한 것이 0이면 NO_COVERAGE, 아니면 PASS
+def judge(name, target, checked, violations, reason="", items=()):
+    st = FAIL if violations else NOCOV if not checked else PASS
+    return res(name, st, target, checked, target - checked, violations, reason, items)
+
+
+# 3. 판정 집계: (판정 문구, 종료 코드). 모든 검사가 SKIPPED 면 실행 못 함(2)
+def verdict(checks, zones=()):
+    st = [c["status"] for c in checks]
+    if st and all(s == SKIP for s in st):
+        return "실행 못 함", 2
+    if FAIL in st:
+        return "실패", 1
+    if SKIP in st or NOCOV in st:
+        return "미완료(통과 아님 항목 있음)", 1
+    return ("통과(검사 없음 구간 있음)" if zones else "통과"), 0
+
+
+# 4. 차동쌍 이름 판별: 끝이 P/N 또는 +/- 이고 짝이 모두 있는 넷의 기준 이름 목록
+def diff_pairs(names):
+    low = {n.lstrip("/") for n in names}
+    out = set()
+    for n in low:
+        m = re.match(r"^(.*?)(P|N|p|n|\+|-)$", n)
+        if not m or not m.group(1):
+            continue
+        base, s = m.groups()
+        mate = {"P": "N", "N": "P", "p": "n", "n": "p", "+": "-", "-": "+"}[s]
+        if base + mate in low:
+            out.add(base)
+    return sorted(out)
+
+
+# 5. 외부 명령을 돌려 (종료 코드, 표준출력, 표준오류) 를 돌려주는 함수, 실행 못 하면 OSError
+def sh(cmd, cwd=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       cwd=cwd, timeout=RUN_TIMEOUT)
+    return r.returncode, r.stdout, r.stderr
+
+
+# 6. kce --json 호출: JSON 또는 RuntimeError(이유 한 줄)
+def kce(pro, *args):
+    try:
+        rc, out, err = sh([KCE, "--json", "-p", str(pro), *args])
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("kce %s 제한 시간(%ds) 초과" % (" ".join(args[:2]), RUN_TIMEOUT))
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise RuntimeError("kce %s 실패(종료 코드 %d): %s" % (
+            " ".join(args[:2]), rc, ((err or out).strip().splitlines() or ["출력 없음"])[-1][:100]))
+
+
+# 7. 보드 파일에서 구리 층 수, 풋프린트 수, 넷 이름을 세는 함수 (kce 없이도 쓰려고 파일을 직접 읽음)
+def board_facts(pcb):
+    t = Path(pcb).read_text(encoding="utf-8", errors="replace")
+    layers = len(re.findall(r'^\s*\(\d+ "[^"]+" (?:signal|power|mixed|jumper)', t, re.M))
+    return layers, len(re.findall(r"^\s*\(footprint ", t, re.M)), sorted(set(re.findall(r'\(net (?:\d+ )?"([^"]+)"\)', t)))  # KiCad 10 은 번호 없이 패드·트랙마다 적음
+
+
+# 8. 회로도 ERC (kicad-cli). 대상은 배치된 심볼 수(루트 시트만)
+def check_erc(sch):
+    cli, _ = kpaths.locate("cli")
+    if not cli:
+        return res("ERC", SKIP, reason="kicad-cli 를 찾지 못함")
+    if not sch.is_file():
+        return res("ERC", SKIP, reason="회로도 파일 없음")
+    n = len(re.findall(r'\(lib_id "', sch.read_text(encoding="utf-8", errors="replace")))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "erc.json")
+            sh([str(cli), "sch", "erc", "--format", "json", "--severity-all", "-o", out, str(sch)])
+            d = json.load(open(out, encoding="utf-8"))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return res("ERC", SKIP, reason="kicad-cli ERC 실패: %s" % str(e)[:80])
+    v = [x for s in d.get("sheets", []) for x in s.get("violations", [])]
+    err = [x for x in v if x.get("severity") == "error"]
+    return judge("ERC", n, n, len(err), "경고 %d" % (len(v) - len(err)),
+                 ["%s | %s" % (x["type"], x["description"][:60]) for x in err])
+
+
+# 9. DRC 오류와 DRC 미연결 (kicad-cli, drc.py 와 같은 기준). 두 검사를 한 번의 실행으로 만듦
+def check_drc(pcb, nfp):
+    try:
+        v, un = drc.run(str(pcb))
+    except (RuntimeError, SystemExit, subprocess.TimeoutExpired) as e:
+        why = "kicad-cli 를 찾지 못함" if isinstance(e, SystemExit) else str(e)[:100]
+        return res("DRC", SKIP, reason=why), res("미연결(DRC)", SKIP, reason=why), None
+    err = [x for x in v if x.get("severity") == "error" and x["type"] not in drc.IGNORE]
+    a = judge("DRC", nfp, nfp, len(err), "경고 %d" % (len(v) - len(err)),
+              ["%s | %s" % (x["type"], " / ".join(i["description"][:30] for i in x["items"])) for x in err])
+    b = judge("미연결(DRC)", nfp, nfp, len(un), "",
+              [" / ".join(i["description"][:40] for i in u["items"]) for u in un])
+    return a, b, len(un)
+
+
+# 10. kce pcb connectivity (미연결 연결 수·미완성 넷) 와 DRC 미연결 수 대조. 대상은 패드 2개 이상인 넷
+def check_conn(pro, drc_unconn):
+    try:
+        c = kce(pro, "pcb", "connectivity")
+        nets = kce(pro, "pcb", "nets")
+    except RuntimeError as e:
+        return res("연결(kce)", SKIP, reason=str(e))
+    multi = [n for n in nets if len(n.get("pads", [])) >= 2]
+    bad = c["unrouted_connections"] or c["nets_incomplete"]
+    items = ["%s 조각 %d개로 끊김" % (n.get("net"), len(n.get("clusters", []))) for n in c.get("nets", [])]
+    note = "연결 %d, 미완성 넷 %d" % (c["unrouted_connections"], c["nets_incomplete"])
+    if drc_unconn is not None and drc_unconn != c["unrouted_connections"]:
+        bad += 1
+        items.append("DRC 미연결 %d 와 kce 연결 %d 가 다름" % (drc_unconn, c["unrouted_connections"]))
+        note += ", DRC 미연결 %d 와 불일치" % drc_unconn
+    return judge("연결(kce)", len(nets), len(multi), bad, note, items)
+
+
+# 11. kce pcb score: 몸체 겹침과 외곽 밖 부품은 위반, 연결선 총 길이(hpwl)는 기록만
+def check_score(pro, nfp):
+    try:
+        s = kce(pro, "pcb", "score")
+    except RuntimeError as e:
+        return res("겹침", SKIP, reason=str(e)), res("외곽 밖", SKIP, reason=str(e)), None
+    if s.get("error") or not s.get("outline", {}).get("closed"):
+        why = "닫힌 보드 외곽 없음: %s" % (s.get("error") or "")[:60]
+        return res("겹침", SKIP, reason=why), res("외곽 밖", SKIP, reason=why), None
+    ov, out = s["courtyard_overlaps"], s["outside_outline"]
+    fb = len(s.get("courtyard_fallback_refs", []))
+    a = judge("겹침", nfp, nfp, ov["count"], "몸체 폴백 %d" % fb if fb else "",
+              ["%s-%s 면적 %.1f" % (p["a"], p["b"], p["area"]) for p in ov["pairs"]])
+    b = judge("외곽 밖", nfp, nfp, out["count"], "", [f["reference"] for f in out["footprints"]])
+    return a, b, s["hpwl"]["total"]
+
+
+# 12. kce pcb models --missing: 대상은 풋프린트 수, 검사함은 3D 모델이 지정된 수
+def check_models(pro, nfp):
+    try:
+        m = kce(pro, "pcb", "models", "--missing")
+    except RuntimeError as e:
+        return res("3D 모델", SKIP, reason=str(e))
+    return judge("3D 모델", nfp, m["models"], m["missing"], "",
+                 ["%s %s" % (x["reference"], x["file"].rsplit("/", 1)[-1]) for x in m["missing_models"]])
+
+
+# 13. layout.py check (KiCad 내장 Python). "위반 N" 첫 줄과 위반 항목을 읽음
+def check_layout(pcb, nfp):
+    py, _ = kpaths.locate("python")
+    if not py:
+        return res("배치", SKIP, reason="KiCad 내장 Python 을 찾지 못함")
+    try:
+        rc, out, err = sh([str(py), str(Path(__file__).with_name("layout.py")), "check", str(pcb)])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return res("배치", SKIP, reason="layout.py 실행 실패: %s" % str(e)[:80])
+    m = re.match(r"위반 (\d+)", out)
+    if not m:
+        return res("배치", SKIP, reason="layout.py 실패: %s" % ((err or out).strip().splitlines() or ["출력 없음"])[-1][:80])
+    return judge("배치", nfp, nfp, int(m.group(1)), "", [x.strip() for x in out.splitlines()[1:]])
+
+
+# 14. boardcheck.py (KiCad 내장 Python) 결과 JSON, 실행 못 하면 (None, 이유)
+def board_geom(pcb):
+    py, _ = kpaths.locate("python")
+    if not py:
+        return None, "KiCad 내장 Python 을 찾지 못함"
+    try:
+        rc, out, err = sh([str(py), str(Path(__file__).with_name("boardcheck.py")), str(pcb)])
+        return json.loads(out[out.index("{"):]), ""
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return None, "boardcheck.py 실패: %s" % str(e)[:80]
+
+
+# 15. 배선 각도와 차동쌍 길이차·임피던스. 차동쌍이 없으면 차동쌍 검사는 넣지 않음
+def check_geom(g, why):
+    if g is None:
+        return [res("배선 각도", SKIP, reason=why)]
+    out = [judge("배선 각도", g["segments"], g["segments"], len(g["angle_bad"]), "", g["angle_bad"])]
+    ps = g["pairs"]
+    if ps:
+        done = [p for p in ps if p["measured"]]
+        over = [p for p in done if p["skew"] > p["limit"]]
+        note = " / ".join("%s %s~%s P %.2f N %.2f 차 %.2fmm(한도 %.2f)" % (p["pair"], p["ends"][0], p["ends"][1], p["lenP"], p["lenN"], p["skew"], p["limit"]) for p in done)
+        items = ["%s: 패드-패드 경로 P %.3f N %.3f, 길이차 %.3fmm > 한도 %.2fmm (가지 P %.2f N %.2f 는 경로에 안 듦)" % (
+            p["pair"], p["lenP"], p["lenN"], p["skew"], p["limit"], p["stubP"], p["stubN"]) for p in over]
+        items += ["%s: 측정 못 함, %s" % (p["pair"], p["reason"]) for p in ps if not p["measured"]]
+        out.append(judge("차동쌍 길이차", len(ps), len(done), len(over), note, items))
+        zd = [p for p in done if p["z_measured"]]
+        zbad = [p for p in zd if p["z_frac"] < Z_FRAC_MIN]
+        note = " / ".join("%s %.0f~%.0fΩ, 목표 %.0f±%.0f%% 안 %.0f%%" % (p["pair"], p["z_min"], p["z_max"], p["z_target"], 100 * p["z_tol"], 100 * p["z_frac"]) for p in zd)
+        items = ["%s: 목표 안인 길이 %.0f%% < %.0f%% (구간별 %.1f~%.1fΩ). 폭·간격은 impedance.py solve-diff 로 정하고, 길이 맞춤 굴곡으로 간격이 벌어진 곳을 확인" % (
+            p["pair"], 100 * p["z_frac"], 100 * Z_FRAC_MIN, p["z_min"], p["z_max"]) for p in zbad]
+        items += ["%s: 측정 못 함, %s" % (p["pair"], p.get("z_reason") or p.get("reason")) for p in ps if not p.get("z_measured")]
+        out.append(judge("차동쌍 임피던스", len(ps), len(zd), len(zbad), note, items))
+    return out
+
+
+# 15-1. 보드 내용으로 적용 규칙 팩(packs/ 파일 이름)을 판별하는 함수. 전력 팩은 보드만으로 알 수 없어 넣지 않음
+MAINS_OK = re.compile(r"상용 교류\s*[:：]\s*허용")  # design-spec.md 에 사용자가 연 사실을 적는 줄
+
+
+def applied_packs(layers, names, text):
+    return [p for p, on in (("4layer", layers > 2), ("diffpair-usb", bool(diff_pairs(names))),
+                            ("rf-module", bool(re.search(r'\(footprint "RF_Module:', text)))) if on]
+
+
+# 15-2. 핀-패드 번호 대조: comps = [(참조, 핀 번호 목록, 보드 제외 여부)], pads = {참조: 패드 번호 목록}
+#       → (검사한 부품 수, 위반 부품 수, 항목). 핀이 없거나 보드 제외이거나 보드에 없는 부품은 검사 대상이 아님.
+#       패드만 있고 핀이 없는 경우(방열·차폐·장착 패드)는 허용하며, 그 패드의 넷 대조는 하지 않음
+def pinpad_mismatch(comps, pads):
+    checked, items = 0, []
+    for ref, pins, skip in comps:
+        if skip or not pins or ref not in pads:
+            continue
+        checked += 1
+        miss = sorted(set(pins) - set(pads[ref]), key=lambda s: (len(s), s))
+        if miss:
+            items.append("%s 핀 %s → 패드 없음" % (ref, ", ".join(miss)))
+    return checked, len(items), items
+
+
+# 15-3. 핀-패드 번호 검사. 핀 번호는 kce sch components, 패드 번호는 boardcheck.py 결과(pad_numbers)에서 읽음
+def check_pinpad(pro, g, why):
+    name = "핀-패드 번호"
+    if g is None:
+        return res(name, SKIP, reason=why)
+    if not KCE:
+        return res(name, SKIP, reason="kce 를 찾지 못함(PATH)")
+    try:
+        cs = kce(pro, "sch", "components")
+    except RuntimeError as e:
+        return res(name, SKIP, reason=str(e))
+    comps = [(c["ref"], sorted({p for u in c["units"] for p in u["pins"]}), c.get("exclude_from_board", False)) for c in cs]
+    checked, bad, items = pinpad_mismatch(comps, g["pad_numbers"])
+    return judge(name, len(comps), checked, bad, "", items)
+
+
+# 16. 전체 실행: 검사 목록, 검사 없음 구간, 지표를 (checks, zones, values) 로 돌려주는 함수
+def run_all(pro):
+    pcb, sch = pro.with_suffix(".kicad_pcb"), pro.with_suffix(".kicad_sch")
+    layers, nfp, names = board_facts(pcb)
+    checks, values = [check_erc(sch)], {}
+    g, why = board_geom(pcb)
+    d, u, unconn = check_drc(pcb, nfp)
+    checks += [d, u]
+    if KCE:
+        checks.append(check_conn(pro, unconn))
+        ov, out, values["hpwl_total_mm"] = check_score(pro, nfp)
+        if g is not None and out["status"] == FAIL:  # kce 는 코트야드·금지영역까지 부품 크기로 봄. 몸체+패드가 안에 있으면 위반 아님
+            real = [r for r in out["items"] if r in g["outside"]]
+            out = judge("외곽 밖", nfp, nfp, len(real), "코트야드만 나간 %d개 제외" % (len(out["items"]) - len(real)), real)
+        md = check_models(pro, nfp)
+        if g is not None and g.get("nomodel") and md["status"] != SKIP:  # kce 는 모델 파일이 없는 것만 봄. 모델 항목 자체가 없는 실장 부품을 더함
+            md = judge("3D 모델", nfp, md["checked"] + len(g["nomodel"]), md["violations"] + len(g["nomodel"]), "",
+                       md["items"] + ["%s 모델 항목 없음" % r for r in g["nomodel"]])
+        checks += [ov, out, md]
+    else:
+        why = "kce 를 찾지 못함(PATH)"
+        checks += [res(n, SKIP, reason=why) for n in ("연결(kce)", "겹침", "외곽 밖", "3D 모델")]
+    checks.append(check_layout(pcb, nfp))
+    checks += check_geom(g, why)
+    checks.append(check_pinpad(pro, g, why))
+    zones = []
+    if layers > 2:
+        zones.append("내층·스택업 검사 없음 (구리 %d층)" % layers)
+    if g is None and diff_pairs(names):
+        zones.append("차동쌍 길이·임피던스 검사 없음 (%s)" % ", ".join(diff_pairs(names)[:3]))
+    values["copper_layers"] = layers
+    spec = pro.parent / "design-spec.md"
+    values["packs"] = applied_packs(layers, names, pcb.read_text(encoding="utf-8", errors="replace"))
+    if spec.is_file() and MAINS_OK.search(spec.read_text(encoding="utf-8", errors="replace")):
+        zones.append("고전압 구간 검사 없음 (상용 교류 허용, 연면 거리·퓨즈는 사람이 확인)")
+    return checks, zones, values
+
+
+# 17. 화면 출력 (SCREEN_MAX 줄 이내)
+def render(name, checks, zones, word, packs=()):
+    L = ["출고 판정: %s  (%s)" % (word, name)]
+    for c in checks:
+        n = "" if c["violations"] is None else "위반 %d/검사 %d" % (c["violations"], c["checked"])
+        L.append("  %-12s %-11s %s" % (c["name"], c["status"], n + (" · " + c["reason"] if c["reason"] and c["status"] in (PASS, FAIL) else "")))
+        for it in c["items"][:2] if c["status"] == FAIL else []:
+            L.append("      " + it[:90])
+    groups = {}
+    for c in checks:
+        if c["status"] in (SKIP, NOCOV):
+            groups.setdefault((c["status"], c["reason"]), []).append(c["name"])
+    if groups:
+        L.append("통과로 치지 않음:")
+        L += ["  %s %s%s" % (s, "·".join(ns), (": " + r) if r else ": 검사한 대상 0") for (s, r), ns in groups.items()]
+    L += ["검사 없음: " + z for z in zones]
+    if packs:
+        L.append("적용 규칙 팩: " + ", ".join(packs))
+    L.append("전기·제조 검토는 review.py")
+    L.append("세부: gate.json")
+    return L[:SCREEN_MAX]
+
+
+def selftest():
+    mk = lambda *st: [res("x", s) for s in st]
+    assert verdict(mk(PASS, PASS)) == ("통과", 0)
+    assert verdict(mk(PASS, PASS), ["z"]) == ("통과(검사 없음 구간 있음)", 0)
+    assert verdict(mk(PASS, FAIL, SKIP)) == ("실패", 1)
+    assert verdict(mk(PASS, SKIP))[1] == 1 and verdict(mk(PASS, NOCOV))[1] == 1
+    assert verdict(mk(SKIP, SKIP)) == ("실행 못 함", 2)
+    assert judge("a", 5, 5, 0)["status"] == PASS and judge("a", 5, 5, 2)["status"] == FAIL
+    assert judge("a", 5, 0, 0)["status"] == NOCOV and judge("a", 5, 3, 0)["excluded"] == 2
+    assert diff_pairs(["/USB_DP", "USB_DN", "D+", "D-", "VBUS", "GND", "EN", "VIN", "CLK_P", "CLK_n", "+3V3", "RX+", "TX-"]) == ["D", "USB_D"]
+    assert diff_pairs(["/ETH_TXP", "/ETH_TXN"]) == ["ETH_TX"]
+    assert diff_pairs(["SCL", "SDA", "Net-(U1A-K)", "unconnected-(P5-Pad1)", "P", "N"]) == []
+    assert applied_packs(4, ["D+", "D-"], '(footprint "RF_Module:ESP32-S3-WROOM-1"') == ["4layer", "diffpair-usb", "rf-module"]
+    assert applied_packs(2, ["SCL"], "") == [] and MAINS_OK.search("- 상용 교류: 허용 [사용자]") and not MAINS_OK.search("상용 교류 없음")
+    c = [("U3", ["1", "2", "7", "10"], False), ("R1", ["1", "2"], False), ("H1", [], False), ("U9", ["1"], False), ("J1", ["1"], True), ("U4", ["1", "2"], False)]
+    p = {"U3": ["1", "2", "3", "7"], "R1": ["1", "2", "3"], "H1": [""], "J1": [], "U4": ["2", "1", "EP"]}
+    assert pinpad_mismatch(c, p) == (3, 1, ["U3 핀 10 → 패드 없음"])           # U9 는 보드에 없음, H1 핀 없음, J1 보드 제외, R1 의 여분 패드 3 은 허용
+    assert pinpad_mismatch([("U1", ["9", "10", "2"], False)], {"U1": ["1"]})[2] == ["U1 핀 2, 9, 10 → 패드 없음"]
+    assert pinpad_mismatch([], {}) == (0, 0, [])
+    assert "적용 규칙 팩: 4layer" in render("x", [], [], "통과", ["4layer"])
+    print("gate selftest 통과")
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+        sys.exit(0)
+    if len(sys.argv) != 2:
+        print("사용: python gate.py <프로젝트 폴더 또는 .kicad_pro>", file=sys.stderr)
+        sys.exit(2)
+    p = Path(sys.argv[1]).resolve()
+    pro = p if p.suffix == ".kicad_pro" else next(iter(sorted(p.glob("*.kicad_pro"))), None)
+    if not pro or not pro.is_file() or not pro.with_suffix(".kicad_pcb").is_file():
+        print(".kicad_pro 또는 .kicad_pcb 없음: %s" % p, file=sys.stderr)
+        sys.exit(2)
+    KCE = shutil.which("kce")
+    checks, zones, values = run_all(pro)
+    word, code = verdict(checks, zones)
+    (pro.parent / "gate.json").write_text(json.dumps(
+        dict(project=pro.stem, verdict=word, exit_code=code, checks=checks, no_check_zones=zones, values=values),
+        ensure_ascii=False, indent=1), encoding="utf-8")
+    print("\n".join(render(pro.stem, checks, zones, word, values.get("packs", ()))))
+    sys.exit(code)

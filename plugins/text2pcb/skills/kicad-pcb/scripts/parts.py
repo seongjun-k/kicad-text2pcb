@@ -1,0 +1,446 @@
+"""부품 찾기·데이터시트·부품 DB(카드) 도구
+
+사용: python parts.py <명령> ...
+  lib   <검색어...>              KiCad 기본 심볼 라이브러리 검색(오프라인): 심볼 | 풋프린트 | 설명 | 데이터시트 URL
+                                 예) parts.py lib ldo 3.3v    parts.py lib esp32-c3
+  jlc   <검색어...>              JLCPCB 재고·단가·Basic/Preferred/Extended (jlcsearch, 키 없음. 결과 없으면 Orca 브라우저). 참고값
+                                 예) parts.py jlc AP2112K-3.3TRG1    parts.py jlc C51118
+  bomdata <bom.csv> -o <json>    BOM CSV(kce 형식, 열 "LCSC Part #")의 LCSC 번호별 품번·등급·재고·단가(USD)를 JSON 으로 저장
+  ds    <품번> [--out DIR]       데이터시트 PDF 다운로드: 라이브러리 URL → DigiKey → JLCPCB (기본 저장: 부품 DB의 datasheets/)
+                                 예) parts.py ds TPS62130
+  price <품번>                   Octopart 유통사별 재고·가격 요약 (Orca 브라우저 필요, 없으면 건너뜀)
+  card  <품번> [--sym LIB:SYM]   부품 DB에 카드 생성(라이브러리·JLC·데이터시트 자동 채움). 이미 있으면 경로만 출력
+                                 예) parts.py card AP2112K-3.3    parts.py card SHT40 --sym Sensor_Humidity:SHT4x
+  find  <검색어...>              부품 DB 검색 (카드 본문에 모든 단어가 든 것)
+  pages <pdf> [키워드...]        데이터시트에서 핀·절대최대정격·레이아웃·전기적 특성 등이 있는 쪽 번호
+  text  <pdf> <쪽>               그 쪽의 글자만 출력 (예: 3,5-7). PDF를 직접 못 읽는 에이전트용, 표·그림은 render 필요
+Orca 는 선택 사항이다. 없으면 브라우저가 필요한 경로(ds 의 DigiKey·JLCPCB, price)는 "건너뜀(Orca 없음)"을 출력하고 계속한다.
+부품 DB 위치: 환경변수 KICAD_PARTS_DB → 위 폴더 중 kicad-parts/ 가 있는 곳 → text2pcb 플러그인이 설치된 프로젝트 루트(.claude/settings.json) → 현재 폴더
+"""
+import sys, os, re, csv, json, glob, tempfile, subprocess, urllib.request, urllib.parse
+from datetime import date
+from pathlib import Path
+import kpaths
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+
+# 1. 부품 DB 위치
+def db_root():
+    if os.environ.get("KICAD_PARTS_DB"):
+        return Path(os.environ["KICAD_PARTS_DB"])
+    for d in [Path.cwd(), *Path.cwd().parents]:
+        if d == Path.home():  # 홈의 .claude/settings.json 은 user 범위 설정이라 작업 공간이 아님
+            break
+        if (d / "kicad-parts").is_dir():
+            return d / "kicad-parts"
+        s = d / ".claude" / "settings.json"
+        if s.exists() and "kicad-text2pcb" in s.read_text(encoding="utf-8", errors="ignore"):
+            return d / "kicad-parts"
+    print("경고: text2pcb 플러그인이 설치된 프로젝트 루트를 못 찾아 현재 폴더에 kicad-parts/ 를 쓴다", file=sys.stderr)
+    return Path.cwd() / "kicad-parts"
+
+
+def safe(mpn):
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", mpn)
+
+
+# 2. KiCad 심볼 라이브러리 색인 (라이브러리 폴더 수정 시각으로 캐시)
+def sym_index():
+    files = sorted(kpaths.symbols().glob("*.kicad_sym"))
+    key = "%d_%d" % (len(files), max(int(f.stat().st_mtime) for f in files))
+    cache = Path(tempfile.gettempdir()) / ("kicad_symidx_%s.json" % key)
+    if cache.exists():
+        return json.loads(cache.read_text(encoding="utf-8"))
+    idx = []
+    prop = lambda blk, k: (re.search(r'\(property "%s" "((?:[^"\\]|\\.)*)"' % k, blk) or [None, ""])[1]
+    for f in files:
+        s = f.read_text(encoding="utf-8")
+        heads = list(re.finditer(r'^\t\(symbol "([^"]+)"', s, re.M))
+        for i, m in enumerate(heads):
+            blk = s[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(s)]
+            idx.append({"id": "%s:%s" % (f.stem, m.group(1)), "fp": prop(blk, "Footprint"), "ds": prop(blk, "Datasheet"),
+                        "desc": prop(blk, "Description"), "kw": prop(blk, "ki_keywords")})
+    cache.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+    return idx
+
+
+def lib_search(words, limit=20):
+    ws = [w.lower().replace("_", "-") for w in words]
+    hits = [e for e in sym_index() if all(w in ("%s %s %s" % (e["id"], e["desc"], e["kw"])).lower().replace("_", "-") for w in ws)]
+    hits.sort(key=lambda e: (not any(w in e["id"].lower().replace("_", "-") for w in ws), len(e["id"])))
+    return hits[:limit]
+
+
+# 3. JLCPCB 부품 검색: jlcsearch(키 없음, 비공식) 우선, 결과가 없으면 Orca 브라우저로 jlcpcb.com (선택)
+JLC_ROW = re.compile(r"\n([^\n]+)\n\n\1\n\n(?:RoHS Compliant\n\n)?C(\d{4,})\n\n([^\n]+)\n\n([^\n]+)\n\n\4\n\n([^\n]+)\n\n\5\n\n(\d+)\n\n([^\n]+)")
+JLC_RANK = {"basic": 0, "preferred": 1, "extended": 2}  # 조립 시 추가 요금이 적은 순
+JLC_NOTE = "참고값: 재고·단가는 jlcpcb.com 과 수 %% 다를 수 있음 (조회 경로: %s)"
+
+
+def price_tiers(s):  # "1-49:0.1089,50-149:0.09,6000-:0.0833" → [(1, 0.1089), (50, 0.09), (6000, 0.0833)]
+    return sorted((int(lo), float(p)) for lo, p in re.findall(r"(\d+)(?:-\d*)?:([\d.]+)", s or ""))
+
+
+def jlc_sort_key(c):  # Basic > Preferred > Extended, 재고 있음 > 확인 못 함(null) > 0, 단가 낮은 순
+    s = c["stock"]
+    return (JLC_RANK[c["class"]], 0 if s else 1 if s is None else 2, c["price"] if c["price"] is not None else float("inf"))
+
+
+def stock_text(c):
+    return "재고 %s" % c["stock"] if c["stock"] is not None else "재고 확인 못 함"
+
+
+def price_text(c):
+    return "$%s" % c["price"] if c["price"] is not None else "단가 없음"
+
+
+def jlcsearch(q):  # 실패하면 None. limit 옵션이 듣지 않아 전체를 받음
+    u = "https://jlcsearch.tscircuit.com/components/list.json?" + urllib.parse.urlencode({"search": q})
+    try:
+        with urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=20) as r:
+            comps = json.load(r)["components"]
+    except Exception as e:
+        print("건너뜀(jlcsearch 요청 실패): %s" % e, file=sys.stderr)
+        return None
+    out = []
+    for c in comps:
+        t = price_tiers(c.get("price"))
+        out.append({"mfr": c["mfr"], "lcsc": c["lcsc"], "stock": c.get("stock"), "price": t[0][1] if t else None,
+                    "class": "basic" if c.get("is_basic") else "preferred" if c.get("is_preferred") else "extended",
+                    "description": c.get("description") or "", "package": c.get("package") or ""})
+    return out
+
+
+def lcsc_info(num):  # "C51118" → 항목 또는 None. LCSC 번호 검색은 stock 이 null 이라 품번으로 한 번 더 찾아 채움
+    c = next((x for x in jlcsearch(num) or [] if x["lcsc"] == int(num[1:])), None)
+    if c and c["stock"] is None:
+        c["stock"] = next((x["stock"] for x in jlcsearch(c["mfr"]) or [] if x["lcsc"] == c["lcsc"]), None)
+    return c
+
+
+def jlc_browser(q):  # jlcpcb.com 검색 결과 쪽 글자를 파싱. Orca 없으면 빈 목록
+    t = browse("https://jlcpcb.com/parts/componentSearch?searchTxt=" + urllib.parse.quote(q),
+               wait="/C[0-9]{4,}/.test(document.body.innerText)")  # 첫 화면은 "0 Found"가 먼저 뜨고 결과가 나중에 채워짐
+    return [{"mfr": m[0], "lcsc": int(m[1]), "stock": int(m[5]), "price": float(n[1]) if (n := re.search(r"\$\s*(\d+(?:\.\d+)?)", m[6])) else None,
+             "class": "basic" if m[2] == "Basic" else "preferred" if "Prefer" in m[2] else "extended",
+             "description": m[3], "maker": m[4], "package": ""} for m in JLC_ROW.findall(t or "")]
+
+
+def jlc_search(q, limit=12):  # (정렬해 자른 목록, 조회 경로 이름)
+    q = q.strip()
+    if re.fullmatch(r"[Cc]\d+", q):
+        c = lcsc_info(q.upper())
+        cs = [c] if c else None
+    else:
+        cs = jlcsearch(q)
+    src = "jlcsearch"
+    if not cs:
+        cs, src = jlc_browser(q), "jlcpcb.com(Orca)"
+    # 품번이 검색어로 시작하는 것을 앞에: 단가순만 쓰면 호환품에 밀려 찾던 부품이 잘림
+    return sorted(cs, key=lambda c: (not c["mfr"].upper().startswith(q.upper()), *jlc_sort_key(c)))[:limit], src
+
+
+# 4. Orca 내장 브라우저 (선택). 없으면 browse 가 None 을 돌려주고 부르는 쪽은 건너뜀
+def orca(*a):
+    try:
+        r = subprocess.run(["orca", *a, "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+    except FileNotFoundError:
+        raise RuntimeError("orca 명령 없음")
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError("orca 응답 없음: " + (r.stderr or r.stdout)[-300:])
+    if not d.get("ok", True) or "error" in d:
+        raise RuntimeError("orca 오류: " + json.dumps(d.get("error"), ensure_ascii=False)[:300])
+    return d.get("result", {})
+
+
+def browse(url, wait=None, js=None, ms=30000):
+    """주소를 탭으로 열어 페이지 글자(js 를 주면 그 평가 결과)를 돌려주고 탭을 닫음. wait 는 true 가 될 때까지 기다릴 JS 식.
+    Orca 가 없거나 탭을 못 열면 None"""
+    try:
+        pid = orca("tab", "create", "--url", url)["browserPageId"]
+    except (RuntimeError, KeyError):
+        print("건너뜀(Orca 없음): %s" % url.split("?")[0], file=sys.stderr)
+        return None
+    try:
+        if wait:
+            try:
+                orca("wait", "--page", pid, "--fn", wait, "--timeout", str(ms))
+            except RuntimeError:  # 시간 초과여도 지금 화면을 읽음
+                pass
+        if js:
+            return orca("eval", "--page", pid, "--expression", js).get("result")
+        return orca("exec", "--page", pid, "--command", "read").get("content", "")
+    except RuntimeError as e:
+        print("건너뜀(브라우저 오류): %s" % e, file=sys.stderr)
+        return None
+    finally:
+        try:
+            orca("tab", "close", "--page", pid)
+        except RuntimeError:
+            pass
+
+
+DS_JS = r"""(()=>{const a=[...document.querySelectorAll('a[href]')];
+const bad=/pcn|pdn|rohs|reach|statement|eccn|declaration/i;
+const t=a.filter(x=>/규격서|datasheet/i.test(x.textContent+' '+(x.getAttribute('aria-label')||''))).map(x=>x.href).filter(h=>/^http/.test(h)&&!bad.test(h));
+const p=a.map(x=>x.href).filter(h=>/\.pdf(\?|#|$)/i.test(h)&&!bad.test(h));
+const d=a.map(x=>x.href).filter(h=>/\/products\/detail\//.test(h));
+return JSON.stringify({u:location.href,t:[...new Set(t)],p:[...new Set(p)],d:[...new Set(d)]})})()"""
+
+
+def digikey_datasheet(mpn):  # 주문 품번이 정확할 때만 제품 페이지로 바로 감. 아니면 카테고리 요약 페이지라 링크 없음
+    loaded = "location.href.includes('/products/detail/') ? /규격서|Datasheet/i.test(document.body.innerText) : /검색 결과|results/i.test(document.body.innerText)"
+    r = browse("https://www.digikey.kr/ko/products/result?keywords=" + urllib.parse.quote(mpn), wait=loaded, js=DS_JS, ms=45000)  # Cloudflare 확인 화면이 몇 초 걸림
+    if r is None:
+        return None
+    r = json.loads(r)
+    return r["t"] + r["p"] if "/products/detail/" in r["u"] else []
+
+
+def jlc_datasheets(mpn):  # JLCPCB 검색 결과에 제조사 PDF 링크가 붙어 있음. 품번이 URL에 든 것부터
+    found = "/C[0-9]{4,}/.test(document.body.innerText)"  # 결과가 없으면 C번호가 끝내 안 나타남
+    r = browse("https://jlcpcb.com/parts/componentSearch?searchTxt=" + urllib.parse.quote(mpn), wait=found,
+               js=found + " ? " + DS_JS + " : '{\"p\":[]}'", ms=20000)
+    if r is None:
+        return None
+    r = json.loads(r)
+    key = re.sub(r"[^a-z0-9]", "", mpn.lower())[:8]
+    return sorted(r["p"], key=lambda h: key not in re.sub(r"[^a-z0-9]", "", h.lower()))
+
+
+def download(url, path):
+    url = url.replace("ti.com/cn/lit/", "ti.com/lit/")  # 중국어판 대신 영문판
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
+        b = r.read()
+    if not b.startswith(b"%PDF"):
+        raise RuntimeError("PDF 아님 (%s)" % url)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b)
+    return path
+
+
+def get_datasheet(mpn, out, lib_url=""):
+    # 순서: KiCad 라이브러리 URL → DigiKey 제품 페이지 → JLCPCB 검색 결과의 PDF 링크
+    found, log = [], []
+    sources = [("라이브러리", lambda: [lib_url] if lib_url.startswith("http") else []), ("DigiKey", lambda: digikey_datasheet(mpn)),
+               ("JLCPCB", lambda: jlc_datasheets(mpn))]
+    base = (re.match(r"[A-Za-z]+\d+", mpn) or [None])[0]
+    if base and base != mpn:  # 주문 품번이 아니면 결과가 없으므로 기본 품번(MCP73831-2-OT → MCP73831)으로 한 번 더
+        sources.append(("JLCPCB(%s)" % base, lambda: jlc_datasheets(base)))
+    for name, get in sources:
+        try:
+            urls = get()
+        except Exception as e:
+            log.append("%s 검색 실패: %s" % (name, e))
+            continue
+        if urls is None:  # Orca 필요한 경로
+            log.append("%s: 건너뜀(Orca 없음)" % name)
+            continue
+        for url in urls[:2]:
+            found.append(url)
+            try:
+                return download(url, out / (safe(mpn) + ".pdf")), url
+            except Exception as e:  # 제조사 서버가 스크립트 다운로드를 막는 경우가 있음
+                log.append("%s 링크 다운로드 실패: %s" % (name, e))
+        if not urls:
+            log.append("%s: 링크 없음" % name)
+    print("\n".join(log), file=sys.stderr)
+    return None, (found[0] if found else "")  # URL만 찾았으면 WebFetch·브라우저로 받게 돌려줌
+
+
+def octopart_summary(mpn):
+    t = browse("https://octopart.com/search?q=" + urllib.parse.quote(mpn), wait="document.body.innerText.includes(%s)" % json.dumps(mpn), ms=45000)
+    if t is None:
+        return None
+    i =t.find(mpn, t.find(mpn) + 1)  # 첫 번째는 검색어 표시
+    lines = [l.strip() for l in t[max(i, 0):].splitlines() if l.strip()]
+    return " | ".join(lines)[:2500]
+
+
+# 5. 부품 DB 카드
+CARD = """# {mpn}
+
+- 제조사: {mfr}
+- 설명: {desc}
+- 패키지: {pkg}
+- KiCad: 심볼 `{sym}`, 풋프린트 `{fp}`
+- LCSC: {lcsc}
+- 데이터시트: {ds}
+
+## 핵심 사양
+(데이터시트를 읽고 채움: 전압·전류 한계, 주요 특성값, 동작 온도)
+
+## 핀
+(핀 번호 · 이름 · 기능)
+
+## 레이아웃 권장
+(데이터시트 쪽번호와 함께: 디커플링, 배치, 열, 금지영역)
+
+## 실사용 메모
+(날짜 · 프로젝트 · 알게 된 점)
+
+## 사용 프로젝트
+"""
+
+
+def card(mpn, sym=None):
+    root = db_root()
+    path = root / "parts" / (safe(mpn) + ".md")
+    if path.exists():
+        print("이미 있음:", path)
+        return
+    e = next((x for x in sym_index() if x["id"] == sym), None) if sym else \
+        next((x for x in lib_search([mpn], 50) if x["id"].split(":")[1].lower() == mpn.lower()), None)
+    j = None
+    try:
+        cs, src = jlc_search(mpn, 50)
+        j = next((c for c in cs if c["mfr"].lower() == mpn.lower()), None) or \
+            min((c for c in cs if c["mfr"].lower().startswith(mpn.lower())), key=lambda c: len(c["mfr"]), default=None)  # KiCad 심볼명(AP2112K-3.3) → 주문 품번(AP2112K-3.3TRG1), 접미사가 짧은 것(클론 표기 제외)
+    except Exception as ex:
+        print("JLC 검색 실패:", ex, file=sys.stderr)
+    f, url = get_datasheet(mpn, root / "datasheets", e["ds"] if e else "")
+    if "x-oss-" in url:  # JLCPCB 서명 링크는 30분 뒤 만료되므로 서명을 뺀 주소만 적음
+        url = url.split("?")[0] + " (JLCPCB 임시 링크, 다시 받으려면 parts.py ds)"
+    ds =("`%s` (원본 %s)" % (f.relative_to(root).as_posix(), url)) if f else (url or "(못 찾음: 웹 검색 필요)")
+    lcsc = ("C%s (JLC %s, %s, 단가 %s, 참고값 %s %s)" % (j["lcsc"], j["class"], stock_text(j), price_text(j), src, date.today())) if j else "(없음)"
+    desc = (e and e["desc"]) or (j and j["description"][:120]) or ""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(CARD.format(mpn=mpn, mfr=(j and j.get("maker")) or "",desc=desc, pkg=(j and j["package"]) or "", sym=e["id"] if e else "(라이브러리에 없음)",
+                                fp=(e and e["fp"]) or "", lcsc=lcsc, ds=ds), encoding="utf-8")
+    idx = root / "INDEX.md"
+    if not idx.exists():
+        idx.write_text("# 부품 DB\n\n품번 | 설명 | 패키지\n\n", encoding="utf-8")
+    with idx.open("a", encoding="utf-8") as w:
+        w.write("- [%s](parts/%s.md) | %s | %s\n" % (mpn, safe(mpn), desc[:80], (j and j["package"]) or ""))
+    gi = root / ".gitignore"
+    if not gi.exists():
+        gi.write_text("datasheets/\n", encoding="utf-8")  # 데이터시트는 재배포하지 않고 카드의 원본 URL로 다시 받음
+    print("카드 생성:", path)
+    print("데이터시트:", ds)
+
+
+def find(words):
+    root = db_root()
+    ws = [w.lower() for w in words]
+    if not (root / "parts").is_dir():
+        print("부품 DB 없음 (%s). 첫 카드는 parts.py card <품번>" % root)
+        return
+    n = 0
+    for p in sorted((root / "parts").glob("*.md")):
+        t = p.read_text(encoding="utf-8").lower()
+        if all(w in t for w in ws):
+            n += 1
+            print(p.relative_to(root).as_posix(), "|", p.read_text(encoding="utf-8").splitlines()[3][2:][:100])
+    if not n:
+        print("일치하는 카드 없음")
+
+def bomdata(path, out):  # 종료 코드: 0 전부 조회됨, 1 일부 못 찾음, 2 입력 오류
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+    except OSError as e:
+        print("BOM 못 읽음: %s" % e, file=sys.stderr)
+        return 2
+    if not rows or "LCSC Part #" not in rows[0]:
+        print('BOM 에 "LCSC Part #" 열이 없음', file=sys.stderr)
+        return 2
+    nums = sorted({(r["LCSC Part #"] or "").strip().upper() for r in rows} - {""})
+    data, miss = {}, []
+    for n in nums:
+        c = lcsc_info(n) if re.fullmatch(r"C\d+", n) else None
+        if not c:
+            miss.append(n)
+        data[n] = {"mpn": c and c["mfr"], "class": c and c["class"], "stock": c and c["stock"], "price": c and c["price"],
+                   "source": "jlcsearch", "date": date.today().isoformat()}
+    Path(out).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    print("%d개 조회, 못 찾음 %d개%s -> %s" % (len(nums), len(miss), " (%s)" % ", ".join(miss) if miss else "", out))
+    print(JLC_NOTE % "jlcsearch")
+    return 1 if miss else 0
+
+
+def selftest():  # 네트워크 없이 파서·정렬·null 처리 점검
+    assert price_tiers("1-49:0.1089,50-149:0.0900,6000-:0.0833") == [(1, 0.1089), (50, 0.09), (6000, 0.0833)]
+    assert price_tiers("6000-:0.0833,1-49:0.1") == [(1, 0.1), (6000, 0.0833)] and price_tiers(None) == [] and price_tiers("") == []
+    mk = lambda cl, st, pr: {"class": cl, "stock": st, "price": pr}
+    cs = [mk("extended", 100, 0.01), mk("basic", 0, 0.5), mk("preferred", 5, 0.2), mk("basic", None, 0.3), mk("basic", 9, 0.4),
+          mk("basic", 9, None), mk("basic", 9, 0.1)]
+    got = [(c["class"], c["stock"], c["price"]) for c in sorted(cs, key=jlc_sort_key)]
+    assert got == [("basic", 9, 0.1), ("basic", 9, 0.4), ("basic", 9, None), ("basic", None, 0.3), ("basic", 0, 0.5),
+                   ("preferred", 5, 0.2), ("extended", 100, 0.01)], got
+    assert stock_text(mk("basic", None, None)) == "재고 확인 못 함" and stock_text(mk("basic", 0, None)) == "재고 0"
+    assert price_text(mk("basic", 1, None)) == "단가 없음" and price_text(mk("basic", 1, 0.1577)) == "$0.1577"
+    print("selftest 통과")
+
+
+PAGE_KEYS = {"핀": r"pin (description|configuration|function|definition|assignment)s?|pinout|pin out",
+             "절대최대정격": r"absolute maximum",
+             "권장동작": r"recommended operating",
+             "전기적특성": r"electrical characteristics",
+             "레이아웃": r"layout|pcb design|land pattern|footprint|keep-?out|placement guide",
+             "응용회로": r"typical application|application circuit|reference design|schematic",
+             "패키지": r"package (outline|dimension|information)|mechanical (data|drawing)"}
+
+
+def pages(pdf, extra):
+    import pypdfium2
+    d = pypdfium2.PdfDocument(pdf)
+    texts = [pg.get_textpage().get_text_range().lower() for pg in d]
+    keys = {w: re.escape(w) for w in extra} if extra else PAGE_KEYS
+    print("%s: %d쪽" % (pdf, len(texts)))
+    for name, rx in keys.items():
+        hits = []
+        for i, t in enumerate(texts):
+            n = len(re.findall(rx, t, re.I))
+            if n:
+                head = any(re.search(rx, l, re.I) for l in t.splitlines()[:12])  # 쪽 머리에 있으면 그 절의 본문일 가능성이 큼
+                hits.append((not head, -n, i + 1))
+        print("  %s: %s" % (name, ", ".join(str(h[2]) for h in sorted(hits)[:4]) or "-"))
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["--selftest"]:
+        selftest()
+        sys.exit(0)
+    need = {"lib": 1, "jlc": 1, "bomdata": 1, "ds": 1, "price": 1, "card": 1, "find": 1, "pages": 1, "text": 2}
+    if not a or a[0] not in need or len(a) - 1 < need[a[0]]:
+        sys.exit(__doc__)
+    cmd, rest = a[0], a[1:]
+    if cmd == "lib":
+        for e in lib_search(rest):
+            print("%s | %s | %s | %s" % (e["id"], e["fp"] or "-", e["desc"][:90], e["ds"] if e["ds"] not in ("", "~") else "-"))
+    elif cmd == "jlc":
+        cs, src = jlc_search(" ".join(rest))
+        for c in cs:
+            print("C%s | %s | %s | %s | %s | %s" % (c["lcsc"], c["mfr"], c["class"], stock_text(c), price_text(c), c["description"][:110]))
+        print(JLC_NOTE % src if cs else "검색 결과 없음 (조회 경로: %s). 품번 일부로 다시 검색하거나 웹 검색 필요" % src)
+    elif cmd == "bomdata":
+        if "-o" not in rest[1:] or rest.index("-o") + 1 >= len(rest):
+            print("사용: parts.py bomdata <bom.csv> -o <parts.json>", file=sys.stderr)
+            sys.exit(2)
+        sys.exit(bomdata(rest[0], rest[rest.index("-o") + 1]))
+    elif cmd == "ds":
+        out = Path(rest[rest.index("--out") + 1]) if "--out" in rest else db_root() / "datasheets"
+        f, url = get_datasheet(rest[0], out)
+        print(f if f else "다운로드 실패", url)
+    elif cmd == "price":
+        print(octopart_summary(rest[0]) or "건너뜀(Orca 없음): Octopart 가격 비교")
+    elif cmd == "card":
+        card(rest[0], rest[rest.index("--sym") + 1] if "--sym" in rest else None)
+    elif cmd == "find":
+        find(rest)
+    elif cmd == "pages":
+        pages(rest[0], rest[1:])
+    elif cmd == "text":
+        import pypdfium2
+        d = pypdfium2.PdfDocument(rest[0])
+        for part in rest[1].split(","):
+            lo, _, hi = part.partition("-")
+            for n in range(int(lo), int(hi or lo) + 1):
+                if 1 <= n <= len(d):
+                    print(f"=== {n}쪽 ===\n" + d[n - 1].get_textpage().get_text_range())
