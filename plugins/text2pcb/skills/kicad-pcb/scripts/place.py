@@ -3,7 +3,7 @@
 #       python place.py --selftest        (kce·KiCad 없이 도는 자체 점검)
 #   전제: kce pcb update 로 풋프린트가 보드에 들어와 있음(위치는 아무 데나). 규칙은 references/placement.md
 #   결과: 보드 폴더에 place.json(kce run 용, 재현용) 저장 + 적용. --dry-run 이면 파일만 저장하고 보드는 그대로
-#   --at 은 외곽 왼쪽 위(기본 100,100), --holes 기본 4. 수치 기준은 design-defaults.json 과 design-rules.json (layout.load_cfg)
+#   --at 은 외곽 왼쪽 위(기본 100,100), --holes 는 장착 구멍 총 개수(회로도에서 온 H* 포함, 기본 4, 기존 H* 가 더 많으면 그 개수). 수치 기준은 design-defaults.json 과 design-rules.json (layout.load_cfg)
 #   kce pcb place near 대신 직접 자리를 찾음: kce 는 안테나 금지영역까지 덮는 RF 모듈 코트야드를 장애물로 봐서 모듈 둘레 부품을 멀리 밀어냄
 #   종료 코드: 0 성공, 1 일부 부품을 못 놓음(남은 일 참고), 2 실행 못 함(사용법 오류, kce 실패)
 import sys, os, re, json, math, glob, shutil, tempfile, subprocess
@@ -354,8 +354,11 @@ def make_plan(parts, B, n_holes, forced, K):
         steps.append(["pcb", "move", pz["ref"], "--at", "%s,%s" % (num(pz["x"]), num(pz["y"])), "--rotation", num(pz["rot"])])
 
     # 1) 장착 구멍 좌표(이미 있는 H* 는 옮기고 모자라면 새로 만듦). RF 모듈의 안테나 금지영역은 2) 뒤에 피함
-    pts = hole_pts(B, n_holes, K["hole_keep_mm"])
     old = cls["hole"]
+    if n_holes < len(old) in (2, 4):  # 회로도에서 온 H* 를 --holes 0 으로 두면 아무 데나 남음, 있는 개수만큼 모서리로
+        lines.append("1-1) --holes %d 보다 기존 장착 구멍(%s)이 많아 %d개 모두 모서리로 옮김" % (n_holes, ", ".join(old), len(old)))
+        n_holes = len(old)
+    pts = hole_pts(B, n_holes, K["hole_keep_mm"])
     holes = pts + [(parts[r]["x"], parts[r]["y"]) for r in old[len(pts):]]
     if old[len(pts):]:
         todo.append("기존 장착 구멍 %s 는 옮기지 않음(--holes %d 보다 많음), 필요 없으면 삭제" % (", ".join(old[len(pts):]), n_holes))
@@ -577,6 +580,10 @@ def selftest():
     for r, z in pl.items():
         assert inside(z["solid"], B) and all(dist(z["solid"], hx, hy) >= K["hole_keep_mm"] for hx, hy in hole_pts(B, 4, 3.5)), r
     assert pl["J1"]["court"][3] <= 145 and 145 - pl["J1"]["court"][3] < K["edge_gap_mm"] and pl["U1"]["solid"][1] >= 100 and pl["U1"]["rot"] == 0
+    # 9-1) 회로도에서 온 H1·H2 가 있으면 --holes 0 이어도 둘 다 모서리로 옮기고 새로 만들지 않음
+    p2 = dict(parts, H2=dict(parts["H1"], ref="H2"))
+    st = make_plan(p2, B, 0, {}, K)["steps"]
+    assert sorted(s[2] for s in st if s[1] == "move" and s[2].startswith("H")) == ["H1", "H2"] and not any(s[1] == "add-footprint" for s in st)
     # 10) 인자: --edge 를 여러 번 주든 한 번에 여러 값을 주든 같음
     e = {"J1": "bottom", "J2": "right", "SW1": "left"}
     assert parse(["p", "--size", "50,40", "--edge", "J1=bottom", "--edge", "J2=right", "--edge", "SW1=left", "--holes", "2"])[1]["edge"] == e
