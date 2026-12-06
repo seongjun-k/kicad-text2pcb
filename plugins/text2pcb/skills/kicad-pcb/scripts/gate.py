@@ -255,6 +255,17 @@ def check_pinpad(pro, g, why):
     return judge(name, len(comps), checked, bad, "", items)
 
 
+# 15-4. JLC 부품 구멍 사용자 규칙(references/new-board.md 1단계와 같은 값)이 .kicad_dru 에 없는 항목 목록을 돌려주는 함수
+JLC_HOLE_RULES = (("hole_to_hole", 0.45, "구멍 간 0.45mm"), ("hole_clearance", 0.28, "PTH-구리 0.28mm"))  # [mm]
+
+
+def jlc_rules_missing(dru_text):
+    have = {}
+    for k, v in re.findall(r"\(constraint (hole_to_hole|hole_clearance) \(min ([\d.]+)mm\)\)", dru_text):
+        have[k] = max(have.get(k, 0.0), float(v))
+    return [desc for k, mn, desc in JLC_HOLE_RULES if have.get(k, 0.0) < mn]
+
+
 # 16. 전체 실행: 검사 목록, 검사 없음 구간, 지표를 (checks, zones, values) 로 돌려주는 함수
 def run_all(pro):
     pcb, sch = pro.with_suffix(".kicad_pcb"), pro.with_suffix(".kicad_sch")
@@ -290,6 +301,10 @@ def run_all(pro):
     values["packs"] = applied_packs(layers, names, pcb.read_text(encoding="utf-8", errors="replace"))
     if spec.is_file() and MAINS_OK.search(spec.read_text(encoding="utf-8", errors="replace")):
         zones.append("고전압 구간 검사 없음 (상용 교류 허용, 연면 거리·퓨즈는 사람이 확인)")
+    dru = pro.with_suffix(".kicad_dru")
+    miss = jlc_rules_missing(dru.read_text(encoding="utf-8", errors="replace") if dru.is_file() else "")
+    if miss:
+        zones.append("JLC 부품 구멍 규칙 없음 (%s, new-board.md 1단계 custom-add)" % ", ".join(miss))
     return checks, zones, values
 
 
@@ -336,6 +351,9 @@ def selftest():
     assert pinpad_mismatch([("U1", ["9", "10", "2"], False)], {"U1": ["1"]})[2] == ["U1 핀 2, 9, 10 → 패드 없음"]
     assert pinpad_mismatch([], {}) == (0, 0, [])
     assert "적용 규칙 팩: 4layer" in render("x", [], [], "통과", ["4layer"])
+    dru = '(rule "a"\n\t(constraint hole_to_hole (min 0.45mm))\n\t(condition "A.Type == \'Pad\'"))\n(rule "b"\n\t(constraint hole_clearance (min 0.28mm)))'
+    assert jlc_rules_missing(dru) == [] and len(jlc_rules_missing("")) == 2
+    assert jlc_rules_missing("(constraint hole_to_hole (min 0.25mm))") == ["구멍 간 0.45mm", "PTH-구리 0.28mm"]
     print("gate selftest 통과")
 
 
