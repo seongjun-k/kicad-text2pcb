@@ -9,10 +9,15 @@ From one request such as "make an ESP32-C3 temperature/humidity logger", the age
 
 **Language**: Korean and English. The agent asks and reports in the language you write in. Skill docs are in English; script output is in Korean (the agent reads it and summarizes it in your language).
 
+## Why
+
+I had been building software well with AI agents, but circuits and PCBs (EDA) were a different story: a lot to learn, and nearly out of reach without experience. This plugin is my attempt to lower that wall.
+The goal is that someone new to EDA, or used to vibe coding, can describe the board they want and let the agent take it the rest of the way. There are already several KiCad tools for agents, but each covers a different part, and stitching them together was left to the user. I wanted to try them out and combine them into one tool that runs from start to finish on a single request. Getting the same result with fewer tokens is part of the work too.
+
 ## Status
 
 - **Not verified on real hardware**: no board made with this harness has been fabricated and tested yet. Before ordering, a person should review the schematic and the "to check" items in the final report.
-- **Claude Code**: tested end to end on an ESP32 board (ERC/DRC 0, fab files generated). About 40 minutes and about $10 of usage per board.
+- **Claude Code**: tested end to end on an ESP32 board (ERC/DRC 0, fab files generated). About 20 to 90 minutes and about $5 to $9 of usage per board, depending on its size.
 - **Codex**: the manifest and skills are included, and plugin installation (marketplace add and install) has been checked. Making a board with Codex has not been tried yet, and the author has no near-term plan to test it. If you try it, a short note in an issue would help a lot.
 - **Tested on Windows only**: there is per-OS code for KiCad path lookup and process control on Linux and Mac, but it has not been run yet, and the author has no near-term plan to test it. If something breaks, please open an issue and it will be fixed.
 
@@ -142,6 +147,13 @@ Issues and PRs are very welcome. Bug reports and notes from real use help a lot.
 ## License
 
 MIT ([LICENSE](LICENSE)).
+
+### Boards you make
+
+The schematics, PCBs and fab files you make with this plugin are yours. The author claims no rights in them; use, sell or publish them freely, for personal or commercial use. No credit is required.
+
+- Symbols, footprints and 3D models on the board follow their own library licenses. The KiCad libraries carry an exception so that designs and generated files using them need not follow the library license or credit it ([KiCad library license](https://www.kicad.org/libraries/license/)). For parts fetched with easyeda2kicad, check the terms of their source.
+- Results come with no warranty (same as the MIT license). Have a person review them before ordering or building.
 
 ## Acknowledgements
 
