@@ -58,6 +58,17 @@ def fast(step):
     return step + ["--allow-merge"] if step[:2] in (["sch", "wire"], ["sch", "power"]) else step
 
 
+def nc_only(ver):
+    """verify 불일치가 no_connect 에 빠진 핀뿐이면 그 핀 목록, 아니면 None 을 돌려주는 함수.
+    빠진 핀은 KiCad 가 'unconnected-(...)' 이름의 한 핀 넷으로 내보내 extra_nets 에만 나타남"""
+    extra = ver.get("extra_nets") or []
+    if not extra or any(ver.get(k) for k in ("missing_nets", "missing_components")):
+        return None
+    if all(e["name"].startswith("unconnected-") and len(e["pins"]) == 1 for e in extra):
+        return [e["pins"][0] for e in extra]
+    return None
+
+
 def selftest():
     assert power_angle("power:GND", [0, 1]) == 0 and power_angle("power:GND", [0, -1]) == 180
     assert power_angle("power:+3V3", [0, -1]) == 0 and power_angle("power:+3V3", [0, 1]) == 180
@@ -69,6 +80,11 @@ def selftest():
     assert wired_ok(["A:1", "B:1"], [["A:1", "B:1", "vh"]])
     assert fast(["sch", "wire", "0,0;1,1"])[-1] == "--allow-merge" and fast(["sch", "power", "GND"])[-1] == "--allow-merge"
     assert fast(["sch", "connect", "A:1", "B:1"]) == ["sch", "connect", "A:1", "B:1"] and fast(["sch", "label", "X"]) == ["sch", "label", "X"]
+    nc = {"name": "unconnected-(U1-IO1-Pad39)", "pins": ["U1:39"]}
+    assert nc_only({"extra_nets": [nc]}) == ["U1:39"]
+    assert nc_only({"extra_nets": [nc, {"name": "/SDA", "pins": ["U1:4", "R1:1"]}]}) is None
+    assert nc_only({"extra_nets": [nc], "missing_nets": [{"name": "X", "pins": ["A:1", "B:1"]}]}) is None
+    assert nc_only({"match": False}) is None
     print("selftest ok")
 
 
@@ -109,7 +125,10 @@ def main(proj, intent_path, style_path):
     shutil.copy(sch, sch + ".bak")
     n = draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard=False)
     ver = kce(proj, "sch", "verify", "--expect", intent_path)
-    if not ver.get("match"):  # 어느 단계가 넷을 합쳤는지 kce 가 단계 번호로 알려 주도록 검사를 켜고 다시 그림
+    nc = None if ver.get("match") else nc_only(ver)
+    if nc:  # 다시 그려도 같은 결과라 느린 재작도(넷 합침 검사)를 건너뜀
+        print("intent.json 의 no_connect 에 빠진 핀 %d개 (쓰지 않는 핀이면 no_connect 에 넣고 다시 실행): %s" % (len(nc), json.dumps(nc)))
+    elif not ver.get("match"):  # 어느 단계가 넷을 합쳤는지 kce 가 단계 번호로 알려 주도록 검사를 켜고 다시 그림
         print("verify 불일치 → 단계별 넷 합침 검사를 켜고 다시 그림")
         n = draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard=True)
         ver = kce(proj, "sch", "verify", "--expect", intent_path)
@@ -118,9 +137,9 @@ def main(proj, intent_path, style_path):
     erc = kce(proj, "check", "erc")
     ok = bool(ver.get("match")) and erc.get("errors", 1) == 0
     print("단계 %d · verify match=%s · ERC 오류 %s 경고 %s" % (n, ver.get("match"), erc.get("errors"), erc.get("warnings")))
-    if not ver.get("match"):
+    if not ver.get("match") and not nc:
         print({k: ver.get(k) for k in ("missing_nets", "extra_nets", "unconnected_pins", "missing_components") if ver.get(k)})
-    for v in (erc.get("violations") or [])[:15]:
+    for v in (erc.get("violations") or [])[:0 if nc else 15]:  # 빠진 no_connect 는 핀마다 ERC 오류라 위 목록으로 대신함
         print("  ERC", v.get("severity"), v.get("type"), [i.get("pos") for i in v.get("items", [])])
     sys.exit(0 if ok else 1)
 

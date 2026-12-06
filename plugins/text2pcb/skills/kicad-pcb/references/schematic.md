@@ -17,7 +17,7 @@ Format of `kce --json info schema netlist-intent`:
 - Add power flags only with the `--power-flags` option. Also writing `power_flags` in intent adds them twice, giving ERC `pin_to_pin` errors.
 - `kce --json -p $P sch apply $P/intent.json --power-flags` → until `match` in the result is true, read `missing_nets`, `extra_nets`, `unconnected_pins`, fix intent and apply again.
 - If you change a net's pins and apply again, old labels and power flags remain (`--prune` does not remove labels either). Reset to an empty schematic, then apply: copy an empty `.kicad_sch` made with `kce project new` in a temp folder over it.
-- Bulk unused pins: `kce -p $P sch no-connect --all-unconnected --ref U1`. ERC: `kce --json -p $P check erc` 0 errors (each violation comes with a `fix` command).
+- List every unused pin (for a module, all spare GPIOs) in intent `no_connect`. `schstyle.py` redraws from intent, so no-connect flags added later with `kce -p $P sch no-connect --all-unconnected --ref U1` are lost on the next redraw. If some are missing, `schstyle.py` prints them as "no_connect 에 빠진 핀". ERC: `kce --json -p $P check erc` 0 errors (each violation comes with a `fix` command).
 - The apply above is for net verification. Redraw the schematic shown to people in section 2 (with apply alone every net is a label and parts are scattered).
 
 ## 2. Schematic tidying = sch-style.json + `schstyle.py` (intent.json is the net authority, style only sets appearance)
