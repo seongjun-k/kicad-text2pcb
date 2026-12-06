@@ -3,6 +3,11 @@
   "version": "0.3.0",
   "description": "KiCad 10 PCB and schematic design from one request: work rules, 45° routing, DRC, render scripts, KiCad restart / KiCad 10 PCB·회로도 작업 규칙, 45° 배선·DRC·렌더 스크립트, KiCad 재시작",
   "author": {
-    "name": "seongjun-k"
-  }
+    "name": "seongjun-k",
+    "url": "https://github.com/seongjun-k"
+  },
+  "homepage": "https://github.com/seongjun-k/kicad-text2pcb",
+  "repository": "https://github.com/seongjun-k/kicad-text2pcb",
+  "license": "MIT",
+  "keywords": ["kicad", "pcb", "schematic", "electronics", "jlcpcb"]
 }
