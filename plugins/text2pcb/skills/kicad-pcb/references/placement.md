@@ -1,6 +1,7 @@
 # Placement rules
 
 Read at the placement stage (step 4 of a new board, moving parts on an existing board). Do not break them because routing would be easier; if tangled, change the pin assignment.
+On a new board, the first placement always comes from `scripts/place.py` (`new-board.md` step 4); use these rules to check and fix its draft, not to place every part by hand.
 Numeric thresholds are in `scripts/design-defaults.json`, overridden per top-level key by `design-rules.json` in the board folder. The numbers below are one representative value of the defaults. `layout.py check` attaches a reason sentence to every violation.
 What `layout.py check` measures (key names in `design-defaults.json`; no need to read the script):
 - Decoupling: a 2-pad `C*` of at most `decap_c_max_f` (1.1µF, so a 10µF bulk is not checked) with one pad on a power net (`power_net` regex) and the other on GND. Distance = from that power pad's center to the nearest edge of the closest `U*` pad on the same net, limit `decap_max_mm`.
