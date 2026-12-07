@@ -297,12 +297,48 @@ def pack(sizes, paper):
     return out, ok
 
 
+def pack_fill(sizes, paper, gap):
+    """줄 맞춤이 넘칠 때: 블록을 순서대로 가장 위, 그다음 가장 왼쪽 빈자리(다른 블록과 gap 이상)에 채운 왼쪽 위 좌표 목록과 다 들어갔는지를 돌려주는 함수"""
+    W, H = PAPER[paper]
+    x0, y0, x1, y1 = BORDER, BORDER, W - BORDER, H - BORDER
+    title = (x1 - TITLE[0], y1 - TITLE[1], x1, y1)
+    placed, out, ok = [], [], True
+    for w, h in sizes:
+        r = next(((x, y, x + w, y + h) for y in sorted({y0} | {q[3] + gap for q in placed})
+                  for x in sorted({x0} | {q[2] + gap for q in placed})
+                  if x + w <= x1 + 1e-6 and y + h <= y1 + 1e-6 and not hit((x, y, x + w, y + h), title)
+                  and not any(hit((x - gap + 1e-6, y - gap + 1e-6, x + w + gap - 1e-6, y + h + gap - 1e-6), q) for q in placed)), None)
+        if r is None:  # 자리 없음: 맨 아래에 두고 실패로 알림
+            ok = False
+            yb = max([y0] + [q[3] + gap for q in placed])
+            r = (x0, yb, x0 + w, yb + h)
+        placed.append(r)
+        out.append(r[:2])
+    return out, ok
+
+
 def layout_all(blocks, paper):
-    """블록마다 (dx, dy) 이동량(격자 배수)과 다 들어갔는지를 돌려주는 함수. blocks = [(이름, {ref: (x, y, a, 상자)})]"""
+    """블록마다 (dx, dy) 이동량(격자 배수), 다 들어갔는지, 쓴 방법 설명을 돌려주는 함수. blocks = [(이름, {ref: (x, y, a, 상자)})]
+    줄 맞춤(왼쪽→오른쪽) → 빈자리 채우기(블록 간격 BLOCK_GAP) → 빈자리 채우기(간격 절반) 순으로 들어가는 첫 방법"""
     boxes = [bbox([o for v in pl.values() for o in v[3]]) for _, pl in blocks]
-    pos, ok = pack([(b[2] - b[0] + G, b[3] - b[1] + G) for b in boxes], paper)  # 격자 맞춤으로 밀리는 몫 G
+    sizes = [(b[2] - b[0] + G, b[3] - b[1] + G) for b in boxes]  # 격자 맞춤으로 밀리는 몫 G
+    tall = sorted(range(len(sizes)), key=lambda i: -sizes[i][1])
+
+    def fill_tall(gap):  # 높은 블록부터 채우고 원래 순서로 되돌림
+        p, ok = pack_fill([sizes[i] for i in tall], paper, gap)
+        out = [None] * len(sizes)
+        for j, i in enumerate(tall):
+            out[i] = p[j]
+        return out, ok
+    tries = [(lambda: pack(sizes, paper), ""), (lambda: pack_fill(sizes, paper, BLOCK_GAP), "줄 맞춤이 넘쳐 빈자리 채우기로 늘어놓음"),
+             (lambda: fill_tall(BLOCK_GAP), "줄 맞춤이 넘쳐 높은 블록부터 빈자리 채우기로 늘어놓음"),
+             (lambda: fill_tall(BLOCK_GAP / 2), "블록 간격을 %.1fmm 로 줄여 높은 블록부터 늘어놓음" % (BLOCK_GAP / 2))]
+    for f, how in tries:
+        pos, ok = f()
+        if ok:
+            break
     shifts = [(math.ceil((px - b[0]) / G - 1e-9) * G, math.ceil((py - b[1]) / G - 1e-9) * G) for (px, py), b in zip(pos, boxes)]
-    return [(round(sx, 2), round(sy, 2)) for sx, sy in shifts], ok
+    return [(round(sx, 2), round(sy, 2)) for sx, sy in shifts], ok, how
 
 
 def plan(intent, syms, K, paper=None):
@@ -340,24 +376,28 @@ def plan(intent, syms, K, paper=None):
             todo.append("%s 블록에서 자리를 못 찾음: %s" % (a, ", ".join(f)))
             fail = True
     extra = orphan + holes
-    if extra:  # 붙을 곳 없는 부품·장착 구멍: 한 줄로
-        pl, x = {}, 0.0
-        for r in extra:
+    if extra:  # 붙을 곳 없는 부품·장착 구멍: 한 줄에 둘씩(한 줄로 길게 늘이면 A4 에 안 들어감)
+        pl, x, y, row = {}, 0.0, 0.0, 0.0
+        for i, r in enumerate(extra):
             pa = pins_at(syms.get(comp[r]["lib_id"], []), 0)
             rs = shape(pa, netsof[r], power, 0 if pa else len(comp[r].get("value", "")) * CHAR)
             b = bbox(rs)
-            ox = snap(x - b[0] + G / 2)
-            pl[r] = (ox, 0.0, 0, move(rs, ox, 0))
-            x = ox + b[2]
+            if i and i % 2 == 0:
+                x, y, row = 0.0, snap(y + row + G), 0.0
+            ox, oy = snap(x - b[0] + G / 2), snap(y - b[1])
+            pl[r] = (ox, oy, 0, move(rs, ox, oy))
+            x, row = ox + b[2], max(row, b[3] - b[1])
         blocks.append(("%s(%s)" % (extra[0], KIND_KO["misc"]), pl))
         if orphan:
             todo.append("넷을 공유하는 앵커가 없어 기타 줄에 놓음: %s" % ", ".join(orphan))
 
     papers = [paper] if paper else ["A4", "A3"]
     for pp in papers:
-        shifts, ok = layout_all(blocks, pp)
+        shifts, ok, how = layout_all(blocks, pp)
         if ok:
             break
+    if ok and how:
+        lines.append("%s: %s" % (pp, how))
     if not paper and pp == "A3" and ok:
         lines.append("A4 에 안 들어가 A3 로 바꿈 (style.json 의 \"paper\": \"A3\")")
     if not ok:
@@ -457,6 +497,14 @@ def selftest():
     pos, ok = pack([(100, 50), (100, 50), (100, 50)], "A4")
     assert ok and pos[0] == (BORDER, BORDER) and pos[2][0] == BORDER and pos[2][1] > BORDER
     assert not pack([(100, 150)] * 4, "A4")[1] and pack([(100, 60)] * 4, "A3")[1]
+    # 빈자리 채우기: 줄 맞춤은 넘치는 크기(높은 블록 하나 + 낮은 블록 셋)가 A4 에 들어가고, 블록끼리 gap 이상 떨어지며 표제란을 피함
+    sz = [(120, 150), (100, 40), (100, 40), (100, 40)]
+    assert not pack(sz, "A4")[1]
+    pos, ok = pack_fill(sz, "A4", 12.7)
+    rs = [(x, y, x + w, y + h) for (x, y), (w, h) in zip(pos, sz)]
+    W, H = PAPER["A4"]
+    assert ok and not any(hit(r, (W - BORDER - TITLE[0], H - BORDER - TITLE[1], W - BORDER, H - BORDER)) for r in rs)
+    assert all(not hit((a[0] - 12.69, a[1] - 12.69, a[2] + 12.69, a[3] + 12.69), b) for i, a in enumerate(rs) for b in rs[i + 1:])
     print("selftest 통과")
 
 
