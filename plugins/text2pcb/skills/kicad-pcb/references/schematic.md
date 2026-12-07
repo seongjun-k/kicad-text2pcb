@@ -13,6 +13,7 @@ Format of `kce --json info schema netlist-intent`:
 ```
 - For every mounted part put `MPN` (manufacturer part number, 2nd column of the `parts.py jlc` result) and `LCSC` in `fields`. Same for resistors and capacitors. The `review.py` ship verdict counts parts with an empty MPN as FAIL.
 - Pins are `REF:number` (name also works). Include every GND pin of the same net and the exposed pad (EP). Check pin numbers in the symbol: find the lib_id with `parts.py lib`, then `kce --json lib sym show <lib_id>`.
+- Fill `at`/`angle` with `python scripts/schplace.py $P/intent.json` first: it groups parts into blocks (power input → regulators → other ICs → MCU → connectors), puts each 2-pin part next to the pin it serves, picks A4 or A3 and prints the paper to use in sch-style. Do not recompute every coordinate by hand; after the first `schstyle.py` render, move only the few parts that look wrong with `place` in sch-style.
 - Give every part `at` (schematic coordinates in mm, multiples of 2.54). If omitted, auto-placement stacks symbols on top of each other, labels of different nets touch and short them; if not a multiple of 2.54, ERC `endpoint_off_grid` floods. Group by block and space blocks 25mm or more apart.
 - Add power flags only with the `--power-flags` option. Also writing `power_flags` in intent adds them twice, giving ERC `pin_to_pin` errors.
 - `kce --json -p $P sch apply $P/intent.json --power-flags` → until `match` in the result is true, read `missing_nets`, `extra_nets`, `unconnected_pins`, fix intent and apply again.

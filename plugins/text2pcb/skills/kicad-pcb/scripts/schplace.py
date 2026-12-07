@@ -1,0 +1,535 @@
+# 회로도 기호 자동 배치 초안 — intent.json 의 부품마다 at·angle 을 규칙으로 정해 채움. 그리기는 schstyle.py 가 이 좌표로 함
+# 사용: python schplace.py <intent.json> [--paper A4|A3] [--dry-run]
+#       python schplace.py --selftest        (kce 없이 도는 자체 점검)
+#   규칙은 references/schematic.md "Schematic rules": 앵커(핀 3개 이상인 부품, 커넥터 J*) + 거기 붙는 2핀 부품 = 블록,
+#   블록은 신호 흐름(전원 입력 → 레귤레이터·충전 → 그 외 IC → MCU → 나머지 커넥터) 순서로 왼쪽→오른쪽, 넘치면 다음 줄
+#   핀 좌표는 kce lib sym show (lib_id 마다 한 번). 덮어쓰기 전 intent.json.bak 저장, --dry-run 이면 요약만 출력
+#   --paper 를 주지 않으면 A4 에 안 들어갈 때 A3 로 바꿈. 고른 용지는 style.json 의 "paper" 에 넣어야 함
+#   종료 코드: 0 성공, 1 일부 못 놓음·겹침·용지 밖 남음(남은 일 참고), 2 실행 못 함(사용법 오류, kce 실패)
+import sys, os, re, json, math, shutil, subprocess
+from concurrent.futures import ThreadPoolExecutor
+import layout
+from place import rot_off, natkey, is_gnd, power_inputs, regulators, decap_refs, pick_pin
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+G = 2.54          # [mm] 기호 좌표 격자
+SAT_GAP = 5.08    # [mm] 앵커 핀 연결점 ~ 2핀 부품 상자(여유 포함) 최소 거리. 여유 2.54 를 더하면 몸체까지 7.62
+BLOCK_GAP = 25.4  # [mm] 블록 상자 사이 간격
+BODY = 2.54       # [mm] 핀 없는 쪽으로 넓히는 몸체 폭
+MARGIN = 2.54     # [mm] 상자 둘레 여유(Reference·Value 글자 자리)
+CHAR = 1.27       # [mm] 필드 글자 하나 폭 (글자 크기 1.27 기준 어림값)
+LABEL_CHAR = 1.5  # [mm] 넷 라벨 글자 하나 폭, 핀 끝 ~ 라벨 사이 선 LABEL_STUB 별도 (USB_D+ 라벨 약 11mm, PDF 2026-12-07 측정)
+LABEL_STUB = 2.54  # [mm]
+POWER_LEN = 7.62  # [mm] 전원 핀 바깥쪽 자리: 선 2.54 + 전원 심볼
+POWER_HALF = 2.54  # [mm] 전원 심볼 자리 반폭(심볼 이름 글자 포함)
+NC_LEN = 1.27     # [mm] 연결 안 함 표시 자리
+SEARCH = 24       # 2핀 부품 자리 찾기 범위(격자 칸 수, 앵커 핀에서 바깥쪽·변 방향 각각) (임의 값, 큰 보드에서 확인 후 조정 필요)
+BORDER = 12.7     # [mm] 용지 테두리 여유
+PAPER = {"A4": (297.0, 210.0), "A3": (420.0, 297.0)}  # [mm] 가로 x 세로
+TITLE = (116.84, 38.1)  # [mm] 오른쪽 아래 표제란 자리(가로, 세로) (KiCad 기본 표제란 어림값, 다른 양식이면 조정 필요)
+KCE_TIMEOUT = 60  # [s] kce 호출 하나의 제한 시간 (임의 값, 느린 PC 에서 확인 후 조정 필요)
+KIND_KO = {"pin": "전원 입력", "reg": "레귤레이터·충전", "ic": "IC", "mcu": "MCU", "conn": "커넥터", "misc": "기타"}
+
+
+# 1. 격자·핀 좌표 계산 (기호 좌표계는 y 위가 +, 회로도는 y 아래가 +)
+def snap(v):
+    return round(round(v / G) * G, 2)
+
+
+def pins_at(pins, angle):
+    """기호 핀들을 회전 angle 로 놓았을 때 원점 기준 화면 좌표 [(번호, x, y, 바깥쪽 dx, dy)] 를 돌려주는 함수.
+    orientation 은 핀 끝(연결점)에서 몸체 쪽 방향이라 바깥쪽은 그 반대"""
+    k = round(angle / 90) % 4
+    out = []
+    for p in pins:
+        x, y = rot_off(p["x"], -p["y"], k)
+        a = math.radians(p["orientation"])
+        ox, oy = rot_off(-round(math.cos(a)), round(math.sin(a)), k)
+        out.append((p["number"], round(x, 3), round(y, 3), ox, oy))
+    return out
+
+
+def hit(a, b):  # 두 상자가 겹치는지(맞닿기만 하면 겹치지 않음)
+    e = 1e-6
+    return a[0] < b[2] - e and b[0] < a[2] - e and a[1] < b[3] - e and b[1] < a[3] - e
+
+
+def bbox(rects):
+    return (min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects))
+
+
+def move(rects, x, y):
+    return [(r[0] + x, r[1] + y, r[2] + x, r[3] + y) for r in rects]
+
+
+def label_len(net, power):  # 핀 바깥쪽으로 라벨·전원 심볼이 차지하는 길이 [mm]
+    if net is None:
+        return NC_LEN
+    return POWER_LEN if power(net) else LABEL_STUB + LABEL_CHAR * len(net.lstrip("/"))
+
+
+def shape(pa, netof, power, text=0):
+    """회전된 핀 목록 pa 로 겹침 검사용 상자 목록(원점 기준)을 만드는 함수.
+    첫 상자 = 핀 연결점 범위를 핀 없는 쪽으로 BODY 만큼 넓히고 MARGIN 을 더한 몸체, 나머지 = 핀마다 바깥쪽 라벨 자리(폭 ±1.27, 전원 심볼은 ±POWER_HALF).
+    text 는 세로 2핀 부품 오른쪽 필드 글자 폭, 핀 없는 기호는 Value 글자 폭 [mm]"""
+    if not pa:  # 핀 없는 기호(장착 구멍): 아래 Value 글자 폭 text 만큼 가로로
+        w = max(BODY, text / 2)
+        return [(-w - MARGIN, -BODY - MARGIN, w + MARGIN, BODY + MARGIN)]
+    xs, ys = [p[1] for p in pa], [p[2] for p in pa]
+    sides = {(p[3], p[4]) for p in pa}
+    b = [min(xs) - (0 if (-1, 0) in sides else BODY), min(ys) - (0 if (0, -1) in sides else BODY),
+         max(xs) + (0 if (1, 0) in sides else BODY), max(ys) + (0 if (0, 1) in sides else BODY)]
+    b = [b[0] - MARGIN, b[1] - MARGIN, b[2] + MARGIN + text, b[3] + MARGIN]
+    out = [tuple(b)]
+    for n, x, y, ox, oy in pa:
+        L = label_len(netof.get(n), power) if n in netof else 0
+        if not L:
+            continue
+        net = netof.get(n)
+        if net and power(net) and ox:  # 가로로 나간 전원 핀: 짧은 선 끝에 심볼이 서므로 레일은 위로, GND 는 아래로 POWER_LEN
+            ex = x + ox * (POWER_LEN - POWER_HALF)
+            up = (POWER_LEN, CHAR) if not is_gnd(net) else (CHAR, POWER_LEN)
+            out.append((min(x, ex - POWER_HALF), y - up[0], max(x, ex + POWER_HALF), y + up[1]))
+            continue
+        h = POWER_HALF if net and power(net) else CHAR  # 라벨 자리 반폭
+        ex, ey = x + ox * L, y + oy * L
+        out.append((min(x, ex) - (h if ox == 0 else 0), min(y, ey) - (h if oy == 0 else 0),
+                    max(x, ex) + (h if ox == 0 else 0), max(y, ey) + (h if oy == 0 else 0)))
+    return out
+
+
+# 2. 부품 분류와 2핀 부품의 붙을 자리 (place.py 의 앵커·디커플링 우선순위)
+def make_parts(intent, syms):
+    """intent + 기호 핀으로 place.py 함수가 쓰는 부품 dict {ref: {pads, npads, fpid, value, rf, hole}} 를 만드는 함수"""
+    netof = {pin: n["name"] for n in intent["nets"] for pin in n["pins"]}
+    parts = {}
+    for c in intent["components"]:
+        pins = syms.get(c["lib_id"], [])
+        pads = [dict(n=p["number"], net=netof.get("%s:%s" % (c["ref"], p["number"]), "")) for p in pins]
+        parts[c["ref"]] = dict(pads=pads, npads=len(pads), fpid=c.get("footprint", ""), value=c.get("value", ""),
+                               rf=c["lib_id"].startswith("RF_Module:") or c.get("footprint", "").startswith("RF_Module:"),
+                               hole=not pads)
+    return parts
+
+
+def is_anchor(ref, p):  # 핀 3개 이상이거나 커넥터
+    return p["npads"] >= 3 or (bool(re.match(r"^J\d", ref)) and p["npads"] > 0)
+
+
+def order_anchors(parts, anchors, K):
+    """앵커를 블록 순서로 정렬해 [(ref, 종류)] 를 돌려주는 함수. 종류: pin(전원 입력) reg ic mcu conn"""
+    pw = re.compile(K["power_net"])
+    conns = [r for r in anchors if re.match(r"^J\d", r)]
+    ics = [r for r in anchors if r not in conns]
+    pin = power_inputs(parts, conns, K)
+    vin = {q["net"] for r in pin for q in parts[r]["pads"] if q["net"] and pw.match(q["net"].lstrip("/").upper()) and not is_gnd(q["net"])}
+    reg = regulators(parts, ics, vin, K)
+    rest = [r for r in ics if r not in reg]
+    mcu = max(rest, key=lambda r: parts[r]["npads"]) if rest else None  # 같은 핀 수면 앞 번호
+    out = [(r, "pin") for r in pin] + [(r, "reg") for r in reg]
+    out += [(r, "ic") for r in rest if r != mcu] + ([(mcu, "mcu")] if mcu else [])
+    return out + [(r, "conn") for r in conns if r not in pin]
+
+
+def attach(parts, anchors, sats, K):
+    """2핀 부품마다 붙을 자리 {ref: (대상 ref, 대상 핀 번호, 넷)} 와 못 붙인 목록을 돌려주는 함수. 우선순위:
+    1) 신호 넷을 공유하는 앵커 핀(핀이 적은 앵커 먼저: 풀업이 센서 쪽에 붙어 큰 MCU 블록이 덜 커짐)
+    2) 신호 넷이 2핀 부품끼리만 이어지면 사슬(LED-저항-GPIO)로 그 부품 핀
+    3) 전원+GND 뿐인 부품(디커플링, 작은 C 먼저)은 같은 전원 넷 IC 핀 중 담당이 적은 핀(place.pick_pin)
+    4) 넷을 가장 많이 공유하는 앵커"""
+    pw = re.compile(K["power_net"])
+    power = lambda n: is_gnd(n) or bool(pw.match(n.lstrip("/").upper()))
+    pin_of = lambda r, net: next(q["n"] for q in parts[r]["pads"] if q["net"] == net)
+    by_pins = sorted(anchors, key=lambda r: (parts[r]["npads"], natkey(r)))
+    fan = lambda n: sum(1 for p in parts.values() for q in p["pads"] if q["net"] == n)
+    out, chain, pwr = {}, [], []
+    for r in sats:
+        sig = sorted({q["net"] for q in parts[r]["pads"] if q["net"] and not power(q["net"])}, key=lambda n: (fan(n), n))
+        a = next(((u, pin_of(u, n), n) for n in sig for u in by_pins if any(q["net"] == n for q in parts[u]["pads"])), None)
+        if a:
+            out[r] = a
+        elif sig:
+            chain.append(r)
+        else:
+            pwr.append(r)
+    small = [t[1] for t in decap_refs(parts, pwr, K)]
+    load, ics = {}, [r for r in anchors if not re.match(r"^J\d", r)]
+    for r in small + [r for r in pwr if r not in small]:
+        pn = [q["net"] for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"])]
+        a = None
+        for net in pn:
+            a = pick_pin(parts, [u for u in ics if any(q["net"] == net for q in parts[u]["pads"])], net, load) or \
+                pick_pin(parts, [u for u in anchors if any(q["net"] == net for q in parts[u]["pads"])], net, load)
+            if a:
+                break
+        if a:
+            out[r] = a
+        else:
+            chain.append(r)
+    left = []
+    while chain:
+        progress = True
+        while chain and progress:  # 사슬: 이미 자리를 받은 2핀 부품과 신호 넷을 공유하면 그 핀에
+            progress = False
+            for r in list(chain):
+                nets = {q["net"] for q in parts[r]["pads"] if q["net"] and not power(q["net"])}
+                t = next(((u, pin_of(u, n), n) for u in sorted(out, key=natkey) for n in sorted(nets) if any(q["net"] == n for q in parts[u]["pads"])), None)
+                if t:
+                    out[r] = t
+                    chain.remove(r)
+                    progress = True
+        if not chain:
+            break
+        # 사슬이 2핀 부품끼리만 닫히면(LED-저항 전원 표시등) GND 아닌 넷을 가장 많이 공유하는 부품-앵커 쌍 하나를 붙이고 사슬을 다시 풂
+        def score(r, u):
+            nets, un = {q["net"] for q in parts[r]["pads"] if q["net"]}, {q["net"] for q in parts[u]["pads"]}
+            return (len({n for n in nets & un if not is_gnd(n)}), len(nets & un), -parts[u]["npads"])
+        r, u = max(((r, u) for r in chain for u in anchors), key=lambda t: score(*t), default=(chain[0], None))
+        chain.remove(r)
+        s = sorted({q["net"] for q in parts[r]["pads"] if q["net"]} & {q["net"] for q in parts[u]["pads"]}, key=lambda n: (is_gnd(n), n)) if u else []
+        if s:
+            out[r] = (u, pin_of(u, s[0]), s[0])
+        else:
+            left.append(r)
+    return out, left
+
+
+def sat_angle(pins, netof, power, conn, d):
+    """2핀 부품 회전(0 또는 180, 기호 기본 방향 유지)을 고르는 함수. 세로 부품: GND 아래, 전원 위.
+    그 외: 대상 핀과 이어지는 핀 conn 이 대상 쪽(바깥쪽 d 의 반대)을 보게"""
+    p0 = pins_at(pins, 0)
+    vertical = len(p0) == 2 and abs(p0[0][1] - p0[1][1]) < 1e-6
+    if vertical:
+        for n, x, y, *_ in p0:
+            net = netof.get(n)
+            if net and is_gnd(net):
+                return 0 if y > 0 else 180
+        for n, x, y, *_ in p0:
+            net = netof.get(n)
+            if net and power(net):
+                return 0 if y < 0 else 180
+    c = next((p for p in p0 if p[0] == conn), None)
+    if c is None:
+        return 0
+    along = c[1] * d[0] + c[2] * d[1]  # 바깥쪽 방향 성분: 작을수록 대상 쪽
+    other = [p[1] * d[0] + p[2] * d[1] for p in p0 if p[0] != conn]
+    return 180 if other and along > min(other) + 1e-6 else 0
+
+
+# 3. 자리 찾기: 대상 핀 연결점 T 에서 바깥쪽 d 로 SAT_GAP 이상, 겹치면 변을 따라 또는 더 바깥으로 밀기
+def find_spot(rects, T, d, occ):
+    """원점 기준 상자 목록 rects 를 놓을 원점 (x, y) 를 돌려주는 함수, 못 찾으면 None. 비용 = 바깥쪽 칸 수 + 변 방향 칸 수"""
+    b = bbox(rects)
+    near = -min(b[0] * d[0], b[2] * d[0]) if d[0] else -min(b[1] * d[1], b[3] * d[1])  # 원점에서 대상 쪽 상자 변까지
+    perp = (abs(d[1]), abs(d[0]))
+    cand = sorted(((i + abs(j), i, -j) for i in range(SEARCH) for j in range(-SEARCH, SEARCH + 1)))
+    seen = set()
+    for _, i, j in cand:
+        j = -j
+        dist = SAT_GAP + near + i * G
+        x = snap(T[0] + d[0] * dist + perp[0] * j * G)
+        y = snap(T[1] + d[1] * dist + perp[1] * j * G)
+        if d[0] * (x - T[0]) + d[1] * (y - T[1]) < SAT_GAP + near - 1e-6:  # 격자 맞춤으로 대상 쪽으로 당겨진 자리
+            continue
+        if (x, y) in seen:
+            continue
+        seen.add((x, y))
+        rs = move(rects, x, y)
+        if not any(hit(r, o) for r in rs for o in occ):
+            return x, y
+    return None
+
+
+# 4. 블록 하나 배치: 앵커는 원점·회전 0, 2핀 부품은 대상 핀 순서대로(사슬은 대상이 놓인 뒤)
+def build_block(anchor, members, target, syms, comp, netsof, power):
+    """{ref: (x, y, angle, 상자 목록)} 과 못 놓은 목록을 돌려주는 함수. 좌표는 앵커 원점 기준"""
+    pins = lambda r: syms.get(comp[r]["lib_id"], [])
+    text = lambda r, pa: (max(len(r), len(comp[r].get("value", ""))) * CHAR) if len(pa) == 2 and abs(pa[0][1] - pa[1][1]) < 1e-6 else 0
+    pa = pins_at(pins(anchor), 0)
+    placed = {anchor: (0.0, 0.0, 0, shape(pa, netsof[anchor], power))}
+    fail, todo = [], list(members)
+    while todo:
+        r = next((r for r in todo if target[r][0] in placed), None)
+        if r is None:
+            fail += todo
+            break
+        todo.remove(r)
+        u, n, net = target[r]
+        ux, uy, ua, _ = placed[u]
+        tp = next((p for p in pins_at(pins(u), ua) if p[0] == n), None)
+        conn = next((q for q in netsof[r] if netsof[r][q] == net), None)
+        if tp is None:
+            fail.append(r)
+            continue
+        T, d = (ux + tp[1], uy + tp[2]), (tp[3], tp[4])
+        a = sat_angle(pins(r), netsof[r], power, conn, d)
+        pr = pins_at(pins(r), a)
+        rects = shape(pr, netsof[r], power, text(r, pr))
+        occ = [o for v in placed.values() for o in v[3]]
+        spot = find_spot(rects, T, d, occ)
+        if spot is None:
+            fail.append(r)
+            continue
+        placed[r] = (spot[0], spot[1], a, move(rects, *spot))
+    return placed, fail
+
+
+# 5. 블록 늘어놓기: 왼쪽→오른쪽, 넘치면 다음 줄. 표제란 자리는 피함
+def pack(sizes, paper):
+    """블록 크기 [(w, h)] 를 용지에 늘어놓은 왼쪽 위 좌표 목록과 다 들어갔는지를 돌려주는 함수"""
+    W, H = PAPER[paper]
+    x0, y0, x1, y1 = BORDER, BORDER, W - BORDER, H - BORDER
+    title = (x1 - TITLE[0], y1 - TITLE[1], x1, y1)
+    x, y, row, out, ok = x0, y0, 0.0, [], True
+    for w, h in sizes:
+        for _ in range(2):
+            if x > x0 and (x + w > x1 or hit((x, y, x + w, y + h), title)):
+                x, y, row = x0, y + row + BLOCK_GAP, 0.0
+                continue
+            break
+        out.append((x, y))
+        r = (x, y, x + w, y + h)
+        if r[2] > x1 + 1e-6 or r[3] > y1 + 1e-6 or hit(r, title):
+            ok = False
+        x, row = x + w + BLOCK_GAP, max(row, h)
+    return out, ok
+
+
+def layout_all(blocks, paper):
+    """블록마다 (dx, dy) 이동량(격자 배수)과 다 들어갔는지를 돌려주는 함수. blocks = [(이름, {ref: (x, y, a, 상자)})]"""
+    boxes = [bbox([o for v in pl.values() for o in v[3]]) for _, pl in blocks]
+    pos, ok = pack([(b[2] - b[0] + G, b[3] - b[1] + G) for b in boxes], paper)  # 격자 맞춤으로 밀리는 몫 G
+    shifts = [(math.ceil((px - b[0]) / G - 1e-9) * G, math.ceil((py - b[1]) / G - 1e-9) * G) for (px, py), b in zip(pos, boxes)]
+    return [(round(sx, 2), round(sy, 2)) for sx, sy in shifts], ok
+
+
+def plan(intent, syms, K, paper=None):
+    """전체 계획: {ref: (x, y, angle)}, 화면 요약 줄, 남은 일, 고른 용지, 실패 여부를 돌려주는 함수"""
+    pw = re.compile(K["power_net"])
+    power = lambda n: is_gnd(n) or bool(pw.match(n.lstrip("/").upper()))
+    comp = {c["ref"]: c for c in intent["components"]}
+    parts = make_parts(intent, syms)
+    nc = set(intent.get("no_connect", []))
+    netsof = {}
+    for r in comp:
+        m = {}
+        for q in parts[r]["pads"]:
+            if q["net"]:
+                m[q["n"]] = q["net"]
+            elif "%s:%s" % (r, q["n"]) in nc:
+                m[q["n"]] = None
+        netsof[r] = m
+    anchors = sorted((r for r in parts if is_anchor(r, parts[r])), key=natkey)
+    sats = sorted((r for r in parts if r not in anchors and not parts[r]["hole"]), key=natkey)
+    holes = sorted((r for r in parts if parts[r]["hole"]), key=natkey)
+    target, orphan = attach(parts, anchors, sats, K)
+    lines, todo, fail = [], [], False
+    missing = sorted({p for n in intent["nets"] for p in n["pins"] if p.split(":")[0] in comp
+                      and not any(q["n"] == p.split(":", 1)[1] for q in parts[p.split(":")[0]]["pads"])})
+    if missing:
+        todo.append("기호에 없는 핀(다중 유닛 기호면 유닛 1 만 계산함): %s" % ", ".join(missing))
+
+    blocks = []
+    for a, kind in order_anchors(parts, anchors, K):
+        mem = [r for r in sats if target.get(r, (None,))[0] is not None and root(target, r) == a]
+        pl, f = build_block(a, mem, target, syms, comp, netsof, power)
+        blocks.append(("%s(%s)" % (a, KIND_KO[kind]), pl))
+        if f:
+            todo.append("%s 블록에서 자리를 못 찾음: %s" % (a, ", ".join(f)))
+            fail = True
+    extra = orphan + holes
+    if extra:  # 붙을 곳 없는 부품·장착 구멍: 한 줄로
+        pl, x = {}, 0.0
+        for r in extra:
+            pa = pins_at(syms.get(comp[r]["lib_id"], []), 0)
+            rs = shape(pa, netsof[r], power, 0 if pa else len(comp[r].get("value", "")) * CHAR)
+            b = bbox(rs)
+            ox = snap(x - b[0] + G / 2)
+            pl[r] = (ox, 0.0, 0, move(rs, ox, 0))
+            x = ox + b[2]
+        blocks.append(("%s(%s)" % (extra[0], KIND_KO["misc"]), pl))
+        if orphan:
+            todo.append("넷을 공유하는 앵커가 없어 기타 줄에 놓음: %s" % ", ".join(orphan))
+
+    papers = [paper] if paper else ["A4", "A3"]
+    for pp in papers:
+        shifts, ok = layout_all(blocks, pp)
+        if ok:
+            break
+    if not paper and pp == "A3" and ok:
+        lines.append("A4 에 안 들어가 A3 로 바꿈 (style.json 의 \"paper\": \"A3\")")
+    if not ok:
+        todo.append("용지 %s 밖으로 나간 블록이 있음 (부품이 많으면 --paper A3, 그래도 넘치면 회로도를 나누거나 손으로 배치)" % pp)
+        fail = True
+
+    out = {}
+    for (name, pl), (sx, sy) in zip(blocks, shifts):
+        for r, (x, y, a, rs) in pl.items():
+            out[r] = (round(x + sx, 2), round(y + sy, 2), a)
+        b = bbox([o for v in pl.values() for o in v[3]])
+        others = [r for r in pl if r != name.split("(")[0]]
+        lines.append("  %-22s (%.2f, %.2f) %4.0fx%-4.0f mm  %s" % (name, b[0] + sx, b[1] + sy, b[2] - b[0], b[3] - b[1], " ".join(sorted(others, key=natkey))))
+    ov = overlaps(blocks, shifts)
+    if ov:
+        todo.append("상자가 겹친 부품 쌍: %s" % ", ".join("%s-%s" % t for t in ov))
+        fail = True
+    return dict(place=out, lines=lines, todo=todo, paper=pp, fail=fail)
+
+
+def root(target, r):  # 사슬을 따라 올라간 앵커 ref
+    seen = set()
+    while r in target and r not in seen:
+        seen.add(r)
+        r = target[r][0]
+    return r
+
+
+def overlaps(blocks, shifts):  # 모든 부품 쌍의 상자 겹침 [(ref, ref)]
+    allr = [(r, move(v[3], sx, sy)) for (_, pl), (sx, sy) in zip(blocks, shifts) for r, v in pl.items()]
+    out = []
+    for i in range(len(allr)):
+        bi = bbox(allr[i][1])
+        for j in range(i + 1, len(allr)):
+            if hit(bi, bbox(allr[j][1])) and any(hit(a, b) for a in allr[i][1] for b in allr[j][1]):
+                out.append((allr[i][0], allr[j][0]))
+    return out
+
+
+# 6. 자체 점검 (kce 없이)
+def selftest():
+    K = layout.load_cfg(os.getcwd())
+    R = [dict(number="1", x=0.0, y=3.81, orientation=270.0), dict(number="2", x=0.0, y=-3.81, orientation=90.0)]
+    LED = [dict(number="1", x=-3.81, y=0.0, orientation=0.0), dict(number="2", x=3.81, y=0.0, orientation=180.0)]
+    # 1) 좌표 변환·회전: Device:R 핀1 은 화면 위, 바깥쪽 위. 90° 는 반시계(위 → 왼쪽), 180° 는 뒤집힘
+    assert pins_at(R, 0)[0] == ("1", 0.0, -3.81, 0, -1)
+    assert pins_at(R, 90)[0] == ("1", -3.81, 0.0, -1, 0)
+    assert pins_at(R, 180)[0] == ("1", 0.0, 3.81, 0, 1)
+    assert pins_at(LED, 0)[0][3:] == (-1, 0)
+    # 2) 격자·겹침
+    assert snap(3.81) == 5.08 and snap(-1.0) == 0.0 and snap(12.7) == 12.7
+    assert hit((0, 0, 2, 2), (1, 1, 3, 3)) and not hit((0, 0, 2, 2), (2, 0, 4, 2))
+    # 3) 상자: 세로 R 은 좌우로 BODY+MARGIN, 전원 핀 쪽은 POWER_LEN 라벨 자리
+    pw = re.compile(K["power_net"])
+    power = lambda n: is_gnd(n) or bool(pw.match(n.lstrip("/").upper()))
+    s = shape(pins_at(R, 0), {"1": "+3V3", "2": "GND"}, power)
+    assert s[0] == (-BODY - MARGIN, -3.81 - MARGIN, BODY + MARGIN, 3.81 + MARGIN)
+    assert abs(s[1][1] - (-3.81 - POWER_LEN)) < 1e-9 and s[1][0] == -POWER_HALF
+    assert shape([], {}, power, 20)[0][0] == -10 - MARGIN
+    s = shape(pins_at(R, 90), {"1": "+3V3", "2": "GND"}, power)  # 가로 R: 왼쪽 핀 +3V3 심볼은 위로, 오른쪽 GND 는 아래로
+    assert s[1][1] == -POWER_LEN and s[2][3] == POWER_LEN
+    # 4) 2핀 부품 회전: 세로 C 는 GND 아래, 가로 LED 는 이어지는 핀이 대상 쪽(대상이 왼쪽이면 바깥쪽 (1,0))
+    assert sat_angle(R, {"1": "GND", "2": "+3V3"}, power, "2", (1, 0)) == 180
+    assert sat_angle(R, {"1": "+3V3", "2": "GND"}, power, "1", (1, 0)) == 0
+    assert sat_angle(LED, {"1": "A", "2": "B"}, power, "2", (1, 0)) == 180
+    assert sat_angle(LED, {"1": "A", "2": "B"}, power, "1", (1, 0)) == 0
+    # 5) 분류·앵커 고르기: 가짜 보드 J1(USB, VBUS) U2(레귤레이터) U3(센서) U1(MCU) J2(헤더)
+    def P(pads, fpid=""):
+        return dict(pads=[dict(n=str(i + 1), net=n) for i, n in enumerate(pads)], npads=len(pads), fpid=fpid, value="", rf=False, hole=not pads)
+    parts = {"J1": P(["VBUS", "GND", "CC1", "D+"], "USB_C"), "U2": P(["GND", "+3V3", "VBUS"]),
+             "U1": P(["+3V3", "GND", "SDA", "LED", "D+", "EN", "X", "Y"]), "U3": P(["+3V3", "GND", "SDA", "Z"]),
+             "J2": P(["SDA", "GND", "+3V3"]), "R1": P(["CC1", "GND"]), "R2": P(["+3V3", "SDA"]), "C1": P(["+3V3", "GND"]),
+             "R3": P(["LED", "LEDK"]), "D1": P(["LEDK", "GND"]), "C2": P(["VBUS", "GND"]), "R9": P(["Q1", "Q2"]),
+             "R5": P(["+3V3", "PWRLED"]), "D5": P(["PWRLED", "GND"])}
+    parts["C1"]["value"], parts["C2"]["value"] = "100nF", "10uF"
+    anchors = ["J1", "J2", "U1", "U2", "U3"]
+    assert [r for r, _ in order_anchors(parts, anchors, K)] == ["J1", "U2", "U3", "U1", "J2"]
+    assert [k for _, k in order_anchors(parts, anchors, K)] == ["pin", "reg", "ic", "mcu", "conn"]
+    t, left = attach(parts, anchors, ["C1", "C2", "D1", "D5", "R1", "R2", "R3", "R5", "R9"], K)
+    assert t["R1"] == ("J1", "3", "CC1")   # 신호 넷 공유 앵커
+    assert t["R2"][0] == "J2"              # 핀이 가장 적은 앵커(J2 3핀)
+    assert t["C1"] == ("U1", "1", "+3V3")  # 디커플링: 같은 전원 넷 IC 중 담당이 같으면 핀이 많은 IC
+    assert t["C2"][0] == "U2"              # 벌크 C: VBUS 가 있는 IC
+    assert t["R3"] == ("U1", "4", "LED") and t["D1"] == ("R3", "2", "LEDK")  # 사슬 LED-저항-GPIO
+    assert root(t, "D1") == "U1" and left == ["R9"]
+    assert t["R5"] == ("J2", "3", "+3V3") and t["D5"] == ("R5", "2", "PWRLED")  # 2핀끼리 닫힌 사슬: GND 아닌 넷 공유로 하나를 붙이고 이어 붙임
+    # 6) 자리 찾기: 비어 있으면 바깥쪽 SAT_GAP, 막혀 있으면 변을 따라 밂, 결과는 격자 위
+    rects = shape(pins_at(R, 0), {"1": "A", "2": "B"}, power)
+    near = -bbox(rects)[0]
+    x, y = find_spot(rects, (0.0, 0.0), (1, 0), [])
+    assert x >= SAT_GAP + near - 1e-6 and y == 0.0 and x == snap(x)
+    blocker = move(rects, x, y)
+    x2, y2 = find_spot(rects, (0.0, 0.0), (1, 0), blocker)
+    assert (x2, y2) != (x, y) and not any(hit(a, b) for a in move(rects, x2, y2) for b in blocker)
+    assert x2 == snap(x2) and y2 == snap(y2)
+    # 7) 늘어놓기: A4 가로를 넘으면 다음 줄, 세로까지 넘으면 실패
+    pos, ok = pack([(100, 50), (100, 50), (100, 50)], "A4")
+    assert ok and pos[0] == (BORDER, BORDER) and pos[2][0] == BORDER and pos[2][1] > BORDER
+    assert not pack([(100, 150)] * 4, "A4")[1] and pack([(100, 60)] * 4, "A3")[1]
+    print("selftest 통과")
+
+
+# 7. 실행
+def die(msg):  # 실행 못 함: 종료 코드 2
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def sym_pins(lib_id):  # kce lib sym show 의 핀 목록(유닛 1·기본 모양). 실패는 RuntimeError
+    r = subprocess.run(["kce", "--json", "lib", "sym", "show", lib_id], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=KCE_TIMEOUT)
+    try:
+        js = json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError("kce lib sym show %s 실패: %s" % (lib_id, ((r.stderr or r.stdout).strip().splitlines() or ["출력 없음"])[-1][:160]))
+    # shortcut: 다중 유닛 기호는 유닛 1 핀만 계산함, 다중 유닛 부품(op-amp 등)이 들어오면 유닛별 배치로 바꿔야 함
+    return [p for p in js.get("pins", []) if p.get("unit", 1) in (0, 1) and p.get("body_style", 1) == 1]
+
+
+def main(a):
+    paper, dry, path = None, False, None
+    i = 0
+    while i < len(a):
+        if a[i] == "--dry-run":
+            dry = True
+        elif a[i] == "--paper" and i + 1 < len(a) and a[i + 1] in PAPER:
+            paper = a[i + 1]
+            i += 1
+        elif a[i].startswith("--") or path:
+            die("실행 못 함: 알 수 없는 인자 %s\n사용: python schplace.py <intent.json> [--paper A4|A3] [--dry-run]" % a[i])
+        else:
+            path = a[i]
+        i += 1
+    if not path or not os.path.isfile(path):
+        die("실행 못 함: intent.json 경로가 필요함")
+    if not shutil.which("kce"):
+        die("실행 못 함: kce 를 찾지 못함(PATH)")
+    try:
+        intent = json.load(open(path, encoding="utf-8"))
+        K = layout.load_cfg(os.path.dirname(os.path.abspath(path)))
+    except (OSError, ValueError) as ex:
+        die("실행 못 함: %s" % ex)
+    libs = sorted({c["lib_id"] for c in intent["components"]})
+    try:
+        with ThreadPoolExecutor(4) as ex:
+            syms = dict(zip(libs, ex.map(sym_pins, libs)))
+    except (RuntimeError, subprocess.TimeoutExpired) as ex:
+        die("실행 못 함: %s" % ex)
+    print("1) 부품 %d개, 기호 %d종 핀 조회" % (len(intent["components"]), len(libs)))
+    res = plan(intent, syms, K, paper)
+    print("2) 블록 %d개 (왼쪽 위 좌표, 크기, 붙은 부품), 용지 %s" % (len(res["lines"]) - sum(1 for l in res["lines"] if not l.startswith("  ")), res["paper"]))
+    print("\n".join(res["lines"]))
+    for c in intent["components"]:
+        if c["ref"] in res["place"]:
+            x, y, ang = res["place"][c["ref"]]
+            c["at"], c["angle"] = [x, y], ang
+    if dry:
+        print("3) --dry-run: intent.json 은 그대로")
+    else:
+        shutil.copy(path, path + ".bak")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(intent, fh, ensure_ascii=False, indent=1)
+        print("3) 저장: %s (이전 내용 %s.bak), style.json 의 \"paper\" 는 \"%s\"" % (path, path, res["paper"]))
+    print("남은 일:" if res["todo"] else "남은 일: 없음")
+    for t in res["todo"]:
+        print("  - " + t)
+    sys.exit(1 if res["fail"] else 0)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+        sys.exit(0)
+    if len(sys.argv) < 2:
+        die(open(__file__, encoding="utf-8").read().split("\nimport")[0])
+    main(sys.argv[1:])
