@@ -1,28 +1,39 @@
 # 배치가 끝난 닫힌 보드에서 안 이어진 연결마다 45° 경로 후보를 만들어 plan.json(route.py 형식) 초안으로 저장
 # 사용: "$KPY" routegen.py <board.kicad_pcb> [--out plan.json] [--nets 정규식] [--skip 정규식] [--layer F.Cu] [--width 0.2]
-#       python routegen.py --selftest                                       (후보 생성·충돌 판정·차동쌍 판별 자체 점검, pcbnew 불필요)
-#   --out    저장할 plan 경로 (기본: 보드 폴더의 plan.json)
-#   --nets   이 정규식(전체 일치)에 맞는 넷만. 주면 기본 제외(존 넷·차동쌍)를 적용하지 않음
-#   --skip   이 정규식(전체 일치)에 맞는 넷은 제외
-#   --layer  이 층에만 그림. 없으면 두 패드에 공통인 구리 층을 F.Cu → B.Cu → 나머지 순으로 시도
-#   --width  모든 경로 폭 [mm]. 없으면 그 넷의 넷클래스 폭
+#                            [--widths widths.json] [--no-vias]
+#       python routegen.py --selftest                                       (후보 생성·충돌 판정·비아·폭·차동쌍 판별 자체 점검, pcbnew 불필요)
+#   --out     저장할 plan 경로 (기본: 보드 폴더의 plan.json)
+#   --nets    이 정규식(전체 일치)에 맞는 넷만. 주면 기본 제외(존 넷·차동쌍)를 적용하지 않음
+#   --skip    이 정규식(전체 일치)에 맞는 넷은 제외
+#   --layer   이 층에만 그림(비아 안 씀). 없으면 두 끝에 공통인 구리 층을 F.Cu → B.Cu → 나머지 순으로 시도
+#   --width   모든 경로 폭 [mm]
+#   --widths  넷별 폭 JSON. {"VBAT":0.5,"/SDA|/SCL":0.2} 또는 그 표를 "widths" 키로 가진 plan.json (route.py 와 같은 이름·정규식 규칙)
+#             폭 우선순위: --width → --widths → 그 넷의 넷클래스 폭 (route.py 의 항목 width → widths → 넷클래스와 같은 순서)
+#   --no-vias 비아를 쓰지 않음 (같은 층 경로만)
 # 기본 제외: 구리 존이 있는 넷(존으로 이어짐), 차동쌍(이름 끝이 +/-, _P/_N, DP/DN 로 짝지어진 넷. 길이 맞춰 따로 그림)
-# 연결: 넷마다 이미 이어진 패드 덩어리를 묶고, 덩어리 사이를 최소 신장 트리로 잇는다(패드 중심 → 패드 중심). 짧은 연결부터 그림
+# 연결: 넷마다 이미 이어진 덩어리(패드와 거기 붙은 트랙·비아)를 묶고, 덩어리 사이를 최소 신장 트리로 잇는다. 짧은 연결부터 그림
+#   끝점 = 패드 중심, 기존 비아 중심, 기존 트랙 위 가장 가까운 점(직선 트랙은 중간도 됨. KiCad 는 트랙 끝이 다른 트랙 위에 닿으면 연결로 봄)
 # 후보(앞에서부터 시도): 직선 → 한 번 꺾임(대각선 먼저, 직선 먼저) → 두 번 꺾임(직선-대각선-직선 등) → 직선 우회(옆으로 비켜 감)
 #   → 그래도 막히면 양 끝에 탈출 직선(8방향 1·2mm)을 붙인 조합을 길이 짧은 순으로
+#   → 같은 층 후보가 모두 막히면 비아 1개(시작 층 → 끝 층, 관통 패드는 층만 바꿈)를 양 끝 둘레·중간에 두고 시도
+#   → 그래도 막히면 비아 2개(양 끝 둘레에 하나씩, 가운데 구간은 다른 층)를 짧은 조합부터 시도
 #   모든 세그먼트는 45° 배수, 꺾임은 45° 이하(route.py 검사와 같은 규칙)
+# 비아 크기: 보드 설정의 사용자 비아 크기 첫 항목, 없으면 넷클래스 비아 (보드 최소 비아 크기·드릴보다 작으면 최소값)
 # 충돌: 다른 넷의 패드·트랙·비아와 이번에 만든 경로(같은 층끼리, 관통 패드·비아는 모든 층), 트랙 금지 룰 영역, 보드 외곽 간격
+#   비아는 모든 층에서 같은 검사 + 비아 금지 룰 영역 + 구멍끼리 간격(보드 hole-to-hole 최소값)
 #   간격 = 보드 최소 간격과 넷클래스 간격 중 큰 값 (route.py 와 같음). 통과하는 첫 후보를 채택
-# 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그리거나 다른 층·비아로 처리
+# 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림
 # 종료 코드: 0 모두 생성 / 1 일부 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re
-from route import seg_seg, plan_gaps, angle_check, die, show
+from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show
 
 SPLITS = (0.5, 0.25, 0.75)   # 두 번 꺾임 경로에서 첫 직선이 차지하는 비율 후보
 DETOURS = (0.5, 1.0, 2.0)    # 직선 우회 때 옆으로 비키는 거리 [mm] (임의 값, 보드 밀도 보고 조정 필요)
 ESCAPES = (1.0, 2.0)         # 끝점 탈출 직선 길이 [mm] (임의 값, 패드 크기 보고 조정 필요)
 DIRS8 = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
 EPS = 1e-6                   # 길이 0 판정 [mm]
+VIA_RINGS = (1.0, 1.5, 2.0)  # 끝점 둘레 비아 후보 거리 [mm] (임의 값, 패드 크기 보고 조정 필요)
+VIA_PAIRS = 60               # 비아 2개 조합을 시도하는 최대 수 (실행 시간 상한)
 DIFF_SUFFIX = (("+", "-"), ("_P", "_N"), ("DP", "DN"))
 
 
@@ -121,7 +132,7 @@ def escaped(a, b):
     return res
 
 
-def first_free(a, b, blocked):
+def first_free(a, b, blocked, groups=(candidates, escaped)):
     # 1-5. 후보(단순 → 탈출 직선 조합) 중 모든 세그먼트가 blocked(p1, p2) 를 통과하는 첫 경로를 돌려주는 함수 (없으면 None)
     memo = {}
 
@@ -129,10 +140,65 @@ def first_free(a, b, blocked):
         if (p, q) not in memo:
             memo[(p, q)] = blocked(p, q)
         return memo[(p, q)]
-    for group in (candidates, escaped):
+    for group in groups:
         for c in group(a, b):
             if not any(hit(p, q) for p, q in zip(c, c[1:])):
                 return c
+    return None
+
+
+def ring(p):
+    # 1-6. 점 p 둘레 8방향 VIA_RINGS 거리의 비아 후보 위치를 돌려주는 함수
+    out = []
+    for r in VIA_RINGS:
+        for ux, uy in DIRS8:
+            k = r / math.hypot(ux, uy)
+            out.append((round(p[0] + ux * k, 4), round(p[1] + uy * k, 4)))
+    return out
+
+
+def via_route(a, la, b, lb, layers, via_ok, blocked, sep=0.0):
+    # 1-7. 비아로 층을 바꿔 a(층 집합 la) → b(층 집합 lb) 를 잇는 함수. ([(층, 경로)...], [비아 위치...]) 또는 None
+    #      via_ok(v) 는 비아를 둘 수 있으면 True, blocked(층, p1, p2) 는 세그먼트가 막히면 True
+    #      sep 는 비아 2개 사이 최소 중심 거리 [mm] (같은 넷이라 간격 검사에 안 걸리는 구멍끼리 간격)
+    #      비아 구간은 단순 후보만 씀 (탈출 조합까지 넣으면 비아 위치 수만큼 느려짐)
+    def leg(p, q, lay):
+        return first_free(p, q, lambda s, t: blocked(lay, s, t), (candidates,))
+    ok = {}
+
+    def vok(v):
+        if v not in ok:
+            ok[v] = via_ok(v)
+        return ok[v]
+    order = lambda s: layer_order(s, s, None)
+    # 1) 비아 1개: 양 끝 둘레와 a-b 중간점들, a 에서 b 까지 돌아가는 길이가 짧은 순
+    mids = [(round(a[0] + (b[0] - a[0]) * f, 4), round(a[1] + (b[1] - a[1]) * f, 4)) for f in SPLITS]
+    for v in sorted(set(ring(a) + ring(b) + mids), key=lambda v: math.dist(a, v) + math.dist(v, b)):
+        if v in (a, b) or not vok(v):
+            continue
+        for l1 in order(la):
+            for l2 in order(lb):
+                if l1 == l2:
+                    continue
+                p1 = leg(a, v, l1)
+                p2 = p1 and leg(v, b, l2)
+                if p2:
+                    return [(l1, p1), (l2, p2)], [v]
+    # 2) 비아 2개: a 둘레 하나, b 둘레 하나, 가운데 구간은 양 끝 층과 다른 층
+    va, vb = [v for v in ring(a) if vok(v)], [v for v in ring(b) if vok(v)]
+    pairs = sorted(((v1, v2) for v1 in va for v2 in vb if math.dist(v1, v2) >= max(sep, EPS)),
+                   key=lambda vv: math.dist(a, vv[0]) + math.dist(*vv) + math.dist(vv[1], b))
+    for v1, v2 in pairs[:VIA_PAIRS]:
+        for l1 in order(la):
+            for l3 in order(lb):
+                for l2 in layers:
+                    if l2 in (l1, l3):
+                        continue
+                    p1 = leg(a, v1, l1)
+                    p3 = p1 and leg(v2, b, l3)
+                    p2 = p3 and leg(v1, v2, l2)
+                    if p2:
+                        return [(l1, p1), (l2, p2), (l3, p3)], [v1, v2]
     return None
 
 
@@ -148,18 +214,43 @@ def diff_nets(names):
     return out
 
 
-def mst(groups):
-    # 2-2. 패드 덩어리 목록(덩어리 = [(패드 이름, (x, y), 층 집합)...])을 최소 신장 트리로 잇는 패드 쌍 목록을 돌려주는 함수
-    #      두 덩어리 사이 거리는 가장 가까운 패드 쌍의 중심 거리
+def foot(p, a, b):
+    # 2-2. 선분 ab 위에서 점 p 에 가장 가까운 점을 돌려주는 함수 (0.1um 반올림)
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2))
+    return (round(a[0] + t * dx, 4), round(a[1] + t * dy, 4))
+
+
+def near(p, q):
+    # 2-3. 끝점 후보 두 개를 실제로 이을 두 점으로 바꾸는 함수. 트랙 후보(4번째 값 = 선분)는 상대 점에 가장 가까운 트랙 위 점
+    #      둘 다 트랙이면 None (트랙끼리는 끝점 후보로 이어짐)
+    if len(p) > 3 and len(q) > 3:
+        return None
+    if len(p) > 3:
+        p = (p[0], foot(q[1], *p[3]), p[2])
+    elif len(q) > 3:
+        q = (q[0], foot(p[1], *q[3]), q[2])
+    return p, q
+
+
+def mst(groups, same_layer=False):
+    # 2-4. 덩어리 목록(덩어리 = [(이름, (x, y), 층 집합[, 트랙 선분])...])을 최소 신장 트리로 잇는 끝점 쌍 목록을 돌려주는 함수
+    #      두 덩어리 사이 거리는 가장 가까운 끝점 쌍 거리 (트랙 선분이면 선분 위 가장 가까운 점)
+    #      same_layer 면 공통 구리 층이 있는 쌍을 먼저 고름 (비아를 못 쓸 때. 그런 쌍이 없으면 가장 가까운 쌍)
     if len(groups) < 2:
         return []
     done, rest, edges = [groups[0]], list(groups[1:]), []
     while rest:
         best = None
         for g in rest:
-            for p in (x for d in done for x in d):
-                for q in g:
-                    d = math.dist(p[1], q[1])
+            for p0 in (x for d in done for x in d):
+                for q0 in g:
+                    pq = near(p0, q0)
+                    if pq is None:
+                        continue
+                    p, q = pq
+                    d = (same_layer and not (p[2] & q[2]), math.dist(p[1], q[1]))
                     if best is None or d < best[0]:
                         best = (d, p, q, g)
         edges.append(best[1:3])
@@ -169,43 +260,73 @@ def mst(groups):
 
 
 def layer_order(la, lb, force):
-    # 2-3. 두 패드에 공통인 구리 층을 시도 순서(F.Cu, B.Cu, 나머지)로 돌려주는 함수. force 가 있으면 그 층만
+    # 2-5. 두 끝에 공통인 구리 층을 시도 순서(F.Cu, B.Cu, 나머지)로 돌려주는 함수. force 가 있으면 그 층만
     common = la & lb
     if force:
         return [force] if force in common else []
     return sorted(common, key=lambda n: (n != "F.Cu", n != "B.Cu", n))
 
 
-def route_all(conns, blocked_board, clr_of, force=None):
-    # 2-4. 연결들을 짧은 것부터 그려 (routes, 실패 목록)을 돌려주는 함수
-    #      conns = [(넷, 폭, 패드A, 패드B)], 패드 = (이름, (x, y), 층 집합)
+def net_width(net, width, widths, netclass_w):
+    # 2-6. 넷 폭을 고르는 함수: --width → --widths(이름·정규식) → 넷클래스 폭 (route.py 의 우선순위와 같음)
+    if width is not None:
+        return width
+    w = pick_width(net, widths)
+    return netclass_w if w is None else w
+
+
+def route_all(conns, blocked_board, clr_of, force=None, via=None):
+    # 2-7. 연결들을 짧은 것부터 그려 (routes, vias, 실패 목록)을 돌려주는 함수
+    #      conns = [(넷, 폭, 끝A, 끝B)], 끝 = (이름, (x, y), 층 집합)
     #      blocked_board(net, layer, w, p1, p2) 는 보드 기존 항목·금지영역과 충돌하면 True, force 는 --layer 값
-    routes, placed, fails = [], [], []
+    #      via = None 이면 비아 안 씀. 있으면 {"layers": 구리 층 목록, "size": 넷 → (지름, 드릴), "h2h": 구멍끼리 최소 간격 [mm],
+    #            "blocked": (넷, (x, y), 지름, 드릴) → 보드 기존 항목·금지영역·외곽과 충돌하면 True}
+    routes, vias, placed, fails = [], [], [], []
     for net, w, pa, pb in sorted(conns, key=lambda c: math.dist(c[2][1], c[3][1])):
-        layers = layer_order(pa[2], pb[2], force)
-        path = None
-        for lay in layers:
-            def blocked(p, q, lay=lay):
+        memo = {}
+
+        def blocked(lay, p, q):
+            k = (lay, p, q)
+            if k not in memo:
                 it = ("seg", net, lay, p, q, w)
-                return blocked_board(net, lay, w, p, q) or any(plan_gaps([it, o], clr_of) for o in placed)
-            path = first_free(pa[1], pb[1], blocked)
+                memo[k] = blocked_board(net, lay, w, p, q) or any(plan_gaps([it, o], clr_of) for o in placed)
+            return memo[k]
+        layers = layer_order(pa[2], pb[2], force)
+        legs, vs = None, []
+        for lay in layers:
+            path = first_free(pa[1], pb[1], lambda p, q, lay=lay: blocked(lay, p, q))
             if path:
+                legs = [(lay, path)]
                 break
-        if path is None:
-            fails.append((net, pa[0], pb[0], "공통 구리 층 없음" if not layers else "후보 모두 충돌"))
+        if legs is None and via and not force:
+            d, drill = via["size"](net)
+
+            def via_ok(v):
+                it = ("via", net, None, v, None, d)
+                return not (via["blocked"](net, v, d, drill) or any(plan_gaps([it, o], clr_of) for o in placed)
+                            or any(math.dist(v, (o["x"], o["y"])) < (drill + o["drill"]) / 2 + via["h2h"] for o in vias))
+            got = via_route(pa[1], pa[2], pb[1], pb[2], via["layers"], via_ok, blocked, drill + via["h2h"])
+            if got:
+                legs, vs = got
+        if legs is None:
+            fails.append((net, pa[0], pb[0], "후보 모두 충돌" if layers else "공통 구리 층 없음"))
             continue
-        routes.append({"net": net, "layer": lay, "width": w, "pts": [list(p) for p in path]})
-        placed += [("seg", net, lay, p, q, w) for p, q in zip(path, path[1:])]
-    return routes, fails
+        for lay, path in legs:
+            routes.append({"net": net, "layer": lay, "width": w, "pts": [list(p) for p in path]})
+            placed += [("seg", net, lay, p, q, w) for p, q in zip(path, path[1:])]
+        for v in vs:
+            vias.append({"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill})
+            placed.append(("via", net, None, v, None, d))
+    return routes, vias, fails
 
 
 def edge_ok(p, q, w, edges, margin):
-    # 2-5. 세그먼트가 외곽선 변들과 (폭/2 + margin) 이상 떨어져 있는지 보는 함수 (외곽 안쪽인지는 따로 확인)
+    # 2-8. 세그먼트가 외곽선 변들과 (폭/2 + margin) 이상 떨어져 있는지 보는 함수 (외곽 안쪽인지는 따로 확인)
     return all(seg_seg(p, q, e1, e2) >= w / 2 + margin for e1, e2 in edges)
 
 
 def inside(p, poly):
-    # 2-6. 점이 다각형(꼭짓점 목록) 안에 있는지 보는 함수 (반직선 교차 수)
+    # 2-9. 점이 다각형(꼭짓점 목록) 안에 있는지 보는 함수 (반직선 교차 수)
     n, c = len(poly), False
     for i in range(n):
         (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
@@ -242,11 +363,46 @@ def selftest():
     # 계획끼리 간격: 먼저 그린 짧은 A 넷 직선을 가로지르는 B 넷은 비켜 감
     pad = lambda n, x, y: (n, (x, y), {"F.Cu"})
     conns = [("A", 0.2, pad("U1.1", 0, 0), pad("U2.1", 1, 0)), ("B", 0.2, pad("U1.2", 0.5, -3), pad("U2.2", 0.5, 3))]
-    rs, fl = route_all(conns, lambda *a: False, lambda n: 0.15)
-    assert not fl and len(rs) == 2 and rs[0]["pts"] == [[0, 0], [1, 0]] and len(rs[1]["pts"]) > 2, (rs, fl)
+    rs, vs, fl = route_all(conns, lambda *a: False, lambda n: 0.15)
+    assert not fl and not vs and len(rs) == 2 and rs[0]["pts"] == [[0, 0], [1, 0]] and len(rs[1]["pts"]) > 2, (rs, fl)
     assert ok45(rs[1]["pts"])
-    rs, fl = route_all([("A", 0.2, pad("U1.1", 0, 0), ("J1.1", (3, 0), {"B.Cu"}))], lambda *a: False, lambda n: 0.15)
+    fb = [("A", 0.2, pad("U1.1", 0, 0), ("J1.1", (3, 0), {"B.Cu"}))]
+    rs, vs, fl = route_all(fb, lambda *a: False, lambda n: 0.15)
     assert not rs and fl[0][3] == "공통 구리 층 없음"
+    # 비아 1개: F.Cu 패드 → B.Cu 패드는 비아를 두고 층을 바꿈. 구간 2개, 비아 크기는 via["size"]
+    vd = {"layers": ["F.Cu", "B.Cu"], "size": lambda n: (0.6, 0.3), "h2h": 0.25, "blocked": lambda *a: False}
+    rs, vs, fl = route_all(fb, lambda *a: False, lambda n: 0.15, via=vd)
+    assert not fl and [r["layer"] for r in rs] == ["F.Cu", "B.Cu"] and len(vs) == 1, (rs, vs, fl)
+    assert rs[0]["pts"][-1] == rs[1]["pts"][0] == [vs[0]["x"], vs[0]["y"]] and vs[0]["d"] == 0.6 and vs[0]["drill"] == 0.3
+    assert route_all(fb, lambda *a: False, lambda n: 0.15, force="F.Cu", via=vd)[1] == []      # --layer 면 비아 안 씀
+    # 비아 금지: 둘 곳이 없으면 실패로 남김
+    rs, vs, fl = route_all(fb, lambda *a: False, lambda n: 0.15, via=dict(vd, blocked=lambda *a: True))
+    assert not rs and not vs and fl
+    # 비아 2개: 둘 다 F.Cu 인데 F.Cu 의 x=5 세로 벽이 길을 막으면 B.Cu 로 내려갔다 올라옴
+    wall = lambda lay, p, q: lay == "F.Cu" and seg_seg(p, q, (5, -50), (5, 50)) < 0.5
+    rs, vs, fl = route_all([("A", 0.2, pad("U1.1", 0, 0), pad("U2.1", 10, 0))], lambda n, lay, w, p, q: wall(lay, p, q),
+                           lambda n: 0.15, via=vd)
+    assert not fl and [r["layer"] for r in rs] == ["F.Cu", "B.Cu", "F.Cu"] and len(vs) == 2, (rs, vs, fl)
+    assert all(ok45(r["pts"]) for r in rs) and math.dist(*[(v["x"], v["y"]) for v in vs]) >= 0.3 + 0.25
+    got = via_route((0, 0), {"F.Cu"}, (10, 0), {"F.Cu"}, ["F.Cu", "B.Cu"], lambda v: True, wall)
+    assert got and len(got[1]) == 2 and not any(wall(l, p, q) for l, c in got[0] for p, q in zip(c, c[1:]))
+    # 관통 패드(두 층)는 비아 없이 층만 바꿈: B.Cu 경로가 열려 있으면 그대로 B.Cu
+    th = [("A", 0.2, ("J2.1", (0, 0), {"F.Cu", "B.Cu"}), ("J3.1", (10, 0), {"F.Cu", "B.Cu"}))]
+    rs, vs, fl = route_all(th, lambda n, lay, w, p, q: wall(lay, p, q), lambda n: 0.15, via=vd)
+    assert not vs and [r["layer"] for r in rs] == ["B.Cu"], (rs, vs)
+    # 폭 우선순위: --width → widths(이름 → 정규식) → 넷클래스
+    ws = {"VBAT": 0.5, "/SDA|/SCL": 0.2}
+    assert net_width("VBAT", 0.3, ws, 0.25) == 0.3 and net_width("VBAT", None, ws, 0.25) == 0.5
+    assert net_width("/SCL", None, ws, 0.25) == 0.2 and net_width("GND", None, ws, 0.25) == 0.25
+    # 기존 트랙에서 잇기: 트랙 선분이 있는 덩어리는 선분 위 가장 가까운 점에서 시작 (패드 중심보다 짧음)
+    g = [[pad("A", 0, 0)], [pad("B", 10, 8), ("트랙", (10, 8), {"F.Cu"}, ((10, 8), (10, -8)))]]
+    e = mst(g)
+    assert len(e) == 1 and e[0][1][1] == (10.0, 0.0) and e[0][1][0] == "트랙", e
+    g = [[pad("A", 0, 0)], [("트랙", (1, 0), {"B.Cu"}), pad("B", 5, 0)]]
+    assert mst(g)[0][1][0] == "트랙" and mst(g, same_layer=True)[0][1][0] == "B"           # 비아 없으면 같은 층 쌍 먼저
+    assert mst([[pad("A", 0, 0)], [("트랙", (1, 0), {"B.Cu"})]], same_layer=True)[0][1][0] == "트랙"
+    assert near(("트랙", (0, 0), set(), ((0, 0), (1, 0))), ("트랙", (2, 0), set(), ((2, 0), (3, 0)))) is None
+    assert foot((5, 5), (0, 0), (10, 0)) == (5, 0) and foot((-3, 1), (0, 0), (10, 0)) == (0, 0)
     # 차동쌍 이름
     d = diff_nets(["/USB_D+", "/USB_D-", "+5V", "/ETH_TX_P", "/ETH_TX_N", "USB_DP", "USB_DN", "/LED", "/RX+"])
     assert d == {"/USB_D+", "/USB_D-", "/ETH_TX_P", "/ETH_TX_N", "USB_DP", "USB_DN"}, d
@@ -282,6 +438,14 @@ def run(argv):
         width = float(arg(argv, "--width")) if "--width" in argv else None
     except (re.error, ValueError) as e:
         die("인자 오류: %s" % e)
+    widths = {}
+    if "--widths" in argv:
+        try:
+            widths = json.load(open(arg(argv, "--widths"), encoding="utf-8"))
+            widths = widths.get("widths", widths)                 # plan.json 이면 그 안의 widths 표
+            [float(v) for v in widths.values()]
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            die("--widths 를 읽지 못함: %s" % e)
     force = arg(argv, "--layer")
     try:
         import pcbnew
@@ -331,25 +495,45 @@ def run(argv):
     b.BuildConnectivity()
     conn = b.GetConnectivity()
     name = lambda p: "%s.%s" % (p.GetParentFootprint().GetReference(), p.GetNumber())
-    info = lambda p: (name(p), (round(to(p.GetPosition().x), 4), round(to(p.GetPosition().y), 4)),
-                      {b.GetLayerName(l) for l in p.GetLayerSet().CuStack()})
+    xy = lambda v: (round(to(v.x), 4), round(to(v.y), 4))
+    cu_names = {b.GetLayerName(l) for l in cu}
+    info = lambda p: (name(p), xy(p.GetPosition()), {b.GetLayerName(l) for l in p.GetLayerSet().CuStack()})
     conns = []
     for n in nets:
         rest = {p.m_Uuid.AsString(): p for p in pads[n]}
         groups = []
         while rest:
             first = rest.pop(next(iter(rest)))
-            g = [first] + [rest.pop(x.m_Uuid.AsString()) for x in conn.GetConnectedItems(first) if x.m_Uuid.AsString() in rest]
-            groups.append([info(p) for p in g])
-        w = width if width is not None else to(ns.GetEffectiveNetClass(n).GetTrackWidth())
-        conns += [(n, round(w, 4), pa, pb) for pa, pb in mst(groups)]
+            items = conn.GetConnectedItems(first)
+            g = [first] + [rest.pop(x.m_Uuid.AsString()) for x in items if x.m_Uuid.AsString() in rest]
+            grp = [info(p) for p in g]
+            for x in items:                 # 덩어리에 붙은 트랙·비아도 끝점 후보
+                if x.Type() == pcbnew.PCB_VIA_T:
+                    grp.append(("비아@%s,%s" % xy(x.GetPosition()), xy(x.GetPosition()), cu_names))
+                elif x.Type() in (pcbnew.PCB_TRACE_T, pcbnew.PCB_ARC_T):
+                    s0, s1, lay = xy(x.GetStart()), xy(x.GetEnd()), {b.GetLayerName(x.GetLayer())}
+                    if x.Type() == pcbnew.PCB_TRACE_T:
+                        grp.append(("트랙@%s,%s" % s0, s0, lay, (s0, s1)))
+                    else:
+                        grp += [("트랙@%s,%s" % s0, s0, lay), ("트랙@%s,%s" % s1, s1, lay)]
+            groups.append(grp)
+        w = net_width(n, width, widths, to(ns.GetEffectiveNetClass(n).GetTrackWidth()))
+        conns += [(n, round(w, 4), pa, pb) for pa, pb in mst(groups, "--no-vias" in argv or force)]
 
-    # 4-3. 장애물: 패드·트랙·비아(넷별), 트랙 금지 룰 영역, 보드 외곽선
+    # 4-3. 장애물: 패드·트랙·비아(넷별), 트랙·비아 금지 룰 영역, 보드 외곽선, 구멍(관통 패드·비아)
     obst = []   # (넷, 좌, 위, 우, 아래 [mm], 항목)
+    holes = []  # (x, y, 구멍 반지름) [mm]
     for e in list(b.GetPads()) + list(b.GetTracks()):
         bb = e.GetBoundingBox()
         obst.append((e.GetNetname(), to(bb.GetLeft()), to(bb.GetTop()), to(bb.GetRight()), to(bb.GetBottom()), e))
+        if e.Type() == pcbnew.PCB_PAD_T and e.GetDrillSize().x > 0:
+            holes.append(xy(e.GetPosition()) + (to(max(e.GetDrillSize().x, e.GetDrillSize().y)) / 2,))
+        elif e.Type() == pcbnew.PCB_VIA_T:
+            holes.append(xy(e.GetPosition()) + (to(e.Cast().GetDrillValue()) / 2,))
     keepouts = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
+    via_keep = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowVias()]
+    h2h = to(ds.m_HoleToHoleMin)
+    vlist = list(ds.m_ViasDimensionsList)
     poly = pcbnew.SHAPE_POLY_SET()
     outlines, edges = [], []
     if b.GetBoardPolygonOutlines(poly, True):
@@ -390,14 +574,48 @@ def run(argv):
                 return True
         return False
 
+    def via_size(n):  # 비아 (지름, 드릴) [mm]: 사용자 비아 크기 첫 항목, 없으면 넷클래스. 보드 최소값 이상
+        if vlist:
+            d, dr = to(vlist[0].m_Diameter), to(vlist[0].m_Drill)
+        else:
+            nc = ns.GetEffectiveNetClass(n)
+            d, dr = to(nc.GetViaDiameter()), to(nc.GetViaDrill())
+        return round(max(d, to(ds.m_ViasMinSize)), 4), round(max(dr, to(ds.m_MinThroughDrill)), 4)
+
+    def blocked_via(net, v, d, drill):
+        if outlines and not any(inside(v, o) for o in outlines):
+            return True
+        if any(pt_seg(v, e1, e2) < d / 2 + edge_clr for e1, e2 in edges):
+            return True
+        if any(z.Outline().Collide(mm(*v), nm(d / 2)) for z in via_keep):
+            return True
+        if any(math.dist(v, (x, y)) < drill / 2 + r + h2h for x, y, r in holes):
+            return True
+        c = pcbnew.SHAPE_CIRCLE(mm(*v), nm(d / 2))
+        for n2, l, t, r, bt, e in obst:
+            if n2 == net:
+                continue
+            need = max(clr_of(net), clr_of(n2))
+            m = d / 2 + need
+            if r < v[0] - m or l > v[0] + m or bt < v[1] - m or t > v[1] + m:
+                continue
+            if any(e.IsOnLayer(lid) and shape(e, lid).Collide(c, nm(need)) for lid in cu):
+                return True
+        return False
+
     # 4-4. 경로 생성·저장·보고
-    routes, fails = route_all(conns, blocked_board, clr_of, force)
-    plan = {"routes": routes}
+    via = None if "--no-vias" in argv else {
+        "layers": layer_order(cu_names, cu_names, None), "size": via_size, "h2h": h2h, "blocked": blocked_via}
+    routes, vias, fails = route_all(conns, blocked_board, clr_of, force, via)
+    plan = {"routes": routes, "vias": vias}
+    if widths:
+        plan["widths"] = widths
     with open(out, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=1)
     if skipped:
         print("제외한 넷 %d개: %s" % (len(skipped), ", ".join(skipped)))
-    print("연결 %d개 → 생성 %d개 / 못 만든 연결 %d개" % (len(conns), len(routes), len(fails)))
+    print("연결 %d개 → 생성 %d개(경로 %d개·비아 %d개) / 못 만든 연결 %d개"
+          % (len(conns), len(conns) - len(fails), len(routes), len(vias), len(fails)))
     show(["%s %s ↔ %s (%s)" % f for f in fails])
     print("저장 →", out)
     print("다음: route.py %s --check --board %s 로 검사 뒤 --check 없이 삽입" % (out, path))
