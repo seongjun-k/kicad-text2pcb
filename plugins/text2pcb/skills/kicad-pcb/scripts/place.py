@@ -274,10 +274,24 @@ def hole_clear(pt, B, inset, boxes, r):
 
 
 # 8. 가장자리 부품
-def edge_rot(p, side):  # 핀 헤더·소켓은 긴 쪽이 변과 나란하게, 나머지는 현재 회전 유지
+def entry_dir(p, need=1.0):
+    # USB 커넥터의 입구 쪽 방향 번호(코트야드가 패드 범위보다 가장 많이 나온 쪽, 두 번째보다 need[mm] 이상 더 나와야 함), 판단 못 하면 None
+    # shortcut: USB 만 봄(JST 는 가로형도 차이가 0.3mm 정도라 믿기 어렵고 세로형은 위로 꽂음), 다른 커넥터가 문제 되면 Fab 선 기준으로 확장
+    if "USB" not in p["fpid"].upper() or not p["pads"]:
+        return None
+    pb, c = pads_box(p["pads"]), p["court"]
+    ext = [pb[1] - c[1], pb[0] - c[0], c[3] - pb[3], c[2] - pb[2]]  # SIDES 순서(위, 왼쪽, 아래, 오른쪽)
+    d = max(range(4), key=lambda i: ext[i])
+    return d if ext[d] - sorted(ext)[-2] >= need else None
+
+
+def edge_rot(p, side):  # 핀 헤더·소켓은 긴 쪽이 변과 나란하게, USB 커넥터는 입구가 변을 향하게, 나머지는 현재 회전 유지
     w, h = p["court"][2] - p["court"][0], p["court"][3] - p["court"][1]
     if re.search(r"PinHeader|PinSocket", p["fpid"]) and ((h > w) == (side in ("top", "bottom"))) and abs(h - w) > 1e-6:
         return (p["rot"] + 90) % 360
+    d = entry_dir(p)
+    if d is not None:
+        return (p["rot"] + 90 * ((SIDES.index(side) - d) % 4)) % 360
     return p["rot"]
 
 
@@ -420,7 +434,10 @@ def make_plan(parts, B, n_holes, forced, K):
                 todo.append("%s: %s 변에 놓을 자리가 없음(변이 짧거나 다른 부품과 겹침), --edge 로 다른 변 지정" % (r, SIDE_KO[s]))
     if cls["edge"]:
         lines.append("3) 가장자리 부품 %d개: %s" % (len(cls["edge"]), ", ".join(desc)))
-        todo.append("커넥터·스위치 입구 방향은 확인 못 함(회전은 풋프린트 기본값, 핀 헤더만 변과 나란하게): %s" % ", ".join(r for r in cls["edge"] if r in placed and not re.search(r"PinHeader|PinSocket", parts[r]["fpid"])))
+        unsure = [r for r in cls["edge"] if r in placed and not re.search(r"PinHeader|PinSocket", parts[r]["fpid"]) and entry_dir(parts[r]) is None
+                  and not (r.startswith("SW") and not re.search(r"side|hori|right", parts[r]["fpid"], re.I))]  # 위에서 누르는 스위치는 입구 방향 없음
+        if unsure:
+            todo.append("커넥터 입구 방향은 확인 못 함(회전은 풋프린트 기본값): %s" % ", ".join(unsure))
 
     # 4) IC: 가장 핀이 많은 IC 는 남은 공간 가운데, 레귤레이터(충전 IC 포함)는 넷을 공유하는 놓인 부품들 사이, 나머지는 공유 넷이 많은 IC 쪽
     def place_near(r, anchor, link=None):
@@ -559,6 +576,11 @@ def selftest():
     sd = assign_sides(parts, cl["edge"], ["J1"], True, {}, B)
     assert sd["J1"] == "bottom" and sd["SW1"] == "left" and sd["J3"] == "right" and assign_sides(parts, cl["edge"], ["J1"], True, {"J3": "top"}, B)["J3"] == "top"
     assert edge_rot(parts["J3"], "top") == 90 and edge_rot(parts["J3"], "left") == 0 and edge_rot(parts["J1"], "top") == 0
+    # 7-1) USB 입구: 코트야드가 패드보다 아래로 2.25mm 더 나온 USB-C(실측 GCT USB4105 모양)는 아래 변이면 그대로, 오른쪽 변이면 입구가 오른쪽을 향하게
+    u = make_part(mk("J9", "Connector_USB:USB_C_Receptacle_GCT_USB4105", 0, 0, 9.0, 7.0, [("A1", "GND", -3.5, -2.0, 0.6, 1.1), ("B1", "GND", 3.5, -2.0, 0.6, 1.1)]), K)
+    u["court"] = (-4.05, -3.05, 4.05, 1.25 + 2.25)
+    assert entry_dir(u) == 2 and edge_rot(u, "bottom") == 0 and (entry_dir(u) + round(edge_rot(u, "right") / 90)) % 4 == SIDES.index("right")
+    assert entry_dir(make_part(mk("J8", "Connector_JST:JST_PH", 0, 0, 6, 6, [("1", "X", 0, 0, 1, 1)]), K)) is None
     assert edge_xy((-4, -2, 4, 2), "bottom", 120, B) == (120, 143.0) and edge_xy((-4, -2, 4, 2), "left", 120, B) == (104.0, 120)
     # 8) 자리 찾기: 장애물 옆 가장 가까운 합법 자리, 구멍·보드 변 피함
     anchor = (120, 120)
