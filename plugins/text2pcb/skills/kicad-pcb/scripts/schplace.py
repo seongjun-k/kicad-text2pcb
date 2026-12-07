@@ -5,10 +5,12 @@
 #   블록은 신호 흐름(전원 입력 → 레귤레이터·충전 → 그 외 IC → MCU → 나머지 커넥터) 순서로 왼쪽→오른쪽, 넘치면 다음 줄
 #   핀 좌표는 kce lib sym show (lib_id 마다 한 번). 덮어쓰기 전 intent.json.bak 저장, --dry-run 이면 요약만 출력
 #   다중 유닛 기호는 부품의 "unit"(기본 1)과 공통 유닛 핀만 계산함. 다른 유닛 핀이 넷에 있으면 남은 일로 알림(kce intent 가 유닛 하나만 놓음)
+#   전원·GND 뿐인 2핀 부품(디커플링·벌크 C)은 전원 핀 바깥쪽에 쌓는 자리와 앵커 변 옆(세로, 같은 변은 한 줄, IC 몸체 끝에서 2칸 안) 자리를 둘 다 만들어 블록 상자가 작은 쪽을 씀.
+#   흐름 순서로 안 들어가면 블록마다 다른 쪽 모양으로 바꾼 조합도 시도함. 앵커의 Reference·Value 글자 자리는 기호 라이브러리 파일에서 읽음
 #   늘어놓기: 줄 맞춤 → 흐름 순서 유지 열 쌓기(앞 블록 아래·오른쪽 새 열·다음 줄) → 빈자리 채우기 → 블록 간격 절반 순으로 들어가는 첫 방법
 #   --paper 를 주지 않으면 A4 에서 위 방법이 다 넘칠 때 A3 로 바꿈. 고른 용지는 style.json 의 "paper" 에 넣어야 함
 #   종료 코드: 0 성공, 1 일부 못 놓음·겹침·용지 밖 남음(남은 일 참고), 2 실행 못 함(사용법 오류, kce 실패)
-import sys, os, re, json, math, shutil, subprocess
+import sys, os, re, json, math, shutil, subprocess, itertools
 from concurrent.futures import ThreadPoolExecutor
 import layout
 from place import rot_off, natkey, is_gnd, power_inputs, regulators, decap_refs, pick_pin
@@ -20,6 +22,7 @@ G = 2.54          # [mm] 기호 좌표 격자
 SAT_GAP = 5.08    # [mm] 앵커 핀 연결점 ~ 2핀 부품 상자(여유 포함) 최소 거리. 여유 2.54 를 더하면 몸체까지 7.62
 BLOCK_GAP = 25.4  # [mm] 블록 상자 사이 간격
 BODY = 2.54       # [mm] 핀 없는 쪽으로 넓히는 몸체 폭
+SIDE_REACH = 5.08  # [mm] 변 옆 디커플링 몸체가 IC 몸체(핀 연결점 범위) 끝을 넘어갈 수 있는 거리(격자 2칸): 그 이상이면 다른 핀 옆이 됨
 SAT_BODY = 1.27   # [mm] 2핀 부품의 몸체 폭(Device:R 반폭 1.02, C 판 반폭 2.03 은 MARGIN 안에 듦)
 MARGIN = 2.54     # [mm] 상자 둘레 여유(Reference·Value 글자 자리)
 CHAR = 1.27       # [mm] 필드 글자 하나 폭 (글자 크기 1.27 기준 어림값)
@@ -33,6 +36,7 @@ BORDER = 12.7     # [mm] 용지 테두리 여유
 PAPER = {"A4": (297.0, 210.0), "A3": (420.0, 297.0)}  # [mm] 가로 x 세로
 TITLE = (116.84, 38.1)  # [mm] 오른쪽 아래 표제란 자리(가로, 세로) (KiCad 기본 표제란 어림값, 다른 양식이면 조정 필요)
 FLOW_STEPS = 200000  # 흐름 순서 늘어놓기에서 살펴볼 경우 수 상한 (임의 값, 블록이 많은 보드에서 시간 확인 후 조정 필요)
+COMBOS = 64      # 블록 모양(디커플링 바깥쪽·변 옆) 조합 수 상한 (임의 값, 블록이 많은 보드에서 시간 확인 후 조정 필요)
 KCE_TIMEOUT = 60  # [s] kce 호출 하나의 제한 시간 (임의 값, 느린 PC 에서 확인 후 조정 필요)
 KIND_KO = {"pin": "전원 입력", "reg": "레귤레이터·충전", "ic": "IC", "mcu": "MCU", "conn": "커넥터", "misc": "기타"}
 
@@ -247,14 +251,64 @@ def find_spot(rects, T, d, occ):
     return None
 
 
+def find_side(rects, T, d, occ, body, row=None):
+    """전원 핀에 붙는 2핀 부품(디커플링)의 원점 (x, y) 를 고르는 함수, 못 찾으면 None.
+    바깥쪽으로 쌓는 대신 핀 높이 근처에서 앵커 변을 따라 옆으로도 놓아 보고, 블록 상자 넓이가 가장 작은 자리를 고름.
+    body = 대상 부품 몸체(핀 연결점 범위) 상자. 디커플링은 그 IC 전원 핀 옆이어야 하므로(references/schematic.md) 부품 몸체 상자가
+    변 방향으로 대상 몸체 끝을 SIDE_REACH 넘지 않고, 바깥쪽 방향으로 대상 몸체 가운데를 넘어 반대쪽으로 가지 않는 자리만 봄
+    앞서 같은 변에 놓은 부품이 있으면 그 줄(바깥쪽 좌표 row)이 먼저, 같으면 핀에서 가까운 자리"""
+    b = bbox(rects)
+    near = -min(b[0] * d[0], b[2] * d[0]) if d[0] else -min(b[1] * d[1], b[3] * d[1])
+    perp = (abs(d[1]), abs(d[0]))
+    ob = bbox(occ)
+    best = None
+    for i in range(-SEARCH, SEARCH):
+        for j in range(-SEARCH, SEARCH + 1):
+            dist = SAT_GAP + near + i * G
+            x = snap(T[0] + d[0] * dist + perp[0] * j * G)
+            y = snap(T[1] + d[1] * dist + perp[1] * j * G)
+            rs = move(rects, x, y)
+            sb = rs[0]  # 부품 몸체 상자(여유 포함)
+            if perp[0] and (sb[0] > body[2] + SIDE_REACH or sb[2] < body[0] - SIDE_REACH) or \
+                    perp[1] and (sb[1] > body[3] + SIDE_REACH or sb[3] < body[1] - SIDE_REACH) or \
+                    x * d[0] + y * d[1] < (body[0] + body[2]) / 2 * d[0] + (body[1] + body[3]) / 2 * d[1] - 1e-6:
+                continue
+            rb = bbox(rs)
+            nb = (min(ob[0], rb[0]), min(ob[1], rb[1]), max(ob[2], rb[2]), max(ob[3], rb[3]))
+            along = x * d[0] + y * d[1]
+            key = (0 if row is None else round(abs(along - row), 3), round((nb[2] - nb[0]) * (nb[3] - nb[1]), 3), abs(i) + abs(j))
+            if best and key >= best[0]:
+                continue
+            # 이웃 상자와 격자 한 칸 띄움: 맞닿으면 schstyle 이 전원 심볼 선을 늘려 피하다 다른 선과 만나 넷이 합쳐짐
+            wide = [(r[0] - G + 1e-6, r[1] - G + 1e-6, r[2] + G - 1e-6, r[3] + G - 1e-6) for r in rs]
+            if not any(hit(r, o) for r in wide for o in occ if hit(bbox(wide), o)):
+                best = (key, (x, y))
+    return best[1] if best else None
+
+
+def field_rects(fl, text):
+    """앵커(회전 0)의 보이는 Reference·Value 글자 상자 목록을 돌려주는 함수. fl = lib_fields 결과, text = {필드: 글자}"""
+    out = []
+    for k, (x, y, ang, just) in fl.items():
+        w, y = len(text.get(k) or "") * CHAR, -y
+        lo = x - w / 2 if not just else (x if just == "left" else x - w)
+        r = (lo, y - CHAR, lo + w, y + CHAR)
+        if round(ang / 90) % 2:  # 세로 글자: 필드 자리 기준으로 돌림
+            r = (x - CHAR, y - (r[2] - x), x + CHAR, y - (r[0] - x))
+        if w:
+            out.append(r)
+    return out
+
+
 # 4. 블록 하나 배치: 앵커는 원점·회전 0, 2핀 부품은 대상 핀 순서대로(사슬은 대상이 놓인 뒤)
-def build_block(anchor, members, target, syms, comp, netsof, power):
-    """{ref: (x, y, angle, 상자 목록)} 과 못 놓은 목록을 돌려주는 함수. 좌표는 앵커 원점 기준"""
+def build_block(anchor, members, target, syms, comp, netsof, power, side=(), extra=()):
+    """{ref: (x, y, angle, 상자 목록)} 과 못 놓은 목록을 돌려주는 함수. 좌표는 앵커 원점 기준.
+    side 의 부품(전원·GND 뿐인 2핀 부품)은 find_side 로, 나머지는 find_spot 으로 자리를 찾음. extra = 앵커 필드 글자 상자"""
     pins = lambda r: syms.get(r, [])
     text = lambda r, pa: (max(len(r), len(comp[r].get("value", ""))) * CHAR) if len(pa) == 2 and abs(pa[0][1] - pa[1][1]) < 1e-6 else 0
     pa = pins_at(pins(anchor), 0)
-    placed = {anchor: (0.0, 0.0, 0, shape(pa, netsof[anchor], power))}
-    fail, todo = [], list(members)
+    placed = {anchor: (0.0, 0.0, 0, shape(pa, netsof[anchor], power) + list(extra))}
+    fail, todo, rows = [], list(members), {}
     while todo:
         r = next((r for r in todo if target[r][0] in placed), None)
         if r is None:
@@ -273,7 +327,12 @@ def build_block(anchor, members, target, syms, comp, netsof, power):
         pr = pins_at(pins(r), a)
         rects = shape(pr, netsof[r], power, text(r, pr))
         occ = [o for v in placed.values() for o in v[3]]
-        spot = find_spot(rects, T, d, occ)
+        ub = placed[u][3][0]  # 대상 몸체 상자(여유 포함) → 여유를 뺀 핀 연결점 범위
+        spot = find_side(rects, T, d, occ, (ub[0] + MARGIN, ub[1] + MARGIN, ub[2] - MARGIN, ub[3] - MARGIN), rows.get((u, d))) if r in side else None
+        if spot:
+            rows[(u, d)] = spot[0] * d[0] + spot[1] * d[1]
+        else:  # 변 옆에 자리가 없으면 바깥쪽 쌓기
+            spot = find_spot(rects, T, d, occ)
         if spot is None:
             fail.append(r)
             continue
@@ -282,42 +341,53 @@ def build_block(anchor, members, target, syms, comp, netsof, power):
 
 
 # 5. 블록 늘어놓기: 왼쪽→오른쪽, 넘치면 다음 줄. 표제란 자리는 피함
-def pack(sizes, paper):
-    """블록 크기 [(w, h)] 를 용지에 늘어놓은 왼쪽 위 좌표 목록과 다 들어갔는지를 돌려주는 함수"""
+def aligner(off):
+    """블록 i 의 왼쪽(위) 끝을 v 이상이면서 '격자 배수 + 그 블록의 격자 어긋남'인 가장 작은 값으로 옮기는 함수 (v, i, 축) → 값을 돌려주는 함수.
+    off = [(x 어긋남, y 어긋남)] (상자 왼쪽 위 - 격자 칸 경계), None 이면 그대로(크기가 이미 격자 칸 단위)"""
+    if off is None:
+        return lambda v, i, k: v
+    return lambda v, i, k: math.ceil((v - off[i][k]) / G - 1e-9) * G + off[i][k]
+
+
+def pack(sizes, paper, off=None):
+    """블록 크기 [(w, h)] 를 용지에 늘어놓은 왼쪽 위 좌표 목록과 다 들어갔는지를 돌려주는 함수. off 는 aligner 참고"""
     W, H = PAPER[paper]
     x0, y0, x1, y1 = BORDER, BORDER, W - BORDER, H - BORDER
     title = (x1 - TITLE[0], y1 - TITLE[1], x1, y1)
-    x, y, row, out, ok = x0, y0, 0.0, [], True
-    for w, h in sizes:
+    al = aligner(off)
+    x, y, bot, out, ok = x0, y0, y0, [], True
+    for i, (w, h) in enumerate(sizes):
         for _ in range(2):
-            if x > x0 and (x + w > x1 or hit((x, y, x + w, y + h), title)):
-                x, y, row = x0, y + row + BLOCK_GAP, 0.0
+            xa, ya = al(x, i, 0), al(y, i, 1)
+            if x > x0 and (xa + w > x1 + 1e-6 or hit((xa, ya, xa + w, ya + h), title)):
+                x, y = x0, bot + BLOCK_GAP
                 continue
             break
-        out.append((x, y))
-        r = (x, y, x + w, y + h)
+        out.append((xa, ya))
+        r = (xa, ya, xa + w, ya + h)
         if r[2] > x1 + 1e-6 or r[3] > y1 + 1e-6 or hit(r, title):
             ok = False
-        x, row = x + w + BLOCK_GAP, max(row, h)
+        x, bot = xa + w + BLOCK_GAP, max(bot, ya + h)
     return out, ok
 
 
-def pack_flow(sizes, paper, gap=BLOCK_GAP):
+def pack_flow(sizes, paper, gap=BLOCK_GAP, off=None):
     """흐름 순서를 지키는 늘어놓기: 블록마다 '앞 블록 아래(같은 열)', '오른쪽 새 열', '다음 줄' 중 하나를 골라
     용지·표제란 안에 들어가는 배치 중 아래 끝이 가장 높은(같으면 오른쪽 끝이 가장 왼쪽인) 것의 왼쪽 위 좌표 목록과 찾았는지를 돌려주는 함수.
     열의 위 끝은 줄 전체 높이 대신 윗줄 블록 중 그 열 폭에 걸치는 것의 아래 끝 + gap(낮은 블록 밑으로 다음 줄이 올라옴).
-    읽는 순서(줄 → 열 → 위에서 아래)가 원래 순서와 같음"""
+    읽는 순서(줄 → 열 → 위에서 아래)가 원래 순서와 같음. off 는 aligner 참고"""
     W, H = PAPER[paper]
     x0, y0, x1, y1 = BORDER, BORDER, W - BORDER, H - BORDER
     title = (x1 - TITLE[0], y1 - TITLE[1], x1, y1)
     n, e = len(sizes), 1e-6
     best, budget = [None, None], [FLOW_STEPS]
+    al = aligner(off)
 
     def sky(rects, x, w):  # 윗줄 블록 중 x~x+w 에 gap 안으로 걸치는 것 아래로 gap 띄운 y
         return max([y0] + [r[3] + gap for r in rects if r[0] < x + w + gap - e and x < r[2] + gap - e])
 
-    def put(i, pos, prev, cur, cx, cw, cy, bottom, right):
-        # prev: 앞 줄들 상자, cur: 지금 줄 상자, cx·cw·cy: 지금 열 왼쪽·폭·다음 블록 위
+    def put(i, pos, prev, cur, cx, cr, cy, bottom, right):
+        # prev: 앞 줄들 상자, cur: 지금 줄 상자, cx·cr·cy: 지금 열 왼쪽·오른쪽 끝·다음 블록 위
         budget[0] -= 1
         if budget[0] < 0 or best[0] and (bottom, right) >= best[0]:
             return
@@ -325,17 +395,20 @@ def pack_flow(sizes, paper, gap=BLOCK_GAP):
             best[0], best[1] = (bottom, right), list(pos)
             return
         w, h = sizes[i]
-        nxt = [(x0, y0, prev, x0, w)] if not i else [
-            (cx, max(cy, sky(prev, cx, w)), prev, cx, max(cw, w)),          # 같은 열 아래
-            (cx + cw + gap, sky(prev, cx + cw + gap, w), prev, cx + cw + gap, w),  # 오른쪽 새 열
-            (x0, sky(prev + cur, x0, w), prev + cur, x0, w)]                # 다음 줄
-        for x, y, pv, ncx, ncw in nxt:
+        xs = [(al(x0, i, 0), None, prev)] if not i else [
+            (al(cx, i, 0), cy, prev),             # 같은 열 아래
+            (al(cr + gap, i, 0), None, prev),     # 오른쪽 새 열
+            (al(x0, i, 0), None, prev + cur)]     # 다음 줄
+        for k, (x, top, pv) in enumerate(xs):
+            y = al(max(top or y0, sky(pv, x, w)), i, 1)
             r = (x, y, x + w, y + h)
             if r[2] > x1 + e or r[3] > y1 + e or hit(r, title):
                 continue
-            put(i + 1, pos + [(x, y)], pv, (cur if pv is prev else []) + [r], ncx, ncw, r[3] + gap, max(bottom, r[3]), max(right, r[2]))
-    put(0, [], [], [], x0, 0.0, y0, y0, x0)
-    return (best[1], True) if best[1] else pack(sizes, paper)
+            same = i and k == 0
+            put(i + 1, pos + [(x, y)], pv, (cur if pv is prev else []) + [r], cx if same else x,
+                max(cr, r[2]) if same else r[2], r[3] + gap, max(bottom, r[3]), max(right, r[2]))
+    put(0, [], [], [], x0, x0, y0, y0, x0)
+    return (best[1], True) if best[1] else pack(sizes, paper, off)
 
 
 def pack_fill(sizes, paper, gap):
@@ -358,13 +431,18 @@ def pack_fill(sizes, paper, gap):
     return out, ok
 
 
-def layout_all(blocks, paper):
+def layout_all(blocks, paper, flow_only=False):
     """블록마다 (dx, dy) 이동량(격자 배수), 다 들어갔는지, 쓴 방법 설명을 돌려주는 함수. blocks = [(이름, {ref: (x, y, a, 상자)})]
-    줄 맞춤(왼쪽→오른쪽) → 흐름 순서 열 쌓기 → 빈자리 채우기(블록 간격 BLOCK_GAP) → 높은 블록부터 빈자리 채우기 → 간격 절반 순으로 들어가는 첫 방법"""
+    줄 맞춤(왼쪽→오른쪽) → 흐름 순서 열 쌓기 → 빈자리 채우기(블록 간격 BLOCK_GAP) → 높은 블록부터 빈자리 채우기 → 간격 절반 순으로 들어가는 첫 방법.
+    flow_only 면 흐름 순서를 지키는 앞의 둘만"""
     boxes = [bbox([o for v in pl.values() for o in v[3]]) for _, pl in blocks]
-    # 상자를 격자 칸 경계까지 넓힌 크기: 왼쪽 위가 격자 위에 오면 원점도 격자 위
+    # 빈자리 채우기용: 상자를 격자 칸 경계까지 넓힌 크기(왼쪽 위가 격자 위에 오면 원점도 격자 위)
     cell = lambda lo, hi: (math.ceil(hi / G - 1e-9) - math.floor(lo / G + 1e-9)) * G
     sizes = [(cell(b[0], b[2]), cell(b[1], b[3])) for b in boxes]
+    # 줄 맞춤·흐름 순서용: 실제 상자 크기 + 격자 어긋남. 칸 경계로 넓히면 블록마다 오른쪽 올림이 블록 간격에 더해져 줄 폭이 커짐
+    frac = lambda v: v - math.floor(v / G + 1e-9) * G
+    real = [(b[2] - b[0], b[3] - b[1]) for b in boxes]
+    off = [(frac(b[0]), frac(b[1])) for b in boxes]
     tall = sorted(range(len(sizes)), key=lambda i: -sizes[i][1])
 
     def fill_tall(gap):  # 높은 블록부터 채우고 원래 순서로 되돌림
@@ -373,20 +451,21 @@ def layout_all(blocks, paper):
         for j, i in enumerate(tall):
             out[i] = p[j]
         return out, ok
-    tries = [(lambda: pack(sizes, paper), ""), (lambda: pack_flow(sizes, paper), "줄 맞춤이 넘쳐 흐름 순서대로 열을 쌓아 늘어놓음"),
+    tries = [(lambda: pack(real, paper, off), ""), (lambda: pack_flow(real, paper, off=off), "줄 맞춤이 넘쳐 흐름 순서대로 열을 쌓아 늘어놓음"),
              (lambda: pack_fill(sizes, paper, BLOCK_GAP), "흐름 순서로는 넘쳐 빈자리 채우기로 늘어놓음"),
              (lambda: fill_tall(BLOCK_GAP), "줄 맞춤이 넘쳐 높은 블록부터 빈자리 채우기로 늘어놓음"),
              (lambda: fill_tall(BLOCK_GAP / 2), "블록 간격을 %.1fmm 로 줄여 높은 블록부터 늘어놓음" % (BLOCK_GAP / 2))]
-    for f, how in tries:
+    for f, how in tries[:2] if flow_only else tries:
         pos, ok = f()
         if ok:
             break
-    shifts = [(math.ceil((px - b[0]) / G - 1e-9) * G, math.ceil((py - b[1]) / G - 1e-9) * G) for (px, py), b in zip(pos, boxes)]
+    shifts = [(math.ceil((px - b[0]) / G - 1e-6) * G, math.ceil((py - b[1]) / G - 1e-6) * G) for (px, py), b in zip(pos, boxes)]
     return [(round(sx, 2), round(sy, 2)) for sx, sy in shifts], ok, how
 
 
-def plan(intent, syms, K, paper=None):
-    """전체 계획: {ref: (x, y, angle)}, 화면 요약 줄, 남은 일, 고른 용지, 실패 여부를 돌려주는 함수. syms = {lib_id: 모든 유닛 핀 목록}"""
+def plan(intent, syms, K, paper=None, fields=None):
+    """전체 계획: {ref: (x, y, angle)}, 화면 요약 줄, 남은 일, 고른 용지, 실패 여부를 돌려주는 함수.
+    syms = {lib_id: 모든 유닛 핀 목록}, fields = {lib_id: lib_fields 결과}(없으면 앵커 필드 글자 자리 없이 계산)"""
     pw = re.compile(K["power_net"])
     power = lambda n: is_gnd(n) or bool(pw.match(n.lstrip("/").upper()))
     comp = {c["ref"]: c for c in intent["components"]}
@@ -421,11 +500,18 @@ def plan(intent, syms, K, paper=None):
     if set(missing) - set(other):
         todo.append("기호에 없는 핀: %s" % ", ".join(p for p in missing if p not in other))
 
-    blocks = []
+    # 전원·GND 뿐인 2핀 부품(디커플링·벌크 C): 바깥쪽 쌓기와 변 옆 자리 중 블록 상자가 작은 쪽
+    side = {r for r in sats if parts[r]["pads"] and all(q["net"] and power(q["net"]) for q in parts[r]["pads"])}
+    ftext = lambda r: field_rects((fields or {}).get(comp[r]["lib_id"], {}), {"Reference": r, "Value": comp[r].get("value", "")})
+    area = lambda pl: (lambda b: (b[2] - b[0]) * (b[3] - b[1]))(bbox([o for v in pl.values() for o in v[3]]))
+    blocks, alts = [], []
     for a, kind in order_anchors(parts, anchors, K):
         mem = [r for r in sats if target.get(r, (None,))[0] is not None and root(target, r) == a]
-        pl, f = build_block(a, mem, target, syms, comp, netsof, power)
+        tries = [build_block(a, mem, target, syms, comp, netsof, power, s, ftext(a)) for s in ((), side & set(mem))]
+        tries = sorted(tries[:1] + [t for t in tries[1:] if t[0] != tries[0][0]], key=lambda t: (len(t[1]), round(area(t[0]), 3)))
+        pl, f = tries[0]
         blocks.append(("%s(%s)" % (a, KIND_KO[kind]), pl))
+        alts.append([t[0] for t in tries if len(t[1]) == len(f)])
         if f:
             todo.append("%s 블록에서 자리를 못 찾음: %s" % (a, ", ".join(f)))
             fail = True
@@ -442,12 +528,24 @@ def plan(intent, syms, K, paper=None):
             pl[r] = (ox, oy, 0, move(rs, ox, oy))
             x, row = ox + b[2], max(row, b[3] - b[1])
         blocks.append(("%s(%s)" % (extra[0], KIND_KO["misc"]), pl))
+        alts.append([pl])
         if orphan:
             todo.append("넷을 공유하는 앵커가 없어 기타 줄에 놓음: %s" % ", ".join(orphan))
 
+    # 블록마다 고른 모양(넓이 작은 쪽)으로 흐름 순서가 안 맞으면 다른 모양 조합으로 흐름 순서 늘어놓기를 먼저 시도
+    # shortcut: 조합 수를 COMBOS 로 자름, 모양이 둘인 블록이 많은 보드에서 넘치면 블록별 탐색으로 바꿀 것
+    combos = sorted(itertools.islice(itertools.product(*[range(len(v)) for v in alts]), COMBOS),
+                    key=lambda c: (sum(area(alts[i][k]) for i, k in enumerate(c)), c))
     papers = [paper] if paper else ["A4", "A3"]
     for pp in papers:
-        shifts, ok, how = layout_all(blocks, pp)
+        for c in combos:
+            cb = [(n, alts[i][k]) for i, ((n, _), k) in enumerate(zip(blocks, c))]
+            shifts, ok, how = layout_all(cb, pp, flow_only=True)
+            if ok:
+                blocks = cb
+                break
+        else:
+            shifts, ok, how = layout_all(blocks, pp)
         if ok:
             break
     if ok and how:
@@ -547,6 +645,33 @@ def selftest():
     x2, y2 = find_spot(rects, (0.0, 0.0), (1, 0), blocker)
     assert (x2, y2) != (x, y) and not any(hit(a, b) for a in move(rects, x2, y2) for b in blocker)
     assert x2 == snap(x2) and y2 == snap(y2)
+    # 디커플링 변 옆 자리: 위쪽 전원 핀에 붙는 세로 C 가 바깥쪽 쌓기보다 블록 상자를 키우지 않고, 이웃과 한 칸 띄우며, 둘째는 같은 줄
+    body = [(-10.16, -20.32, 10.16, 20.32), (-1.27, -30.48, 1.27, -20.32)]  # 앵커 몸체 + 위쪽 전원 핀 라벨 자리
+    cr = shape(pins_at(R, 0), {"1": "+3V3", "2": "GND"}, power)
+    out = move(cr, *find_spot(cr, (0.0, -22.86), (0, -1), body))
+    x, y = find_side(cr, (0.0, -22.86), (0, -1), body, body[0])
+    sd = move(cr, x, y)
+    ar = lambda rs: (lambda b: (b[2] - b[0]) * (b[3] - b[1]))(bbox(rs))
+    assert ar(body + sd) < ar(body + out) and bbox(body + sd)[1] >= bbox(body + out)[1]
+    assert not any(hit((a[0] - G + 0.01, a[1] - G + 0.01, a[2] + G - 0.01, a[3] + G - 0.01), b) for a in sd for b in body)
+    assert sd[0][0] <= body[0][2] + SIDE_REACH and sd[0][2] >= body[0][0] - SIDE_REACH and y < 0  # 몸체 끝 2칸 안, 핀 쪽 절반
+    x2, y2 = find_side(cr, (0.0, -22.86), (0, -1), body + sd, body[0], -y)
+    assert y2 == y and not any(hit(a, b) for a in move(cr, x2, y2) for b in sd)
+    # 몸체 끝 2칸 안이 막혀 있으면 더 먼 빈자리(|x| > 40)가 있어도 변 옆 자리 없음(build_block 이 바깥쪽 쌓기로 감)
+    wall = [(-40.0, -200.0, 40.0, 200.0)]
+    assert find_side(cr, (0.0, -22.86), (0, -1), wall, body[0]) is None
+    # 앵커 필드 글자 상자: 가운데·왼쪽 정렬, 세로 글자, 숨김 필드 없음
+    fr = field_rects({"Reference": (-12.7, 26.67, 0, ""), "Value": (0, 0, 0, "left")}, {"Reference": "U1", "Value": "ABCD"})
+    assert fr[0] == (-12.7 - CHAR, -26.67 - CHAR, -12.7 + CHAR, -26.67 + CHAR) and fr[1][0] == 0 and abs(fr[1][2] - 4 * CHAR) < 1e-9
+    fr = field_rects({"Value": (5, 0, 90, "")}, {"Value": "ABCD"})
+    assert abs(fr[0][3] - fr[0][1] - 4 * CHAR) < 1e-9 and fr[0][0] == 5 - CHAR
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        lp = os.path.join(td, "t.kicad_sym")
+        with open(lp, "w", encoding="utf-8") as fh:
+            fh.write('(kicad_symbol_lib\n\t(symbol "X"\n\t\t(property "Reference" "U"\n\t\t\t(at -2.54 5.08 0)\n\t\t\t(effects\n\t\t\t\t(justify left)\n\t\t\t)\n\t\t)\n'
+                     '\t\t(property "Value" "X"\n\t\t\t(at 0 -5.08 0)\n\t\t\t(hide yes)\n\t\t)\n\t)\n\t(symbol "Y"\n\t\t(property "Value" "Y"\n\t\t\t(at 1 2 0)\n\t\t)\n\t)\n)\n')
+        assert lib_fields(lp, "X") == {"Reference": (-2.54, 5.08, 0.0, "left")} and lib_fields(lp, "Z") == {} and lib_fields(None, "X") == {}
     # 7) 늘어놓기: A4 가로를 넘으면 다음 줄, 세로까지 넘으면 실패
     pos, ok = pack([(100, 50), (100, 50), (100, 50)], "A4")
     assert ok and pos[0] == (BORDER, BORDER) and pos[2][0] == BORDER and pos[2][1] > BORDER
@@ -569,6 +694,15 @@ def selftest():
     assert all(not hit((a[0] - g, a[1] - g, a[2] + g, a[3] + g), b) for i, a in enumerate(rs) for b in rs[i + 1:])
     assert all(r[2] <= W - BORDER + 1e-6 and r[3] <= H - BORDER + 1e-6 for r in rs)
     assert not any(hit(r, (W - BORDER - TITLE[0], H - BORDER - TITLE[1], W - BORDER, H - BORDER)) for r in rs)
+    # 격자 어긋남 늘어놓기: 실제 상자 + 어긋남이면 왼쪽 끝 - 어긋남이 격자 배수, 상자 사이 BLOCK_GAP 이상, 칸 경계로 넓힌 크기보다 줄 폭이 좁음
+    sz, of = [(67.3, 54.0), (59.7, 26.7), (86.4, 61.3)], [(1.0, 0.5), (2.0, 1.27), (0.3, 0.0)]
+    pos, ok = pack(sz, "A4", of)
+    assert ok and all(abs((p[0] - o[0]) / G - round((p[0] - o[0]) / G)) < 1e-6 for p, o in zip(pos, of))
+    assert all(b[0] - (a[0] + w) >= BLOCK_GAP - 1e-6 for a, b, (w, _) in zip(pos, pos[1:], sz)) and all(p[1] < BORDER + G for p in pos)
+    cells = [((math.ceil((o[0] + w) / G - 1e-9)) * G, h) for (w, h), o in zip(sz, of)]
+    assert pack(cells, "A4")[0][2][1] > BORDER + G  # 칸 경계로 넓히면 셋째 블록이 다음 줄로 밀림
+    fp, ok = pack_flow(sz, "A4", off=of)
+    assert ok and all(abs((p[1] - o[1]) / G - round((p[1] - o[1]) / G)) < 1e-6 for p, o in zip(fp, of))
     # 8) 다중 유닛: unit 1 부품이면 유닛 1·공통 핀만 계산, 유닛 2 핀이 넷에 있으면 남은 일
     OPA = [dict(number=n, x=x, y=y, orientation=o, unit=u) for n, x, y, o, u in
            [("1", 7.62, 0, 180, 1), ("2", -7.62, -2.54, 0, 1), ("3", -7.62, 2.54, 0, 1),
@@ -586,13 +720,32 @@ def die(msg):  # 실행 못 함: 종료 코드 2
     sys.exit(2)
 
 
-def sym_pins(lib_id):  # kce lib sym show 의 핀 목록(모든 유닛, 기본 모양). 실패는 RuntimeError
+def sym_pins(lib_id):  # kce lib sym show 의 (핀 목록(모든 유닛, 기본 모양), 필드 자리 lib_fields). 실패는 RuntimeError
     r = subprocess.run(["kce", "--json", "lib", "sym", "show", lib_id], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=KCE_TIMEOUT)
     try:
         js = json.loads(r.stdout)
     except ValueError:
         raise RuntimeError("kce lib sym show %s 실패: %s" % (lib_id, ((r.stderr or r.stdout).strip().splitlines() or ["출력 없음"])[-1][:160]))
-    return [p for p in js.get("pins", []) if p.get("body_style", 1) == 1]
+    return [p for p in js.get("pins", []) if p.get("body_style", 1) == 1], lib_fields(js.get("library_path"), lib_id.split(":")[-1])
+
+
+def lib_fields(path, name):
+    """기호 라이브러리 파일에서 보이는 Reference·Value 필드 자리 {이름: (x, y, 각도, 정렬)} 를 돌려주는 함수(기호 좌표계).
+    파일을 못 읽거나 기호가 없으면 빈 dict(글자 자리 없이 계산)"""
+    try:
+        text = open(path, encoding="utf-8").read()
+    except (OSError, TypeError, ValueError):
+        return {}
+    m = re.search(r'\n\t\(symbol "%s"\n' % re.escape(name), text)
+    if not m:
+        return {}
+    end = text.find('\n\t(symbol "', m.end())
+    seg, out = text[m.end():end if end > 0 else len(text)], {}
+    for f in re.finditer(r'\(property "(Reference|Value)" "[^"]*"\n\t+\(at ([-\d.]+) ([-\d.]+) ([-\d.]+)\)(.*?)\n\t\t\)', seg, re.S):
+        if "(hide yes)" not in f.group(5):
+            j = re.search(r"\(justify[^)]*(left|right)", f.group(5))
+            out[f.group(1)] = (float(f.group(2)), float(f.group(3)), float(f.group(4)), j.group(1) if j else "")
+    return out
 
 
 def main(a):
@@ -621,11 +774,11 @@ def main(a):
     libs = sorted({c["lib_id"] for c in intent["components"]})
     try:
         with ThreadPoolExecutor(4) as ex:
-            syms = dict(zip(libs, ex.map(sym_pins, libs)))
+            info = dict(zip(libs, ex.map(sym_pins, libs)))
     except (RuntimeError, subprocess.TimeoutExpired) as ex:
         die("실행 못 함: %s" % ex)
     print("1) 부품 %d개, 기호 %d종 핀 조회" % (len(intent["components"]), len(libs)))
-    res = plan(intent, syms, K, paper)
+    res = plan(intent, {k: v[0] for k, v in info.items()}, K, paper, {k: v[1] for k, v in info.items()})
     print("2) 블록 %d개 (왼쪽 위 좌표, 크기, 붙은 부품), 용지 %s" % (len(res["lines"]) - sum(1 for l in res["lines"] if not l.startswith("  ")), res["paper"]))
     print("\n".join(res["lines"]))
     for c in intent["components"]:
