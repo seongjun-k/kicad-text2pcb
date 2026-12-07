@@ -15,6 +15,7 @@ ITEMS_MAX = 20     # [개] gate.json 에 적는 위반 항목 수 상한
 Z_FRAC_MIN = 0.8   # 팬아웃을 뺀 차동쌍 길이 중 목표 임피던스 안이어야 하는 비율
 SCREEN_MAX = 26    # [줄] 화면 상한
 MODEL_FIX = "라이브러리에 STEP 이 없으면 다른 풋프린트, 또는 KiCad demos 폴더의 같은 이름 STEP 을 프로젝트 3d/ 로 복사 후 kce pcb model set"
+REPORT_LANG = "최종 보고는 사용자가 처음 요청한 언어로 작성 (이 파일들의 언어가 아님)"
 RUN_TIMEOUT = 300  # [s] 외부 명령 하나의 제한 시간 (임의 값, 큰 보드에서 확인 후 조정 필요)
 
 
@@ -329,7 +330,7 @@ def render(name, checks, zones, word, packs=()):
         L.append("적용 규칙 팩: " + ", ".join(packs))
     L.append("전기·제조 검토는 review.py")
     L.append("세부: gate.json")
-    return L[:SCREEN_MAX]
+    return L[:SCREEN_MAX - 1] + [REPORT_LANG]  # 보고가 영어로 나오는 경우가 있어 마지막 줄은 잘리지 않게 둠
 
 
 def selftest():
@@ -352,6 +353,7 @@ def selftest():
     assert pinpad_mismatch([("U1", ["9", "10", "2"], False)], {"U1": ["1"]})[2] == ["U1 핀 2, 9, 10 → 패드 없음"]
     assert pinpad_mismatch([], {}) == (0, 0, [])
     assert "적용 규칙 팩: 4layer" in render("x", [], [], "통과", ["4layer"])
+    assert render("x", [res("c", FAIL, items=["i"] * 3)] * 20, [], "실패")[-1] == REPORT_LANG
     dru = '(rule "a"\n\t(constraint hole_to_hole (min 0.45mm))\n\t(condition "A.Type == \'Pad\'"))\n(rule "b"\n\t(constraint hole_clearance (min 0.28mm)))'
     assert jlc_rules_missing(dru) == [] and len(jlc_rules_missing("")) == 2
     assert jlc_rules_missing("(constraint hole_to_hole (min 0.25mm))") == ["구멍 간 0.45mm", "PTH-구리 0.28mm"]
