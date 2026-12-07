@@ -1,7 +1,7 @@
 # 배치가 끝난 닫힌 보드에서 안 이어진 연결마다 45° 경로 후보를 만들어 plan.json(route.py 형식) 초안으로 저장
 # 사용: "$KPY" routegen.py <board.kicad_pcb> [--out plan.json] [--nets 정규식] [--skip 정규식] [--layer F.Cu] [--width 0.2]
-#                            [--widths widths.json] [--no-vias]
-#       python routegen.py --selftest                                       (후보 생성·충돌 판정·비아·폭·차동쌍 판별 자체 점검, pcbnew 불필요)
+#                            [--widths widths.json] [--no-vias] [--no-fanout]
+#       python routegen.py --selftest                                       (후보 생성·충돌 판정·비아·폭·차동쌍 판별·팬아웃 자체 점검, pcbnew 불필요)
 #   --out     저장할 plan 경로 (기본: 보드 폴더의 plan.json)
 #   --nets    이 정규식(전체 일치)에 맞는 넷만. 주면 기본 제외(존 넷·차동쌍)를 적용하지 않음
 #   --skip    이 정규식(전체 일치)에 맞는 넷은 제외
@@ -9,8 +9,14 @@
 #   --width   모든 경로 폭 [mm]
 #   --widths  넷별 폭 JSON. {"VBAT":0.5,"/SDA|/SCL":0.2} 또는 그 표를 "widths" 키로 가진 plan.json (route.py 와 같은 이름·정규식 규칙)
 #             폭 우선순위: --width → --widths → 그 넷의 넷클래스 폭 (route.py 의 항목 width → widths → 넷클래스와 같은 순서)
-#   --no-vias 비아를 쓰지 않음 (같은 층 경로만)
+#   --no-vias 비아를 쓰지 않음 (같은 층 경로만, 팬아웃도 안 함)
+#   --no-fanout 존 넷 팬아웃을 만들지 않음
 # 기본 제외: 구리 존이 있는 넷(존으로 이어짐), 차동쌍(이름 끝이 +/-, _P/_N, DP/DN 로 짝지어진 넷. 길이 맞춰 따로 그림)
+# 팬아웃(기본 켬): 존 넷의 SMD 패드 중 패드 층에 같은 넷 존이 없는 것(4층 안쪽 면, 2층 반대면 존)은 존에 안 닿으므로
+#   패드 중심에서 45° 배수 방향 짧은 선(패드 가장자리 밖 0.6~2mm) 끝에 비아 하나를 둠. 몸체 바깥쪽 방향 먼저, 막히면 옆·안쪽
+#   이미 이어진 패드 덩어리(같은 부품 GND 핀끼리 등)는 비아 하나. 비아·관통 패드가 붙었거나 존 층 패드가 있는 덩어리는 건너뜀
+#   큰 패드(노출 패드·탭, 짧은 변 ≥ 비아 지름 2배)는 패드 안 비아를 먼저 시도. 폭은 경로와 같은 규칙, 간격 검사도 경로와 같음
+#   팬아웃을 먼저 만들고 연결 경로는 그것을 비켜 감. 못 한 패드는 목록으로 출력 (손으로 비아를 둠)
 # 면 층: 구리 존(어느 넷이든, 같은 넷 존 포함)이 있는 안쪽 층(In*.Cu)은 경로 층·비아 가운데 구간 층에서 뺌
 #   안쪽 존은 GND·전원 면이라 트랙이 지나가면 면이 갈라짐. 바깥 층(F.Cu·B.Cu) 존은 트랙을 비켜 채우는 붓기라 그대로 씀
 #   --layer 로 직접 준 층은 면 층이어도 허용
@@ -27,7 +33,7 @@
 #   비아는 모든 층에서 같은 검사 + 비아 금지 룰 영역 + 구멍끼리 간격(보드 hole-to-hole 최소값)
 #   간격 = 보드 최소 간격과 넷클래스 간격 중 큰 값 (route.py 와 같음). 통과하는 첫 후보를 채택
 # 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림
-# 종료 코드: 0 모두 생성 / 1 일부 못 만듦 / 2 실행 못 함
+# 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re
 from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show
 
@@ -39,6 +45,8 @@ EPS = 1e-6                   # 길이 0 판정 [mm]
 VIA_RINGS = (1.0, 1.5, 2.0, 3.0, 4.0)  # 끝점 둘레 비아 후보 거리 [mm] (4층 면 층 제외 시험 보드에서 3·4mm 가 필요했음, 2026-12-07)
 VIA_PAIRS = 100              # 비아 2개 조합을 시도하는 최대 수 (실행 시간 상한, 같은 시험에서 60 은 부족)
 DIFF_SUFFIX = (("+", "-"), ("_P", "_N"), ("DP", "DN"))
+FAN_LENS = (0.6, 1.0, 1.5, 2.0)  # 팬아웃 비아 중심의 패드 가장자리 밖 거리 [mm] (임의 값, 시험 보드 보고 조정 필요)
+FAN_IN_PAD = 2.0             # 패드 짧은 변이 비아 지름의 이 배수 이상이면 패드 안 비아 먼저 (노출 패드·탭. 임의 값)
 
 
 # 1. 후보 경로 생성 (순수 파이썬, 단위 mm)
@@ -279,26 +287,50 @@ def net_width(net, width, widths, netclass_w):
     return netclass_w if w is None else w
 
 
-def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozenset()):
-    # 2-7. 연결들을 짧은 것부터 그려 (routes, vias, 실패 목록)을 돌려주는 함수
+def checkers(net, w, blocked_board, clr_of, via, placed, vias):
+    # 2-7. 넷 net·폭 w 의 세그먼트 검사 blocked(층, p1, p2)와 비아 검사 via_ok(v)를 만드는 함수
+    #      보드 기존 항목(blocked_board, via["blocked"])과 이번 plan 항목(placed = plan_gaps 항목, vias = plan 비아 dict) 모두 봄
+    memo = {}
+
+    def blocked(lay, p, q):
+        k = (lay, p, q)
+        if k not in memo:
+            it = ("seg", net, lay, p, q, w)
+            memo[k] = blocked_board(net, lay, w, p, q) or any(plan_gaps([it, o], clr_of) for o in placed)
+        return memo[k]
+
+    def via_ok(v):
+        d, drill = via["size"](net)
+        it = ("via", net, None, v, None, d)
+        return not (via["blocked"](net, v, d, drill) or any(plan_gaps([it, o], clr_of) for o in placed)
+                    or any(math.dist(v, (o["x"], o["y"])) < (drill + o["drill"]) / 2 + via["h2h"] for o in vias))
+    return blocked, via_ok
+
+
+def plan_items(routes, vias):
+    # 2-8. plan 의 routes·vias(dict)를 plan_gaps 항목 목록으로 바꾸는 함수
+    out = []
+    for r in routes:
+        pts = [tuple(p) for p in r["pts"]]
+        out += [("seg", r["net"], r["layer"], p, q, r["width"]) for p, q in zip(pts, pts[1:])]
+    return out + [("via", v["net"], None, (v["x"], v["y"]), None, v["d"]) for v in vias]
+
+
+def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozenset(), pre=None):
+    # 2-9. 연결들을 짧은 것부터 그려 (routes, vias, 실패 목록)을 돌려주는 함수
     #      conns = [(넷, 폭, 끝A, 끝B)], 끝 = (이름, (x, y), 층 집합)
     #      blocked_board(net, layer, w, p1, p2) 는 보드 기존 항목·금지영역과 충돌하면 True, force 는 --layer 값
     #      via = None 이면 비아 안 씀. 있으면 {"layers": 구리 층 목록, "size": 넷 → (지름, 드릴), "h2h": 구멍끼리 최소 간격 [mm],
     #            "blocked": (넷, (x, y), 지름, 드릴) → 보드 기존 항목·금지영역·외곽과 충돌하면 True}
     #      avoid 는 경로를 긋지 않을 면 층 이름 집합 (끝 층·비아 구간 층 모두에서 뺌. force 가 있으면 무시)
+    #      pre = (routes, vias) 는 먼저 만든 plan 항목(팬아웃). 장애물로 보고 돌려주는 목록 앞에 그대로 붙음
     if force:
         avoid = frozenset()
     vlayers = via and [l for l in via["layers"] if l not in avoid]
-    routes, vias, placed, fails = [], [], [], []
+    routes, vias = (list(pre[0]), list(pre[1])) if pre else ([], [])
+    placed, fails = plan_items(routes, vias), []
     for net, w, pa, pb in sorted(conns, key=lambda c: math.dist(c[2][1], c[3][1])):
-        memo = {}
-
-        def blocked(lay, p, q):
-            k = (lay, p, q)
-            if k not in memo:
-                it = ("seg", net, lay, p, q, w)
-                memo[k] = blocked_board(net, lay, w, p, q) or any(plan_gaps([it, o], clr_of) for o in placed)
-            return memo[k]
+        blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
         la, lb = pa[2] - avoid, pb[2] - avoid
         layers = layer_order(la, lb, force)
         legs, vs = None, []
@@ -309,11 +341,6 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
                 break
         if legs is None and via and not force:
             d, drill = via["size"](net)
-
-            def via_ok(v):
-                it = ("via", net, None, v, None, d)
-                return not (via["blocked"](net, v, d, drill) or any(plan_gaps([it, o], clr_of) for o in placed)
-                            or any(math.dist(v, (o["x"], o["y"])) < (drill + o["drill"]) / 2 + via["h2h"] for o in vias))
             got = via_route(pa[1], la, pb[1], lb, vlayers, via_ok, blocked, drill + via["h2h"])
             if got:
                 legs, vs = got
@@ -332,13 +359,77 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
     return routes, vias, fails
 
 
+def fan_pads(pads, zlay, reached):
+    # 2-10. 한 덩어리(이미 이어진 같은 넷 패드들)에서 팬아웃을 시도할 SMD 패드를 큰 패드부터 돌려주는 함수
+    #       pads = [(이름, (x, y), 층 집합, (반폭, 반높이), 몸체 중심, SMD 여부)], zlay = 그 넷 존이 있는 층 집합
+    #       reached = 덩어리에 비아가 붙어 있으면 True. 비아·관통 패드·존 층 위 패드가 있으면 이미 면에 닿아 빈 목록
+    #       덩어리 하나에 비아 하나면 전기적으로 충분 (QFN 노출 패드와 GND 핀이 이미 이어진 경우 등)
+    if reached or any(not p[5] or p[2] & zlay for p in pads):
+        return []
+    return sorted(pads, key=lambda p: -p[3][0] * p[3][1])
+
+
+def fan_dirs(p, body):
+    # 2-11. 8방향을 몸체 바깥쪽(몸체 중심 → 패드)과의 각도 차가 작은 순으로 돌려주는 함수 (패드가 중심이면 DIRS8 순서)
+    if math.dist(p, body) < EPS:
+        return list(DIRS8)
+    a0 = math.atan2(p[1] - body[1], p[0] - body[0])
+    return sorted(DIRS8, key=lambda u: abs((math.atan2(u[1], u[0]) - a0 + math.pi) % (2 * math.pi) - math.pi))
+
+
+def fan_spots(p, half, body):
+    # 2-12. 패드 중심 p 에서 45° 배수 방향으로 패드 가장자리 + FAN_LENS 만큼 나간 비아 후보 위치를 시도 순서대로 돌려주는 함수
+    #       바깥쪽 3방향(짧은 것부터) → 옆 2방향 → 안쪽 3방향. 가장자리 거리는 패드 외접 사각형(half) 기준
+    dirs, out = fan_dirs(p, body), []
+    for grp in (dirs[:3], dirs[3:5], dirs[5:]):
+        for L in FAN_LENS:
+            for ux, uy in grp:
+                n = math.hypot(ux, uy)
+                ext = min(half[0] * n / abs(ux) if ux else math.inf, half[1] * n / abs(uy) if uy else math.inf)
+                k = round((ext + L) / n, 4)         # 축 방향 이동량. 두 축에 같은 값을 더해 45° 를 정확히 유지
+                out.append((round(p[0] + ux * k, 4), round(p[1] + uy * k, 4)))
+    return out
+
+
+def fan_all(fans, blocked_board, clr_of, via):
+    # 2-13. 존 넷 SMD 패드마다 짧은 45° 선 끝에 비아 하나를 두어 면 층까지 잇는 (routes, vias, 실패 목록)을 돌려주는 함수
+    #       fans = [(넷, 폭, [패드...])], 패드 = (이름, (x, y), 층 집합, (반폭, 반높이), 몸체 중심, SMD 여부), 덩어리마다 하나
+    #       덩어리 안 패드를 차례로 시도해 하나가 성공하면 끝. 큰 패드(짧은 변 ≥ FAN_IN_PAD × 비아 지름)는 패드 안 비아를 먼저 시도
+    routes, vias, placed, fails = [], [], [], []
+    for net, w, pads in fans:
+        blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
+        d, drill = via["size"](net)
+        got = None
+        for name, xy, lays, half, body, _ in pads:
+            lay = next(iter(lays))
+            if 2 * min(half) >= FAN_IN_PAD * d and via_ok(xy):
+                got = (None, xy)
+                break
+            for v in fan_spots(xy, half, body):
+                if via_ok(v) and not blocked(lay, xy, v):
+                    got = (lay, v)
+                    break
+            if got:
+                break
+        if not got:
+            fails.append((net, ",".join(p[0] for p in pads), "둘 곳 없음"))
+            continue
+        lay, v = got
+        if lay:
+            routes.append({"net": net, "layer": lay, "width": w, "pts": [list(xy), list(v)]})
+            placed.append(("seg", net, lay, xy, v, w))
+        vias.append({"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill})
+        placed.append(("via", net, None, v, None, d))
+    return routes, vias, fails
+
+
 def edge_ok(p, q, w, edges, margin):
-    # 2-8. 세그먼트가 외곽선 변들과 (폭/2 + margin) 이상 떨어져 있는지 보는 함수 (외곽 안쪽인지는 따로 확인)
+    # 2-14. 세그먼트가 외곽선 변들과 (폭/2 + margin) 이상 떨어져 있는지 보는 함수 (외곽 안쪽인지는 따로 확인)
     return all(seg_seg(p, q, e1, e2) >= w / 2 + margin for e1, e2 in edges)
 
 
 def inside(p, poly):
-    # 2-9. 점이 다각형(꼭짓점 목록) 안에 있는지 보는 함수 (반직선 교차 수)
+    # 2-15. 점이 다각형(꼭짓점 목록) 안에 있는지 보는 함수 (반직선 교차 수)
     n, c = len(poly), False
     for i in range(n):
         (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
@@ -421,8 +512,36 @@ def selftest():
     assert [r["layer"] for r in rs] == ["F.Cu", "B.Cu", "F.Cu"] and len(vs) == 2, rs
     fl = route_all([("A", 0.2, ("T", (0, 0), {"In1.Cu"}), pad("U2.1", 3, 0))], wf, lambda n: 0.15, via=vd, avoid=planes)[2]
     assert fl and fl[0][3] == "면 층 말고 쓸 구리 층 없음", fl
+    # 팬아웃 대상 판정: 존 층(In1.Cu)에 없는 SMD 패드만, 관통 패드·존 층 패드·비아가 붙은 덩어리는 제외, 큰 패드 먼저
+    fp = lambda n, lay, h=(0.3, 0.3), smd=True: (n, (0, 0), {lay}, h, (0, 0), smd)
+    assert [p[0] for p in fan_pads([fp("C1.2", "F.Cu"), fp("U1.9", "F.Cu", (1, 1))], {"In1.Cu"}, False)] == ["U1.9", "C1.2"]
+    assert fan_pads([fp("C1.2", "F.Cu")], {"F.Cu"}, False) == []                       # 같은 층 존이 이어 줌
+    assert fan_pads([fp("C1.2", "F.Cu"), fp("J1.1", "F.Cu", smd=False)], {"In1.Cu"}, False) == []
+    assert fan_pads([fp("C1.2", "F.Cu")], {"In1.Cu"}, True) == []                      # 이미 비아로 면에 닿음
+    # 방향 후보: 바깥쪽(몸체 중심 → 패드) 3방향 먼저, 모든 비아 후보는 패드 중심에서 45° 배수이고 가장자리 밖
+    assert set(fan_dirs((1, 0), (0, 0))[:3]) == {(1, 0), (1, 1), (1, -1)} and fan_dirs((0, 0), (0, 0)) == list(DIRS8)
+    ss = fan_spots((1.0, 0.5), (0.4, 0.3), (0, 0.5))
+    assert len(ss) == 8 * len(FAN_LENS) and ss[0] == (1.0 + 0.4 + FAN_LENS[0], 0.5), ss[0]
+    assert all(ok45([(1.0, 0.5), v]) for v in ss)
+    assert all(max(abs(v[0] - 1.0) - 0.4, abs(v[1] - 0.5) - 0.3) > 0.4 for v in ss)        # 패드 사각형 밖
+    # 팬아웃: 바깥쪽(+x)이 막히면 다른 방향으로, 경로 1개 + 비아 1개. 모두 막히면 실패 목록
+    fan = [("GND", 0.2, [("C1.2", (1.0, 0.0), {"F.Cu"}, (0.3, 0.3), (0.0, 0.0), True)])]
+    rs, vs, fl = fan_all(fan, lambda *a: False, lambda n: 0.15, vd)
+    assert not fl and len(rs) == 1 and len(vs) == 1 and rs[0]["pts"] == [[1.0, 0.0], [1.9, 0.0]], (rs, vs)
+    east = lambda n, lay, w, p, q: q[0] > p[0] + EPS
+    rs, vs, fl = fan_all(fan, east, lambda n: 0.15, vd)
+    assert not fl and rs[0]["pts"][1][0] <= 1.0 and ok45(rs[0]["pts"]), rs
+    rs, vs, fl = fan_all(fan, lambda *a: True, lambda n: 0.15, vd)
+    assert not rs and not vs and fl[0][1] == "C1.2", fl
+    rs, vs, fl = fan_all([("GND", 0.2, [("U1.9", (0.0, 0.0), {"F.Cu"}, (0.8, 0.8), (0.0, 0.0), True)])],
+                         lambda *a: True, lambda n: 0.15, vd)
+    assert not rs and len(vs) == 1 and (vs[0]["x"], vs[0]["y"]) == (0.0, 0.0), vs          # 큰 패드는 패드 안 비아
+    # 팬아웃 뒤 연결: pre 항목은 장애물이자 결과 앞부분
+    rs2, vs2, fl = route_all([("A", 0.2, pad("U1.1", 1.9, -2), pad("U2.1", 1.9, 2))], lambda *a: False, lambda n: 0.15,
+                             pre=fan_all(fan, lambda *a: False, lambda n: 0.15, vd)[:2])
+    assert rs2[0]["net"] == "GND" and len(rs2) == 2 and len(rs2[1]["pts"]) > 2 and vs2[0]["net"] == "GND", rs2
     # 폭 우선순위: --width → widths(이름 → 정규식) → 넷클래스
-    ws = {"VBAT": 0.5, "/SDA|/SCL": 0.2}
+    ws ={"VBAT": 0.5, "/SDA|/SCL": 0.2}
     assert net_width("VBAT", 0.3, ws, 0.25) == 0.3 and net_width("VBAT", None, ws, 0.25) == 0.5
     assert net_width("/SCL", None, ws, 0.25) == 0.2 and net_width("GND", None, ws, 0.25) == 0.25
     # 기존 트랙에서 잇기: 트랙 선분이 있는 덩어리는 선분 위 가장 가까운 점에서 시작 (패드 중심보다 짧음)
@@ -552,6 +671,36 @@ def run(argv):
         w = net_width(n, width, widths, to(ns.GetEffectiveNetClass(n).GetTrackWidth()))
         conns += [(n, round(w, 4), pa, pb) for pa, pb in mst(groups, "--no-vias" in argv or force)]
 
+    # 4-2-1. 팬아웃 대상: 존 넷(--nets·--skip·차동쌍 규칙 적용)의 덩어리 중 아직 면에 안 닿은 SMD 패드
+    zlay = {}
+    for z in b.Zones():
+        if not z.GetIsRuleArea() and z.GetNetname():
+            zlay.setdefault(z.GetNetname(), set()).update(b.GetLayerName(l) for l in z.GetLayerSet().CuStack())
+    fan_on = not ("--no-fanout" in argv or "--no-vias" in argv or force)
+    fans, body = [], {}
+    for p in b.GetPads():
+        body.setdefault(p.GetParentFootprint().GetReference(), []).append(xy(p.GetPosition()))
+    body = {k: (sum(x for x, _ in v) / len(v), sum(y for _, y in v) / len(v)) for k, v in body.items()}
+    for n in sorted(zlay) if fan_on else []:
+        if n not in pads or (skip and skip.fullmatch(n)) or (only and not only.fullmatch(n)) or (not only and n in diffs):
+            continue
+        w = round(net_width(n, width, widths, to(ns.GetEffectiveNetClass(n).GetTrackWidth())), 4)
+        rest = {p.m_Uuid.AsString(): p for p in pads[n]}
+        while rest:
+            first = rest.pop(next(iter(rest)))
+            items = conn.GetConnectedItems(first)
+            g = [first] + [rest.pop(x.m_Uuid.AsString()) for x in items if x.m_Uuid.AsString() in rest]
+            reached = any(x.Type() == pcbnew.PCB_VIA_T for x in items)
+            cand = []
+            for p in g:
+                bb = p.GetBoundingBox()
+                ref = p.GetParentFootprint().GetReference()
+                cand.append(info(p) + ((to(bb.GetWidth()) / 2, to(bb.GetHeight()) / 2), body[ref],
+                                       p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD))
+            cand = fan_pads(cand, zlay[n], reached)
+            if cand:
+                fans.append((n, w, cand))
+
     # 4-3. 장애물: 패드·트랙·비아(넷별), 트랙·비아 금지 룰 영역, 보드 외곽선, 구멍(관통 패드·비아)
     obst = []   # (넷, 좌, 위, 우, 아래 [mm], 항목)
     holes = []  # (x, y, 구멍 반지름) [mm]
@@ -640,7 +789,8 @@ def run(argv):
         "layers": layer_order(cu_names, cu_names, None), "size": via_size, "h2h": h2h, "blocked": blocked_via}
     planes = frozenset(b.GetLayerName(l) for z in b.Zones() if not z.GetIsRuleArea()
                        for l in z.GetLayerSet().CuStack() if l not in (pcbnew.F_Cu, pcbnew.B_Cu))
-    routes, vias, fails = route_all(conns, blocked_board, clr_of, force, via, planes)
+    fr, fv, ffails = fan_all(fans, blocked_board, clr_of, via) if fans else ([], [], [])
+    routes, vias, fails = route_all(conns, blocked_board, clr_of, force, via, planes, (fr, fv))
     plan = {"routes": routes, "vias": vias}
     if widths:
         plan["widths"] = widths
@@ -650,12 +800,21 @@ def run(argv):
         print("면 층이라 경로에서 뺀 층: %s" % ", ".join(sorted(planes)))
     if skipped:
         print("제외한 넷 %d개: %s" % (len(skipped), ", ".join(skipped)))
+    if not fan_on:
+        print("팬아웃 끔 (--no-fanout·--no-vias·--layer)")
+    elif fans:
+        per = {}
+        for v in fv:
+            per[v["net"]] = per.get(v["net"], 0) + 1
+        print("팬아웃 %d개(%s) / 못 한 패드 %d개"
+              % (len(fv), ", ".join("%s %d" % kv for kv in sorted(per.items())) or "-", len(ffails)))
+        show(["%s %s (%s)" % f for f in ffails])
     print("연결 %d개 → 생성 %d개(경로 %d개·비아 %d개) / 못 만든 연결 %d개"
-          % (len(conns), len(conns) - len(fails), len(routes), len(vias), len(fails)))
+          % (len(conns), len(conns) - len(fails), len(routes) - len(fr), len(vias) - len(fv), len(fails)))
     show(["%s %s ↔ %s (%s)" % f for f in fails])
     print("저장 →", out)
     print("다음: route.py %s --check --board %s 로 검사 뒤 --check 없이 삽입" % (out, path))
-    return 1 if fails else 0
+    return 1 if fails or ffails else 0
 
 
 def main(argv):
