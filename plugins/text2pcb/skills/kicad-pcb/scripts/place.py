@@ -98,7 +98,7 @@ def make_part(j, K, fab=None):
             for p in j.get("pads", []) if any(l.endswith(".Cu") for l in p["layers"])]
     ref, fpid = j["reference"], j["fpid"]
     p = dict(ref=ref, fpid=fpid, value=j.get("value", ""), x=x, y=y, rot=j["rotation"] % 360, npads=len(pads), pads=pads,
-             court=(c["min"][0] - x, c["min"][1] - y, c["max"][0] - x, c["max"][1] - y), body=fab, ant=None,
+             court=(c["min"][0] - x, c["min"][1] - y, c["max"][0] - x, c["max"][1] - y), body=fab if fpid.startswith("RF_Module:") else None, fab=fab, ant=None,
              hole=bool(re.match(r"^H\d", ref) or "MountingHole" in fpid), rf=fpid.startswith("RF_Module:"))
     if p["rf"] and pads:
         p["ant"] = antenna_dir(p["court"], pads_box(pads), K["rf_ant_min_mm"])
@@ -275,23 +275,39 @@ def hole_clear(pt, B, inset, boxes, r):
 
 # 8. 가장자리 부품
 def entry_dir(p, need=1.0):
-    # USB 커넥터의 입구 쪽 방향 번호(코트야드가 패드 범위보다 가장 많이 나온 쪽, 두 번째보다 need[mm] 이상 더 나와야 함), 판단 못 하면 None
-    # shortcut: USB 만 봄(JST 는 가로형도 차이가 0.3mm 정도라 믿기 어렵고 세로형은 위로 꽂음), 다른 커넥터가 문제 되면 Fab 선 기준으로 확장
-    if "USB" not in p["fpid"].upper() or not p["pads"]:
+    # 커넥터 입구 쪽 방향 번호(SIDES 순서: 위, 왼쪽, 아래, 오른쪽), 판단 못 하면 None
+    # 1) USB: 코트야드가 패드 범위보다 가장 많이 나온 쪽(두 번째보다 need[mm] 이상 더 나와야 함)
+    # 2) 이름에 Horizontal 이 든 가로형: 몸체(F.Fab) 중심이 신호 핀 중심에서 핀 줄과 수직으로 need[mm] 이상 벗어난 쪽
+    #    (핀은 뒤, 몸체는 입구 쪽으로 뻗음. KiCad 10 라이브러리 JST PH·XH 75/75, SH 29/33, Phoenix MSTB 90/90 이 이 규칙, 나사 단자대는 핀이 몸체 가운데라 None)
+    if not p["pads"]:
         return None
-    pb, c = pads_box(p["pads"]), p["court"]
-    ext = [pb[1] - c[1], pb[0] - c[0], c[3] - pb[3], c[2] - pb[2]]  # SIDES 순서(위, 왼쪽, 아래, 오른쪽)
-    d = max(range(4), key=lambda i: ext[i])
-    return d if ext[d] - sorted(ext)[-2] >= need else None
+    if "USB" in p["fpid"].upper():
+        pb, c = pads_box(p["pads"]), p["court"]
+        ext = [pb[1] - c[1], pb[0] - c[0], c[3] - pb[3], c[2] - pb[2]]
+        d = max(range(4), key=lambda i: ext[i])
+        if ext[d] - sorted(ext)[-2] >= need:
+            return d
+    sig = [q for q in p["pads"] if re.fullmatch(r"\d+", q["n"])]  # 고정용 MP 패드 제외
+    f = p.get("fab")
+    if "Horizontal" not in p["fpid"] or not f or not sig:
+        return None
+    xs, ys = [q["dx"] for q in sig], [q["dy"] for q in sig]
+    if max(xs) - min(xs) >= max(ys) - min(ys):
+        v = (f[1] + f[3]) / 2 - (min(ys) + max(ys)) / 2
+        d = 2 if v > 0 else 0
+    else:
+        v = (f[0] + f[2]) / 2 - (min(xs) + max(xs)) / 2
+        d = 3 if v > 0 else 1
+    return d if abs(v) >= need else None
 
 
-def edge_rot(p, side):  # 핀 헤더·소켓은 긴 쪽이 변과 나란하게, USB 커넥터는 입구가 변을 향하게, 나머지는 현재 회전 유지
-    w, h = p["court"][2] - p["court"][0], p["court"][3] - p["court"][1]
-    if re.search(r"PinHeader|PinSocket", p["fpid"]) and ((h > w) == (side in ("top", "bottom"))) and abs(h - w) > 1e-6:
-        return (p["rot"] + 90) % 360
+def edge_rot(p, side):  # 입구 방향을 아는 커넥터는 입구가 변을 향하게, 핀 헤더·소켓은 긴 쪽이 변과 나란하게, 나머지는 현재 회전 유지
     d = entry_dir(p)
     if d is not None:
         return (p["rot"] + 90 * ((SIDES.index(side) - d) % 4)) % 360
+    w, h = p["court"][2] - p["court"][0], p["court"][3] - p["court"][1]
+    if re.search(r"PinHeader|PinSocket", p["fpid"]) and ((h > w) == (side in ("top", "bottom"))) and abs(h - w) > 1e-6:
+        return (p["rot"] + 90) % 360
     return p["rot"]
 
 
@@ -434,8 +450,8 @@ def make_plan(parts, B, n_holes, forced, K):
                 todo.append("%s: %s 변에 놓을 자리가 없음(변이 짧거나 다른 부품과 겹침), --edge 로 다른 변 지정" % (r, SIDE_KO[s]))
     if cls["edge"]:
         lines.append("3) 가장자리 부품 %d개: %s" % (len(cls["edge"]), ", ".join(desc)))
-        unsure = [r for r in cls["edge"] if r in placed and not re.search(r"PinHeader|PinSocket", parts[r]["fpid"]) and entry_dir(parts[r]) is None
-                  and not (r.startswith("SW") and not re.search(r"side|hori|right", parts[r]["fpid"], re.I))]  # 위에서 누르는 스위치는 입구 방향 없음
+        unsure = [r for r in cls["edge"] if r in placed and not re.search(r"PinHeader|PinSocket|Vertical", parts[r]["fpid"]) and entry_dir(parts[r]) is None
+                  and not (r.startswith("SW") and not re.search(r"side|hori|right", parts[r]["fpid"], re.I))]  # 위에서 누르는 스위치·세로형 커넥터는 입구 방향 없음
         if unsure:
             todo.append("커넥터 입구 방향은 확인 못 함(회전은 풋프린트 기본값): %s" % ", ".join(unsure))
 
@@ -581,6 +597,12 @@ def selftest():
     u["court"] = (-4.05, -3.05, 4.05, 1.25 + 2.25)
     assert entry_dir(u) == 2 and edge_rot(u, "bottom") == 0 and (entry_dir(u) + round(edge_rot(u, "right") / 90)) % 4 == SIDES.index("right")
     assert entry_dir(make_part(mk("J8", "Connector_JST:JST_PH", 0, 0, 6, 6, [("1", "X", 0, 0, 1, 1)]), K)) is None
+    # 7-2) 가로형 JST: 핀 줄(x 방향) 아래로 몸체가 뻗으면 입구는 아래, MP 패드는 무시, Fab 없거나 몸체가 핀 가운데면 None
+    ph = [("1", "X", -1, 0, 1, 1.5), ("2", "Y", 1, 0, 1, 1.5), ("MP", "", -3, 5, 1.5, 3), ("MP", "", 3, 5, 1.5, 3)]
+    j = mk("J7", "Connector_JST:JST_PH_S2B-PH-SM4-TB_1x02-1MP_P2.00mm_Horizontal", 0, 0, 8, 10, ph)
+    assert entry_dir(make_part(j, K, fab=(-3, 0.5, 3, 6))) == 2 and make_part(j, K, fab=(-3, 0.5, 3, 6))["body"] is None
+    assert entry_dir(make_part(j, K)) is None and entry_dir(make_part(j, K, fab=(-3, -3, 3, 3))) is None
+    assert edge_rot(make_part(j, K, fab=(-3, 0.5, 3, 6)), "left") == 270
     assert edge_xy((-4, -2, 4, 2), "bottom", 120, B) == (120, 143.0) and edge_xy((-4, -2, 4, 2), "left", 120, B) == (104.0, 120)
     # 8) 자리 찾기: 장애물 옆 가장 가까운 합법 자리, 구멍·보드 변 피함
     anchor = (120, 120)
@@ -699,7 +721,7 @@ def load_parts(pro, K):  # kce 로 풋프린트를 읽어 {ref: 부품}. 실패�
     parts = {}
     for r, st in zip(refs, js["steps"]):
         j = st["result"]
-        parts[r] = make_part(j, K, fab_box(text, r, j["rotation"]) if j["fpid"].startswith("RF_Module:") else None)
+        parts[r] = make_part(j, K, fab_box(text, r, j["rotation"]) if j["fpid"].startswith("RF_Module:") or "Horizontal" in j["fpid"] else None)
     return parts
 
 
