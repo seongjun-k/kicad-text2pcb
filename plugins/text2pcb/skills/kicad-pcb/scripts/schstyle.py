@@ -10,7 +10,10 @@
 #                 "stubs":{"J2:2":7.62},                           # 핀별 선 길이 고정 [mm]. 없으면 전원 심볼(이름 글자 포함)이
 #                                                                  # 부품 몸체·Reference·Value·라벨·다른 전원 심볼과 겹칠 때 선을 2.54 씩(최대 +10.16) 늘리거나
 #                                                                  # 가로 핀이면 심볼을 반대로 세워 피함. 못 피하면 "겹침:" 목록 출력(종료 코드에는 영향 없음)
-#                 "pwr_flags":["J1:A4"],                           # 이 핀의 전원 심볼 옆에 PWR_FLAG
+#                 "pwr_flags":["J1:A4"],                           # 이 핀의 전원 심볼 옆에 PWR_FLAG. 깃발(PWR_FLAG 글자 포함)·잇는 선이 위 장애물과 겹치면
+#                                                                  # 반대쪽, 간격 7.62 → 10.16 → 12.7, 깃발 뒤집기, 전원 심볼 위·아래(바로, 또는 심볼 옆으로 꺾어),
+#                                                                  # 간격 15.24 → 20.32 로 옮김. 용지 테두리·표제란·다른 선·핀도 피함. 그래도 막히면 같은 넷의 가까운 다른
+#                                                                  # 전원 심볼 옆에 둠(ERC 는 넷 어디든 같음). 못 피하면 "겹침:" 목록
 #                 "wires":{"SW":{"pairs":[["U2:3","L1:1"]],"label":true}},  # 실선으로만 잇는 넷(쌍이 넷의 모든 핀을 이어야 함)
 #                   label: true(첫 핀) | "REF:PIN" | [x, y, 각도] | false
 #                 "fields":{"L1":{"Reference":[81.28,119.38],"Value":[81.28,121.92]}},  # 필드 위치 지정
@@ -21,12 +24,13 @@
 #   덮어쓰기 전 기존 회로도를 <이름>.kicad_sch.bak 으로 남긴다
 import sys, os, re, json, math, glob, shutil, subprocess, tempfile
 from concurrent.futures import ThreadPoolExecutor
-from schplace import CHAR, BODY, POWER_HALF, POWER_LEN, LABEL_CHAR, hit
+from schplace import CHAR, BODY, POWER_HALF, POWER_LEN, LABEL_CHAR, BORDER, PAPER, TITLE, hit
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 STUB = 2.54  # [mm] 핀 끝 ~ 전원 심볼 사이 선 길이
 FLAG_GAP = 7.62  # [mm] 전원 심볼 ~ PWR_FLAG 가로 간격 (5.08 은 두 이름 글자가 겹침)
 BUNDLE = 5.08  # [mm] 자동 묶기 핀 간격 상한
+WIRE_PAD = 0.1  # [mm] 선·핀 점 상자 반폭 (닿기만 해도 겹침으로 보게)
 STUB_MORE = 4  # 겹침 피하기에서 선을 STUB 씩 늘리는 최대 횟수 (임의 값, 큰 보드에서 확인 후 조정 필요)
 
 
@@ -149,6 +153,47 @@ def pick_spot(p, net, lib, st0, fixed, obst, own):
     return st0, a0, first
 
 
+def pick_flag(ex, ey, lib, net, obst):
+    """PWR_FLAG 자리 (선 꺾임점 목록 [(ex, ey), …, 깃발 자리], 회전, 겹친 장애물 설명 또는 None) 를 고르는 함수. (ex, ey) 는 전원 심볼 연결점.
+    후보 순서: 가로 간격 FLAG_GAP·+2.54·+5.08 의 오른쪽·왼쪽, 같은 자리에 깃발을 뒤집어서, 그다음 같은 간격들로 위(깃발 위)·아래(깃발 아래),
+    마지막으로 가로 간격 +7.62·+10.16·+12.7 (기본 방향, 뒤집어서). 위·아래는 바로 위·아래, 그다음 자기 심볼(이름 글자 포함) 옆으로 비켜 꺾은 자리.
+    깃발 상자(PWR_FLAG 글자 포함)와 잇는 선 조각 모두 장애물 obst 전부와 판정(자기 전원 심볼, 다른 선·핀 점 포함). 모두 겹치면 기본 자리와 첫 장애물"""
+    fa = 180 if "GND" in lib.upper() else 0  # GND 쪽 깃발은 아래로 (위로 세우면 부품 값 글자와 겹침)
+    near, far = [FLAG_GAP + i * STUB for i in range(3)], [FLAG_GAP + i * STUB for i in range(3, 6)]
+    side = STUB * math.ceil(max(POWER_HALF, len(net) * CHAR / 2) / STUB - 1e-6) + STUB  # 자기 심볼 반폭 + 한 칸
+    flat = lambda gs: [([(ex, ey), (ex + s * g, ey)], a) for a in (fa, 180 - fa) for g in gs for s in (1, -1)]
+    cands = flat(near) + [([(ex, ey), (ex + dx, ey), (ex + dx, ey + v * g)] if dx else [(ex, ey), (ex, ey + v * g)], 0 if v < 0 else 180)
+                          for g in near for dx in (0, side, -side) for v in (-1, 1)] + flat(far)
+    first = None
+    for pts, a in cands:
+        boxes = [power_box(*pts[-1], "power:PWR_FLAG", a, "PWR_FLAG")] + [seg_box(*p, *q) for p, q in zip(pts, pts[1:])]
+        bad = next((d for b, d, r, body in obst for fb in boxes if hit(fb, b)), None)
+        if bad is None:
+            return pts, a, None
+        first = first or bad
+    return cands[0] + (first,)
+
+
+def pad(b):
+    return (b[0] - WIRE_PAD, b[1] - WIRE_PAD, b[2] + WIRE_PAD, b[3] + WIRE_PAD)
+
+
+def line_boxes(s, pins):
+    """회로도 파일 글의 선과 핀 연결점을 장애물 형식으로 돌려주는 함수. 깃발 선이 다른 넷 선·핀을 지나거나 끝이 닿아 넷이 합쳐지는 것을 막음"""
+    ws = re.findall(r'\(wire\s+\(pts\s+\(xy ([-\d.]+) ([-\d.]+)\)\s+\(xy ([-\d.]+) ([-\d.]+)\)', s)
+    return [(pad(seg_box(*map(float, w))), "선", None, False) for w in ws] +         [(pad((p["x"], p["y"], p["x"], p["y"])), "핀 " + k, None, False) for k, p in pins.items()]
+
+
+def edge_boxes(paper):
+    """용지 테두리 띠(BORDER 바깥)와 오른쪽 아래 표제란 상자를 장애물 형식으로 돌려주는 함수. 모르는 용지면 빈 목록"""
+    if paper not in PAPER:
+        return []
+    W, H, F = *PAPER[paper], 1e4
+    return [((-F, -F, F, BORDER), "용지 테두리", None, False), ((-F, H - BORDER, F, F), "용지 테두리", None, False),
+            ((-F, -F, BORDER, F), "용지 테두리", None, False), ((W - BORDER, -F, F, F), "용지 테두리", None, False),
+            ((W - BORDER - TITLE[0], H - BORDER - TITLE[1], W, H), "표제란", None, False)]
+
+
 def sch_texts(s, moved=None):
     """회로도 파일 글에서 부품 자리·글자 상자를 읽는 함수. 돌려줌: {ref: (x, y)}, [(상자, 설명, 주인 ref)] (보이는 Reference·Value, 넷 라벨).
     필드 화면 방향 = 필드 각도 + 부품 각도, justify 는 그 방향 기준. moved = style fields({ref: {필드: [x, y]}}), 나중에 옮길 필드는 그 자리로 판정"""
@@ -216,6 +261,25 @@ def selftest():
     above = ((0, -6, 20, -1), "U2 Value", "U2", False)
     assert pick_spot(side, "+3V3", "power:+3V3", STUB, False, [above], "U2") == (STUB, 180, None)
     assert pick_spot(up, "+3V3", "power:+3V3", STUB, False, [((-3, -7, 3, -4), "U1 몸체", "U1", True)], "U1") == (STUB, 0, None)
+    # 깃발 자리: 비면 오른쪽 7.62, 오른쪽 글자가 있으면 왼쪽, 양쪽이 막히면 더 먼 간격, 가로가 다 막히면 아래(자기 심볼이 위를 막음),
+    # 아래도 막히면 심볼 옆으로 꺾어 위, 가까운 자리가 다 막히면 먼 가로 간격, 다 막히면 기본 자리와 겹침 알림
+    me = (power_box(0, 0, "power:VBUS", 0, "VBUS"), "VBUS 심볼", None, False)
+    assert pick_flag(0, 0, "power:VBUS", "VBUS", [me]) == ([(0, 0), (FLAG_GAP, 0)], 0, None)
+    lab = ((3, -6, 4, -2), "라벨 CC1", None, False)
+    assert pick_flag(0, 0, "power:VBUS", "VBUS", [me, lab]) == ([(0, 0), (-FLAG_GAP, 0)], 0, None)
+    assert pick_flag(0, 0, "power:VBUS", "VBUS", [me, lab, ((-4, -6, -3, -2), "라벨 X", None, False)])[0][-1] == (FLAG_GAP + STUB, 0)
+    wall = ((-20, -6, -3, 1), "U9 몸체", "U9", True), ((3, -6, 20, 1), "U8 몸체", "U8", True)
+    assert pick_flag(0, 0, "power:VBUS", "VBUS", [me, *wall]) == ([(0, 0), (0, FLAG_GAP)], 180, None)
+    far = ((8, -4, 9, -1), "라벨 CC1", None, False), ((-20, -6, -3, 6), "J1 몸체", "J1", True), ((-20, 1, 20, 20), "U6 몸체", "U6", True)
+    assert pick_flag(0, 0, "power:VBUS", "VBUS", [me, *far]) == ([(0, 0), (2 * STUB, 0), (2 * STUB, -FLAG_GAP)], 0, None)
+    assert pick_flag(BORDER, BORDER + STUB, "power:VBUS", "VBUS", edge_boxes("A4")) == ([(BORDER, BORDER + STUB), (BORDER + FLAG_GAP, BORDER + STUB)], 180, None)  # 왼쪽 위 구석은 뒤집어서
+    ring = [((2, -20, 14, -0.5), "A", None, False), ((2, 0.5, 14, 20), "B", None, False), ((-14, -20, -1, 20), "C", None, False)]
+    assert pick_flag(0, 0, "power:VBUS", "VBUS", ring) == ([(0, 0), (FLAG_GAP + 5 * STUB, 0)], 0, None)  # 가까운 자리가 다 막히면 먼 가로 간격
+    ln = line_boxes('\n\t(wire\n\t\t(pts\n\t\t\t(xy 0 0) (xy 10 0)\n\t\t)', {"R1:1": {"x": 5, "y": 5}})
+    assert [d for b, d, r, body in ln] == ["선", "핀 R1:1"] and ln[1][0] == pad((5, 5, 5, 5))
+    assert pick_flag(0, 3, "power:VBUS", "VBUS", ln) == ([(0, 3), (-FLAG_GAP, 3)], 0, None)  # 오른쪽 깃발은 다른 선에 닿음
+    assert edge_boxes("A2") == [] and edge_boxes("A4")[-1][0][:2] == (297 - BORDER - TITLE[0], 210 - BORDER - TITLE[1])
+    assert pick_flag(0, 0, "power:GND", "GND", [((-20, -20, 20, 20), "U7 몸체", "U7", True)]) == ([(0, 0), (FLAG_GAP, 0)], 180, "U7 몸체")
     s = ('\n\t(symbol\n\t\t(lib_id "Device:R")\n\t\t(at 10 20 0)\n\t\t(property "Reference" "R1"\n\t\t\t(at 12 20 90)\n\t\t\t(effects)\n\t\t)'
          '\n\t\t(property "Value" "1k"\n\t\t\t(at 10 20 90)\n\t\t\t(hide yes)\n\t\t)\n\t)\n\t(label "SDA"\n\t\t(at 0 0 180)\n')
     at, bx = sch_texts(s)
@@ -306,7 +370,8 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     with ThreadPoolExecutor(4) as pool:
         got = dict(zip(refs, pool.map(lambda r: kce(proj, "sch", "pins", r), refs)))
     pins = {"%s:%s" % (r, p["number"]): p for r in refs for p in got[r]}
-    at, texts = sch_texts(open(sch, encoding="utf-8").read(), style.get("fields"))
+    text = open(sch, encoding="utf-8").read()
+    at, texts = sch_texts(text, style.get("fields"))
     obst = [(b, d, r, False) for b, d, r in texts] + [(body_box(got[r], at.get(r, (0, 0))), r + " 몸체", r, True) for r in refs if r in at]
     xy = lambda x, y: "%g,%g" % (round(x, 3), round(y, 3))
     if "power_wires" not in style and style.get("auto_power_wires", True):
@@ -317,7 +382,9 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
 
     # 3) 전원 심볼(핀마다 짧은 선, 겹치면 늘리거나 뒤집음), PWR_FLAG, 실선, 실선 넷 이름표, 블록 제목, 표제란
     steps, done, clash = [], set(), []
-    flags = set(style.get("pwr_flags", []))
+    edge = edge_boxes(style.get("paper", "A4"))  # 깃발에만 적용(전원 심볼은 부품 바로 옆이라 테두리 판정을 넣지 않음)
+    lines = line_boxes(text, pins)  # 깃발 선 판정용 선·핀 점, 깃발 선을 그리는 대로 더함
+    spots, stubs = {}, {}  # 넷별 전원 심볼 자리 [(핀, ex, ey, lib)], 핀별 전원 심볼 선 상자
     for net, lib in power.items():
         for pin in nets[net]:
             if pin in skip:
@@ -335,11 +402,32 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
             obst.append((power_box(ex, ey, lib, ang, net), "%s 심볼(%s)" % (net, pin), None, False))
             steps.append(["sch", "wire", xy(p["x"], p["y"]) + ";" + xy(ex, ey)])
             steps.append(["sch", "power", net, "--at", xy(ex, ey), "--lib-id", lib, "--angle", str(ang)])
-            if pin in flags:
-                fx = ex + FLAG_GAP
-                steps.append(["sch", "wire", xy(ex, ey) + ";" + xy(fx, ey)])
-                fa = "180" if "GND" in lib.upper() else "0"  # GND 쪽 깃발은 아래로 (위로 세우면 부품 값 글자와 겹침)
-                steps.append(["sch", "power", "PWR_FLAG", "--at", xy(fx, ey), "--lib-id", "power:PWR_FLAG", "--angle", fa])
+            spots.setdefault(net, []).append((pin, ex, ey, lib))
+            stubs[pin] = (pad(seg_box(p["x"], p["y"], ex, ey)), "%s 선(%s)" % (net, pin), None, False)
+    # PWR_FLAG: 전원 심볼을 다 놓은 뒤, 지정 핀에서 가까운 같은 넷 심볼 순으로 빈자리를 찾음(ERC 는 넷 어디에 있어도 같음)
+    pnet = {p: n for n in power for p in nets[n]}
+    for fpin in style.get("pwr_flags", []):
+        net, q = pnet.get(fpin), pins.get(fpin)
+        if net is None or q is None or not spots.get(net):
+            continue
+        best = None
+        for spin, ex, ey, lib in sorted(spots[net], key=lambda t: math.hypot(pins[t[0]]["x"] - q["x"], pins[t[0]]["y"] - q["y"])):
+            others = [b for k, b in stubs.items() if k != spin]  # 자기 심볼 선은 깃발 선 시작점과 닿으므로 뺌
+            got_flag = pick_flag(ex, ey, lib, net, obst + edge + lines + others)
+            if best is None or got_flag[2] is None:
+                best = (spin, got_flag)
+            if got_flag[2] is None:
+                break
+        spin, (pts, fa, bad) = best
+        fx, fy = pts[-1]
+        if bad:
+            clash.append("%s PWR_FLAG (%s) ↔ %s" % (fpin, xy(fx, fy), bad))
+        elif spin != fpin and not guard:
+            print("PWR_FLAG %s: 그 심볼 옆에 빈자리가 없어 같은 넷 %s 의 심볼 옆에 둠" % (fpin, spin))
+        obst.append((power_box(fx, fy, "power:PWR_FLAG", fa, "PWR_FLAG"), "PWR_FLAG(%s)" % fpin, None, False))
+        lines += [(pad(seg_box(*a, *b)), "PWR_FLAG 선(%s)" % fpin, None, False) for a, b in zip(pts, pts[1:])]
+        steps.append(["sch", "wire", ";".join(xy(*t) for t in pts)])
+        steps.append(["sch", "power", "PWR_FLAG", "--at", xy(fx, fy), "--lib-id", "power:PWR_FLAG", "--angle", str(fa)])
     for pr in pwires:
         steps.append(["sch", "connect", pr[0], pr[1], "--mode", pr[2] if len(pr) > 2 else "hv"])
     for net, w in wires.items():
