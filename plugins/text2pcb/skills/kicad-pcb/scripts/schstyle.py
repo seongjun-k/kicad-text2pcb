@@ -5,7 +5,11 @@
 #                 "place":{"U1":[152.4,88.9,0], ...},            # REF: [x, y, 각도], 2.54 배수
 #                 "power":{"GND":"power:GND","+3V3":"power:+3V3"}, # 이 넷의 모든 핀에 짧은 선 + 전원 심볼
 #                 "power_wires":[["U2:4","U2:1","vh"]],          # 같은 전원 넷 핀끼리 실선, 뒤 핀은 심볼 생략
-#                 "stubs":{"J2:2":7.62},                           # 핀별 선 길이(심볼끼리 겹칠 때) [mm]
+#                   없으면 같은 부품·같은 변에서 이웃한(간격 5.08 이하, 사이에 다른 핀 없음) 같은 전원 넷 핀을 자동으로 묶음
+#                 "auto_power_wires":false,                        # 자동 묶기 끄기
+#                 "stubs":{"J2:2":7.62},                           # 핀별 선 길이 고정 [mm]. 없으면 전원 심볼(이름 글자 포함)이
+#                                                                  # 부품 몸체·Reference·Value·라벨·다른 전원 심볼과 겹칠 때 선을 2.54 씩(최대 +10.16) 늘리거나
+#                                                                  # 가로 핀이면 심볼을 반대로 세워 피함. 못 피하면 "겹침:" 목록 출력(종료 코드에는 영향 없음)
 #                 "pwr_flags":["J1:A4"],                           # 이 핀의 전원 심볼 옆에 PWR_FLAG
 #                 "wires":{"SW":{"pairs":[["U2:3","L1:1"]],"label":true}},  # 실선으로만 잇는 넷(쌍이 넷의 모든 핀을 이어야 함)
 #                   label: true(첫 핀) | "REF:PIN" | [x, y, 각도] | false
@@ -15,11 +19,15 @@
 #   나머지 넷은 sch apply 가 넷 라벨로 잇는다. 끝에 sch verify(전체 intent)·ERC 를 돌려 하나라도 실패하면 종료 코드 1
 #   wire·power 는 kce 넷 합침 검사 없이 그리고(약 3배 빠름), verify 가 어긋나면 검사를 켜고 한 번 더 그려 합친 단계를 kce 오류로 알림
 #   덮어쓰기 전 기존 회로도를 <이름>.kicad_sch.bak 으로 남긴다
-import sys, os, json, glob, shutil, subprocess, tempfile
+import sys, os, re, json, math, glob, shutil, subprocess, tempfile
+from concurrent.futures import ThreadPoolExecutor
+from schplace import CHAR, BODY, POWER_HALF, POWER_LEN, LABEL_CHAR, hit
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 STUB = 2.54  # [mm] 핀 끝 ~ 전원 심볼 사이 선 길이
 FLAG_GAP = 7.62  # [mm] 전원 심볼 ~ PWR_FLAG 가로 간격 (5.08 은 두 이름 글자가 겹침)
+BUNDLE = 5.08  # [mm] 자동 묶기 핀 간격 상한
+STUB_MORE = 4  # 겹침 피하기에서 선을 STUB 씩 늘리는 최대 횟수 (임의 값, 큰 보드에서 확인 후 조정 필요)
 
 
 # 1. 순수 계산 (자체 검사 대상)
@@ -69,6 +77,102 @@ def nc_only(ver):
     return None
 
 
+def bundle(pins, pnet):
+    """같은 부품·같은 변에서 이웃한(간격 BUNDLE 이하) 같은 전원 넷 핀을 잇는 쌍 [[앞, 뒤, "hv"]] 과 심볼을 생략할 핀 집합을 돌려주는 함수.
+    pins = {"REF:PIN": {x, y, outward}}. 변의 모든 핀을 위치순으로 늘어놓고 바로 옆끼리만 이어 사이 핀을 지나가는 선이 없게 함.
+    같은 자리에 겹친 핀(USB-C VBUS 묶음)은 한 자리로 보고, 그 자리의 핀이 모두 같은 넷일 때만 묶음"""
+    side = {}
+    for k, p in pins.items():
+        o = tuple(p["outward"])
+        line, along = (p["x"], p["y"]) if o[0] else (p["y"], p["x"])  # 가로로 나가는 핀은 x 가 같은 변
+        side.setdefault((k.split(":")[0], o, round(line, 3)), {}).setdefault(round(along, 3), []).append(k)
+    pairs, skip = [], set()
+    for pos in side.values():
+        ks = sorted(pos)
+        for a, b in zip(ks, ks[1:]):
+            na, nb = {pnet.get(k) for k in pos[a]}, {pnet.get(k) for k in pos[b]}
+            if len(na) == 1 and na == nb and None not in na and b - a <= BUNDLE + 1e-6:
+                pairs.append([sorted(pos[a])[0], sorted(pos[b])[0], "hv"])
+                skip |= set(pos[b])
+    return sorted(pairs), skip
+
+
+def text_box(x, y, ang, n, just="", w=CHAR):
+    """글자 n 개(한 글자 폭 w)의 상자를 돌려주는 함수. ang 은 화면 기준 글자 방향 [도], just 는 left/right/그 외 가운데"""
+    d = (round(math.cos(math.radians(ang))), -round(math.sin(math.radians(ang))))
+    L = n * w
+    s0, s1 = (0, L) if "left" in just else (-L, 0) if "right" in just else (-L / 2, L / 2)
+    xs, ys = (x + d[0] * s0, x + d[0] * s1), (y + d[1] * s0, y + d[1] * s1)
+    hx, hy = (CHAR / 2 if d[0] == 0 else 0), (CHAR / 2 if d[1] == 0 else 0)
+    return (min(xs) - hx, min(ys) - hy, max(xs) + hx, max(ys) + hy)
+
+
+def body_box(pl, at):
+    """핀 연결점 범위를 핀 없는 쪽으로 BODY 만큼 넓힌 몸체 상자를 돌려주는 함수(schplace.shape 의 첫 상자에서 MARGIN 뺀 것). 핀 없는 기호는 at 둘레 BODY"""
+    if not pl:
+        return (at[0] - BODY, at[1] - BODY, at[0] + BODY, at[1] + BODY)
+    xs, ys, sides = [p["x"] for p in pl], [p["y"] for p in pl], {tuple(p["outward"]) for p in pl}
+    return (min(xs) - (0 if (-1, 0) in sides else BODY), min(ys) - (0 if (0, -1) in sides else BODY),
+            max(xs) + (0 if (1, 0) in sides else BODY), max(ys) + (0 if (0, 1) in sides else BODY))
+
+
+def power_box(ex, ey, lib, angle, net):
+    """선 끝 (ex, ey) 에 선 전원 심볼(이름 글자 포함) 상자를 돌려주는 함수. GND 는 회전 0 이 아래, 레일은 회전 0 이 위"""
+    h = max(POWER_HALF, len(net) * CHAR / 2)
+    L = POWER_LEN - STUB
+    up = ("GND" in lib.upper()) == (angle == 180)
+    return (ex - h, ey - L, ex + h, ey) if up else (ex - h, ey, ex + h, ey + L)
+
+
+def seg_box(x0, y0, x1, y1):
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def pick_spot(p, net, lib, st0, fixed, obst, own):
+    """전원 심볼 자리 (선 길이, 회전, 겹친 장애물 설명 또는 None) 를 고르는 함수.
+    후보: 기본 회전으로 선 st0, st0+STUB …(fixed 면 st0 만), 그다음 가로 핀이면 반대 회전으로 같은 길이들. 심볼 상자는 장애물 obst [(상자, 설명, 주인 ref, 몸체 여부)] 전부,
+    선은 다른 부품 몸체와 겹치지 않는 첫 후보. 모두 겹치면 기본 자리(st0, 기본 회전)와 첫 장애물"""
+    o = p["outward"]
+    a0 = power_angle(lib, o)
+    lens = [st0] if fixed else [st0 + i * STUB for i in range(STUB_MORE + 1)]
+    angs = [a0, 180 - a0] if o[1] == 0 else [a0]
+    first = None
+    for a in angs:
+        for L in lens:
+            ex, ey = p["x"] + o[0] * L, p["y"] + o[1] * L
+            pb, sb = power_box(ex, ey, lib, a, net), seg_box(p["x"], p["y"], ex, ey)
+            bad = next((d for b, d, r, body in obst if (r != own or not body) and hit(pb, b)), None) or \
+                next((d for b, d, r, body in obst if body and r != own and hit(sb, b)), None)
+            if bad is None:
+                return L, a, None
+            first = first or bad
+    return st0, a0, first
+
+
+def sch_texts(s, moved=None):
+    """회로도 파일 글에서 부품 자리·글자 상자를 읽는 함수. 돌려줌: {ref: (x, y)}, [(상자, 설명, 주인 ref)] (보이는 Reference·Value, 넷 라벨).
+    필드 화면 방향 = 필드 각도 + 부품 각도, justify 는 그 방향 기준. moved = style fields({ref: {필드: [x, y]}}), 나중에 옮길 필드는 그 자리로 판정"""
+    # shortcut: 부품 mirror 와 글자 크기 1.27 외 글꼴은 무시함, 그런 기호가 겹침 판정을 틀리면 effects 를 읽도록 바꿔야 함
+    at, boxes = {}, []
+    for m in re.finditer(r'\n\t\(symbol\n\t\t\(lib_id "[^"]*"\)\n\t\t\(at ([-\d.]+) ([-\d.]+) ([-\d.]+)\)(.*?)\n\t\)', s, re.S):
+        sx, sy, sa, body = float(m.group(1)), float(m.group(2)), float(m.group(3)), m.group(4)
+        ref = re.search(r'\(property "Reference" "([^"]*)"', body)
+        if not ref or ref.group(1).startswith("#"):
+            continue
+        ref = ref.group(1)
+        at[ref] = (sx, sy)
+        for f in re.finditer(r'\(property "(Reference|Value)" "([^"]*)"\n\t+\(at ([-\d.]+) ([-\d.]+) ([-\d.]+)\)(.*?)\n\t\t\)', body, re.S):
+            if "(hide yes)" in f.group(6):
+                continue
+            j = re.search(r"\(justify ([^)]*)\)", f.group(6))
+            fx, fy = (moved or {}).get(ref, {}).get(f.group(1)) or (float(f.group(3)), float(f.group(4)))
+            b = text_box(fx, fy, float(f.group(5)) + sa, len(f.group(2)), j.group(1) if j else "")
+            boxes.append((b, "%s %s" % (ref, f.group(1)), ref))
+    for m in re.finditer(r'\n\t\((?:label|global_label) "([^"]*)"\n\t\t\(at ([-\d.]+) ([-\d.]+) ([-\d.]+)\)', s):
+        boxes.append((text_box(float(m.group(2)), float(m.group(3)), float(m.group(4)), len(m.group(1)), "left", LABEL_CHAR), "라벨 " + m.group(1), None))
+    return at, boxes
+
+
 def selftest():
     assert power_angle("power:GND", [0, 1]) == 0 and power_angle("power:GND", [0, -1]) == 180
     assert power_angle("power:+3V3", [0, -1]) == 0 and power_angle("power:+3V3", [0, 1]) == 180
@@ -85,6 +189,38 @@ def selftest():
     assert nc_only({"extra_nets": [nc, {"name": "/SDA", "pins": ["U1:4", "R1:1"]}]}) is None
     assert nc_only({"extra_nets": [nc], "missing_nets": [{"name": "X", "pins": ["A:1", "B:1"]}]}) is None
     assert nc_only({"match": False}) is None
+    # 자동 묶기: 왼쪽 변 U2:1·U2:3(VBUS, 간격 2.54) 묶음, U4:2·U4:7(GND) 은 사이에 U4:6 이 있어 안 묶음, 다른 변·다른 부품 핀은 안 묶음
+    L = lambda x, y, o=(-1, 0): {"x": x, "y": y, "outward": list(o)}
+    pins = {"U2:1": L(0, 0), "U2:3": L(0, 2.54), "U2:2": L(10, 0, (1, 0)), "U4:2": L(50, 0), "U4:6": L(50, 2.54), "U4:7": L(50, 5.08),
+            "J1:A4": L(80, 0), "J1:B9": L(80, 0), "J1:A9": L(80, 2.54), "J1:B4": L(80, 2.54), "C1:1": L(0, 7.62)}
+    pnet = {"U2:1": "VBUS", "U2:3": "VBUS", "U2:2": "VBUS", "U4:2": "GND", "U4:7": "GND", "J1:A4": "VBUS", "J1:B9": "VBUS",
+            "J1:A9": "VBUS", "J1:B4": "VBUS", "C1:1": "VBUS"}
+    pr, sk = bundle(pins, pnet)
+    assert pr == [["J1:A4", "J1:A9", "hv"], ["U2:1", "U2:3", "hv"]] and sk == {"U2:3", "J1:A9", "J1:B4"}
+    assert wired_ok(["U2:1", "U2:3"], [pr[1]])
+    pins["U2:3"]["y"] = 7.62  # 간격 7.62 는 묶지 않음
+    assert bundle(pins, pnet)[0] == [["J1:A4", "J1:A9", "hv"]]
+    # 글자·심볼 상자
+    assert text_box(10, 10, 0, 4) == (7.46, 9.365, 12.54, 10.635)
+    assert text_box(10, 10, 90, 2, "left") == (9.365, 7.46, 10.635, 10)
+    assert power_box(0, 0, "power:+3V3", 0, "+3V3") == (-2.54, -5.08, 2.54, 0)
+    assert power_box(0, 0, "power:GND", 0, "GND")[3] == 5.08 and power_box(0, 0, "power:GND", 180, "GND")[1] == -5.08
+    assert body_box([L(0, 0), L(0, 5.08)], (5, 2.54)) == (0, -2.54, 2.54, 7.62)
+    # 자리 고르기: 비면 기본 자리, 심볼 자리에 글자가 있으면 선을 늘림, 가로 핀은 심볼을 뒤집음, fixed 는 그대로 두고 겹침 알림
+    up = {"x": 0, "y": 0, "outward": [0, -1]}
+    assert pick_spot(up, "+3V3", "power:+3V3", STUB, False, [], "U1") == (STUB, 0, None)
+    val = ((-3, -7, 3, -4), "C1 Value", "C1", False)
+    assert round(pick_spot(up, "+3V3", "power:+3V3", STUB, False, [val], "U1")[0], 3) == 7.62
+    assert pick_spot(up, "+3V3", "power:+3V3", STUB, True, [val], "U1") == (STUB, 0, "C1 Value")
+    side = {"x": 0, "y": 0, "outward": [1, 0]}
+    above = ((0, -6, 20, -1), "U2 Value", "U2", False)
+    assert pick_spot(side, "+3V3", "power:+3V3", STUB, False, [above], "U2") == (STUB, 180, None)
+    assert pick_spot(up, "+3V3", "power:+3V3", STUB, False, [((-3, -7, 3, -4), "U1 몸체", "U1", True)], "U1") == (STUB, 0, None)
+    s = ('\n\t(symbol\n\t\t(lib_id "Device:R")\n\t\t(at 10 20 0)\n\t\t(property "Reference" "R1"\n\t\t\t(at 12 20 90)\n\t\t\t(effects)\n\t\t)'
+         '\n\t\t(property "Value" "1k"\n\t\t\t(at 10 20 90)\n\t\t\t(hide yes)\n\t\t)\n\t)\n\t(label "SDA"\n\t\t(at 0 0 180)\n')
+    at, bx = sch_texts(s)
+    assert sch_texts(s, {"R1": {"Reference": [50, 50]}})[1][0][0][0] == 50 - CHAR / 2
+    assert at == {"R1": (10.0, 20.0)} and [b[1] for b in bx] == ["R1 Reference", "라벨 SDA"] and bx[1][0][0] == -3 * LABEL_CHAR
     print("selftest ok")
 
 
@@ -165,30 +301,40 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     kce(proj, "sch", "apply", tmp)
     os.remove(tmp)
 
-    # 2) 핀 좌표 조회 (전원·실선 넷에 쓰이는 부품만)
-    refs = {p.split(":")[0] for n in list(power) + list(wires) for p in nets[n]} | {p.split(":")[0] for p in style.get("pwr_flags", [])}
-    pins = {}
-    for ref in refs:
-        for p in kce(proj, "sch", "pins", ref):
-            pins["%s:%s" % (ref, p["number"])] = p
+    # 2) 핀 좌표 조회(모든 부품, 겹침 판정 몸체용), 장애물 상자(몸체·Reference·Value·라벨)
+    refs = [c["ref"] for c in intent["components"]]
+    with ThreadPoolExecutor(4) as pool:
+        got = dict(zip(refs, pool.map(lambda r: kce(proj, "sch", "pins", r), refs)))
+    pins = {"%s:%s" % (r, p["number"]): p for r in refs for p in got[r]}
+    at, texts = sch_texts(open(sch, encoding="utf-8").read(), style.get("fields"))
+    obst = [(b, d, r, False) for b, d, r in texts] + [(body_box(got[r], at.get(r, (0, 0))), r + " 몸체", r, True) for r in refs if r in at]
     xy = lambda x, y: "%g,%g" % (round(x, 3), round(y, 3))
+    if "power_wires" not in style and style.get("auto_power_wires", True):
+        pnet = {p: n for n in power for p in nets[n] if p in pins}
+        pwires, skip = bundle(pins, pnet)  # 다른 넷 핀도 넘겨야 그 핀을 사이에 둔 쌍을 거름
+        if pwires and not guard:
+            print("전원 핀 자동 묶음 %d쌍: %s" % (len(pwires), " ".join("%s-%s" % (a, b) for a, b, _ in pwires)))
 
-    # 3) 전원 심볼(핀마다 짧은 선), PWR_FLAG, 실선, 실선 넷 이름표, 블록 제목, 표제란
-    steps, done = [], set()
+    # 3) 전원 심볼(핀마다 짧은 선, 겹치면 늘리거나 뒤집음), PWR_FLAG, 실선, 실선 넷 이름표, 블록 제목, 표제란
+    steps, done, clash = [], set(), []
     flags = set(style.get("pwr_flags", []))
     for net, lib in power.items():
         for pin in nets[net]:
             if pin in skip:
                 continue
             p = pins[pin]
-            o = p["outward"]
-            st = style.get("stubs", {}).get(pin, STUB)
-            ex, ey = p["x"] + o[0] * st, p["y"] + o[1] * st
-            if (round(ex, 3), round(ey, 3)) in done:  # 같은 자리 핀(USB-C VBUS·GND 묶음)은 한 번만
+            if (round(p["x"], 3), round(p["y"], 3)) in done:  # 같은 자리 핀(USB-C VBUS·GND 묶음)은 한 번만
                 continue
-            done.add((round(ex, 3), round(ey, 3)))
+            done.add((round(p["x"], 3), round(p["y"], 3)))
+            o = p["outward"]
+            fixed = pin in style.get("stubs", {})
+            st, ang, bad = pick_spot(p, net, lib, style.get("stubs", {}).get(pin, STUB), fixed, obst, pin.split(":")[0])
+            ex, ey = p["x"] + o[0] * st, p["y"] + o[1] * st
+            if bad:
+                clash.append("%s 심볼 (%s) ↔ %s" % (pin, xy(ex, ey), bad))
+            obst.append((power_box(ex, ey, lib, ang, net), "%s 심볼(%s)" % (net, pin), None, False))
             steps.append(["sch", "wire", xy(p["x"], p["y"]) + ";" + xy(ex, ey)])
-            steps.append(["sch", "power", net, "--at", xy(ex, ey), "--lib-id", lib, "--angle", str(power_angle(lib, o))])
+            steps.append(["sch", "power", net, "--at", xy(ex, ey), "--lib-id", lib, "--angle", str(ang)])
             if pin in flags:
                 fx = ex + FLAG_GAP
                 steps.append(["sch", "wire", xy(ex, ey) + ";" + xy(fx, ey)])
@@ -214,6 +360,10 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     if style.get("title"):
         t = style["title"]
         steps.append(["sch", "title"] + sum([["--" + k, str(v)] for k, v in t.items()], []))
+    if clash and not guard:
+        print("겹침 %d곳 (style.json 의 place·stubs·fields 로 직접 옮길 것):" % len(clash))
+        for c in clash:
+            print("  겹침: " + c)
     plan = os.path.join(proj, ".schstyle-plan.json")
     json.dump({"version": 1, "steps": [{"args": s if guard else fast(s)} for s in steps]}, open(plan, "w", encoding="utf-8"))
     res = kce(proj, "run", plan)
