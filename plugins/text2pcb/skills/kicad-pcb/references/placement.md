@@ -18,4 +18,5 @@ What `layout.py check` measures (key names in `design-defaults.json`; no need to
 - No parts within 3.5mm of a mounting hole center (M3 washer). Non-edge parts stay 3mm inside the edge.
 - Parts on one side (top) (JLC low-cost assembly is single-sided). Same kind: same rotation, same row; polarized parts same orientation. Coordinates on a 0.25mm grid.
 - If part area exceeds 50% of the board, 2-layer routing channels run short. Enlarge the board (`layout.py check` computes it).
+- When parts or traces do not fit, enlarge the board or add layers. Never drop a part the circuit needs to make room: a decoupling capacitor per power pin, protection diodes, pull-ups, a header the design called for. If the user fixed the size and it cannot fit, keep the parts, use the smallest size that fits, and state the conflict in the report.
 - USB-C and switching regulator placement: `packs/diffpair-usb.md`, `packs/power.md`.
