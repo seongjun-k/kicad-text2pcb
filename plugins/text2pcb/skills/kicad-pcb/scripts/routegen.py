@@ -775,6 +775,10 @@ def run(argv):
         c = pcbnew.SHAPE_CIRCLE(mm(*v), nm(d / 2))
         for n2, l, t, r, bt, e in obst:
             if n2 == net:
+                # 같은 넷 패드에 반쯤 걸친 비아는 납이 구멍으로 빠져 막음. 패드 안에 다 들어가는 비아(큰 패드 안 비아)만 허용
+                if (e.Type() == pcbnew.PCB_PAD_T and not (l <= v[0] - d / 2 and v[0] + d / 2 <= r and t <= v[1] - d / 2 and v[1] + d / 2 <= bt)
+                        and any(e.IsOnLayer(lid) and shape(e, lid).Collide(c, 0) for lid in cu)):
+                    return True
                 continue
             need = max(clr_of(net), clr_of(n2))
             m = d / 2 + need
