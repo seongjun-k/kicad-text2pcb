@@ -130,14 +130,16 @@ def seg_dist(px, py, x1, y1, x2, y2):
 
 # 5-1. 임피던스 표본. segP·segN = [(layer 이름, x1, y1, x2, y2, 폭)], pads = 두 넷 패드 중심, stack = outer_stack 결과
 #      → (목표 안 길이 비율, Z 최소, Z 최대) 또는 None(잴 표본 없음). 외층이 아니거나 짝 선이 1.5mm 밖이면 목표 밖으로 셈
+#      표본이 전부 패드 clear 안(짝 선 전체가 짧음)이면 (1.0, None, None): 몇 mm 짜리 구간의 임피던스 불연속은 신호에 영향이 없어 통과로 셈
 def z_profile(segP, segN, pads, stack, target, tol, step=0.2, clear=2.0):
-    good = tot = 0
+    good = tot = near_pad = 0
     zs = []
     for layer, x1, y1, x2, y2, w in segP:
         n = max(1, int(math.hypot(x2 - x1, y2 - y1) / step))
         for i in range(n):
             x, y = x1 + (x2 - x1) * (i + 0.5) / n, y1 + (y2 - y1) * (i + 0.5) / n
             if any(math.hypot(x - px, y - py) < clear for px, py in pads):
+                near_pad += 1
                 continue
             tot += 1
             near = min(((seg_dist(x, y, a, b, c, d), wn) for l, a, b, c, d, wn in segN if l == layer), default=None)
@@ -151,14 +153,20 @@ def z_profile(segP, segN, pads, stack, target, tol, step=0.2, clear=2.0):
             z = impedance.diff_microstrip(wa, gap, h, t, er)
             zs.append(z)
             good += abs(z - target) <= tol * target
+    if not tot and near_pad:
+        return (1.0, None, None)
     return (good / tot, min(zs), max(zs)) if tot and zs else None
 
 
 # 5. 차동쌍 하나를 재는 함수. 양 끝은 두 넷에 모두 패드가 있는 부품 중 P 경로가 가장 긴 두 개
 def measure_pair(b, base, np_, nn, limit, stack, zt, ztol):
-    fps = [f for f in b.GetFootprints() if {np_, nn} <= {p.GetNetname() for p in f.Pads()}]
+    nets = [(f, {p.GetNetname() for p in f.Pads()}) for f in b.GetFootprints()]  # FOOTPRINT 는 해시 안 됨
+    fps = [f for f, ns in nets if {np_, nn} <= ns]
     out = dict(pair=base, p=np_, n=nn, limit=limit, measured=False)
-    if len(fps) < 2:
+    # 직렬 부품(저항 2개 등)에서 끝나는 쌍: 두 넷에 모두 걸린 부품이 1개면 반대쪽 끝은 P 넷, N 넷에 하나씩 걸린 부품
+    sides = [[f for f, ns in nets if n in ns and not {np_, nn} <= ns] for n in (np_, nn)] if len(fps) == 1 else None
+    series = bool(sides) and len(sides[0]) == 1 and len(sides[1]) == 1
+    if len(fps) < 2 and not series:
         return dict(out, reason="두 넷에 모두 걸린 부품이 2개 미만")
     g = {}
     for name in (np_, nn):
@@ -176,10 +184,13 @@ def measure_pair(b, base, np_, nn, limit, stack, zt, ztol):
             lp = length(np_, fa, fb)
             if lp is not None and (best is None or lp > best[0]):
                 best = (lp, fa, fb)
+    if series:
+        lp = length(np_, fps[0], sides[0][0])
+        best = None if lp is None else (lp, fps[0], sides[0][0])
     if best is None:
         return dict(out, reason="P 넷 경로 없음(미배선이거나 세그먼트 중간 분기)")
     lp, fa, fb = best
-    ln = length(nn, fa, fb)
+    ln = length(nn, fa, sides[1][0] if series else fb)
     if ln is None:
         return dict(out, reason="N 넷 경로 없음(미배선이거나 세그먼트 중간 분기)")
     mm = pcbnew.ToMM
@@ -188,8 +199,10 @@ def measure_pair(b, base, np_, nn, limit, stack, zt, ztol):
     pc = [(mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in b.GetPads() if p.GetNetname() in (np_, nn)]
     z = z_profile(seg(np_), seg(nn), pc, stack, zt, ztol)
     zinfo = dict(z_measured=False, z_reason="외층 스택업 없음" if not stack else "잴 구간 없음") if z is None else dict(
+        z_measured=True, z_frac=round(z[0], 3), z_min=None, z_max=None, z_short=True) if z[1] is None else dict(
         z_measured=True, z_frac=round(z[0], 3), z_min=round(z[1], 1), z_max=round(z[2], 1))
-    return dict(out, measured=True, ends=[fa.GetReference(), fb.GetReference()], lenP=round(lp, 3), lenN=round(ln, 3),
+    fb_ref = fb.GetReference() + ("/" + sides[1][0].GetReference() if series else "")
+    return dict(out, measured=True, ends=[fa.GetReference(), fb_ref], lenP=round(lp, 3), lenN=round(ln, 3),
                 skew=round(abs(lp - ln), 3), stubP=round(g[np_][2] - lp, 3), stubN=round(g[nn][2] - ln, 3),
                 z_target=zt, z_tol=ztol, **zinfo)
 
@@ -253,6 +266,7 @@ def selftest():
     assert f == 1.0 and 85 < lo <= hi < 95, (f, lo, hi)
     f2 = z_profile(P, [("F.Cu", 0, 0.34, 10, 0.34, 0.17), ("F.Cu", 10, 0.34, 20, 8, 0.17)], [(0, 0), (20, 0)], st, 90, 0.10)[0]
     assert 0.4 < f2 < 0.8, f2                                                             # 뒤 절반은 짝 선이 1.5mm 넘게 멀어져 목표 밖
+    assert z_profile([("F.Cu", 0, 0, 3, 0, 0.17)], N, [(0, 0), (3, 0)], {}, 90, 0.10) == (1.0, None, None)  # 전부 패드 근처
     assert z_profile(P, N, [], {}, 90, 0.10) is None and z_profile(P, [("B.Cu", 0, 0.34, 20, 0.34, 0.17)], [], st, 90, 0.10) is None
     print("boardcheck selftest 통과")
 

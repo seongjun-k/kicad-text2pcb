@@ -209,7 +209,8 @@ def check_geom(g, why):
         out.append(judge("차동쌍 길이차", len(ps), len(done), len(over), note, items))
         zd = [p for p in done if p["z_measured"]]
         zbad = [p for p in zd if p["z_frac"] < Z_FRAC_MIN]
-        note = " / ".join("%s %.0f~%.0fΩ, 목표 %.0f±%.0f%% 안 %.0f%%" % (p["pair"], p["z_min"], p["z_max"], p["z_target"], 100 * p["z_tol"], 100 * p["z_frac"]) for p in zd)
+        note = " / ".join("%s 전부 패드 2mm 안이라 짧아서 통과로 셈" % p["pair"] if p.get("z_short") else
+                          "%s %.0f~%.0fΩ, 목표 %.0f±%.0f%% 안 %.0f%%" % (p["pair"], p["z_min"], p["z_max"], p["z_target"], 100 * p["z_tol"], 100 * p["z_frac"]) for p in zd)
         items = ["%s: 목표 안인 길이 %.0f%% < %.0f%% (구간별 %.1f~%.1fΩ). 폭·간격은 impedance.py solve-diff 로 정하고, 길이 맞춤 굴곡으로 간격이 벌어진 곳을 확인" % (
             p["pair"], 100 * p["z_frac"], 100 * Z_FRAC_MIN, p["z_min"], p["z_max"]) for p in zbad]
         items += ["%s: 측정 못 함, %s" % (p["pair"], p.get("z_reason") or p.get("reason")) for p in ps if not p.get("z_measured")]
@@ -268,6 +269,26 @@ def jlc_rules_missing(dru_text):
     return [desc for k, mn, desc in JLC_HOLE_RULES if have.get(k, 0.0) < mn]
 
 
+# 15-5. 보드 폴더에서 바꾼 검사 기준 목록을 돌려주는 함수: design-rules.json 에서 기본값과 다른 값, JLC 구멍 규칙 밖의 .kicad_dru 규칙
+#       기준을 풀어 통과한 것이 판정 화면에서 안 보이면 사람이 놓치므로 이름을 그대로 보여 줌
+def rule_changes(pro):
+    out = []
+    p = pro.parent / "design-rules.json"
+    if p.is_file():
+        try:
+            over = json.loads(p.read_text(encoding="utf-8"))
+            base = json.loads((Path(__file__).resolve().parent / "design-defaults.json").read_text(encoding="utf-8"))
+            out += ["%s %s→%s" % (k, base.get(k, "없음"), v) for k, v in over.items() if not k.startswith("_") and base.get(k) != v]
+        except (ValueError, OSError, AttributeError) as e:
+            out.append("design-rules.json 읽지 못함(%s)" % e)
+    dru = pro.with_suffix(".kicad_dru")
+    if dru.is_file():
+        for name, body in re.findall(r'\(rule "([^"]+)"(.*?)(?=\(rule "|\Z)', dru.read_text(encoding="utf-8", errors="replace"), re.S):
+            if set(re.findall(r"\(constraint (\w+)", body)) - {"hole_to_hole", "hole_clearance"}:
+                out.append('.kicad_dru "%s"' % name)
+    return out
+
+
 # 16. 전체 실행: 검사 목록, 검사 없음 구간, 지표를 (checks, zones, values) 로 돌려주는 함수
 def run_all(pro):
     pcb, sch = pro.with_suffix(".kicad_pcb"), pro.with_suffix(".kicad_sch")
@@ -307,12 +328,13 @@ def run_all(pro):
     miss = jlc_rules_missing(dru.read_text(encoding="utf-8", errors="replace") if dru.is_file() else "")
     if miss:
         zones.append("JLC 부품 구멍 규칙 없음 (%s, new-board.md 1단계 custom-add)" % ", ".join(miss))
+    values["rule_changes"] = rule_changes(pro)
     return checks, zones, values
 
 
 # 17. 화면 출력 (SCREEN_MAX 줄 이내)
-def render(name, checks, zones, word, packs=()):
-    L = ["출고 판정: %s  (%s)" % (word, name)]
+def render(name, checks, zones, word, packs=(), changes=()):
+    L = ["출고 판정: %s  (%s)" % (word, name), REPORT_LANG]  # head 로 앞만 읽어도 보이게 둘째 줄에도 둠
     for c in checks:
         n = "" if c["violations"] is None else "위반 %d/검사 %d" % (c["violations"], c["checked"])
         L.append("  %-12s %-11s %s" % (c["name"], c["status"], n + (" · " + c["reason"] if c["reason"] and c["status"] in (PASS, FAIL) else "")))
@@ -326,6 +348,8 @@ def render(name, checks, zones, word, packs=()):
         L.append("통과로 치지 않음:")
         L += ["  %s %s%s" % (s, "·".join(ns), (": " + r) if r else ": 검사한 대상 0") for (s, r), ns in groups.items()]
     L += ["검사 없음: " + z for z in zones]
+    if changes:
+        L.append(("보드별 기준 변경(보고에 이유를 적을 것): " + ", ".join(changes))[:160])
     if packs:
         L.append("적용 규칙 팩: " + ", ".join(packs))
     L.append("전기·제조 검토는 review.py")
@@ -354,6 +378,15 @@ def selftest():
     assert pinpad_mismatch([], {}) == (0, 0, [])
     assert "적용 규칙 팩: 4layer" in render("x", [], [], "통과", ["4layer"])
     assert render("x", [res("c", FAIL, items=["i"] * 3)] * 20, [], "실패")[-1] == REPORT_LANG
+    assert render("x", [], [], "통과")[1] == REPORT_LANG
+    assert any(l.startswith("보드별 기준 변경") and "decap_max_mm 2.0→3.0" in l for l in render("x", [], [], "통과", (), ["decap_max_mm 2.0→3.0"]))
+    with tempfile.TemporaryDirectory() as d:
+        pro = Path(d) / "b.kicad_pro"
+        (Path(d) / "design-rules.json").write_text('{"decap_max_mm": 99}', encoding="utf-8")
+        pro.with_suffix(".kicad_dru").write_text('(version 1)\n(rule "JLC a"\n\t(constraint hole_to_hole (min 0.45mm)))\n'
+                                                 '(rule "GND spoke"\n\t(constraint min_resolved_spokes 1))\n', encoding="utf-8")
+        ch = rule_changes(pro)
+        assert len(ch) == 2 and ch[0].startswith("decap_max_mm ") and ch[0].endswith("→99") and ch[1] == '.kicad_dru "GND spoke"', ch
     dru = '(rule "a"\n\t(constraint hole_to_hole (min 0.45mm))\n\t(condition "A.Type == \'Pad\'"))\n(rule "b"\n\t(constraint hole_clearance (min 0.28mm)))'
     assert jlc_rules_missing(dru) == [] and len(jlc_rules_missing("")) == 2
     assert jlc_rules_missing("(constraint hole_to_hole (min 0.25mm))") == ["구멍 간 0.45mm", "PTH-구리 0.28mm"]
@@ -380,5 +413,5 @@ if __name__ == "__main__":
     (pro.parent / "gate.json").write_text(json.dumps(
         dict(project=pro.stem, verdict=word, exit_code=code, checks=checks, no_check_zones=zones, values=values),
         ensure_ascii=False, indent=1), encoding="utf-8")
-    print("\n".join(render(pro.stem, checks, zones, word, values.get("packs", ()))))
+    print("\n".join(render(pro.stem, checks, zones, word, values.get("packs", ()), values.get("rule_changes", ()))))
     sys.exit(code)

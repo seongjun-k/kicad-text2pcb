@@ -7,6 +7,7 @@
 #   자체 점검: python review.py --selftest
 import sys, os, re, json, glob, zipfile, tempfile, subprocess, collections
 from pathlib import Path
+from gate import REPORT_LANG
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 GROUP_MIN = 3  # 같은 규칙 항목이 이보다 많으면 개수와 앞 3개만 출력
@@ -131,4 +132,5 @@ if __name__ == "__main__":
     for name, f in (("회로도", "sch.json"), ("PCB", "pcb.json"), ("교차", "cross.json"), ("거버", "gerbers.json"), ("발열", "thermal.json"), ("EMC", "emc.json")):
         show(name, OUT / f)
     print(f"\n세부: {OUT}")
+    print(REPORT_LANG)  # 이 출력은 영어(kicad-happy)라 보고가 영어로 따라가는 일이 있어 끝에 둠
     sys.exit(1 if r.returncode == 1 else 0 if r.returncode == 0 else 2)
