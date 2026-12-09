@@ -104,6 +104,9 @@ def pad_nodes(fp, name, nodes):  # 부품의 그 넷 패드마다 (패드 노드
     return out
 
 
+STACK2_DEFAULT = (1.51, 0.035, 4.5)  # stackup 절 없는 2층 보드의 (h, t [mm], er): JLC 1.6mm FR4 1oz 기본 (90Ω 차동 ≈ 폭 0.37 간격 0.11)
+
+
 # 5-0. 보드 파일의 stackup 절 → {외층 이름: (h, t, er)} [mm]. 외층 바로 안쪽 유전체 한 장을 기준면까지 거리로 봄
 def outer_stack(text):
     m = re.search(r"\(stackup(.*?)\n\t\t\)", text, re.S)
@@ -232,11 +235,15 @@ def run(path):
     names = [str(n) for n in names if str(n)]
     low = {n.lstrip("/"): n for n in names}
     stack = outer_stack(open(path, encoding="utf-8", errors="replace").read())
+    assumed = not stack and b.GetCopperLayerCount() == 2
+    if assumed:  # 2층은 보드 파일에 stackup 절이 없는 경우가 많아 JLC 기본 2층으로 보고 잼
+        stack = {"F.Cu": STACK2_DEFAULT, "B.Cu": STACK2_DEFAULT}
     pairs = []
     for base in diff_pairs(names):
         for sp, sn in (("P", "N"), ("p", "n"), ("+", "-")):
             if base + sp in low and base + sn in low:
-                pairs.append(measure_pair(b, base, low[base + sp], low[base + sn], K["diffpair_skew_mm"], stack, K["diffpair_z_ohm"], K["diffpair_z_tol"]))
+                pairs.append(dict(measure_pair(b, base, low[base + sp], low[base + sn], K["diffpair_skew_mm"], stack, K["diffpair_z_ohm"], K["diffpair_z_tol"]),
+                                  z_stack_assumed=assumed))
     # 실장 부품(SMD·스루홀 속성)인데 3D 모델 항목이 아예 없는 풋프린트. 장착 구멍처럼 속성 없는 것은 제외
     nomodel = sorted(f.GetReference() for f in b.GetFootprints()
                      if f.GetAttributes() & (pcbnew.FP_SMD | pcbnew.FP_THROUGH_HOLE) and len(f.Models()) == 0)

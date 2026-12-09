@@ -211,6 +211,8 @@ def check_geom(g, why):
         zbad = [p for p in zd if p["z_frac"] < Z_FRAC_MIN]
         note = " / ".join("%s 전부 패드 2mm 안이라 짧아서 통과로 셈" % p["pair"] if p.get("z_short") else
                           "%s %.0f~%.0fΩ, 목표 %.0f±%.0f%% 안 %.0f%%" % (p["pair"], p["z_min"], p["z_max"], p["z_target"], 100 * p["z_tol"], 100 * p["z_frac"]) for p in zd)
+        if any(p.get("z_stack_assumed") for p in zd):
+            note += " (적층 정보 없어 2층 기본 1.6mm FR4 εr 4.5 로 가정)"
         items = ["%s: 목표 안인 길이 %.0f%% < %.0f%% (구간별 %.1f~%.1fΩ). 폭·간격은 impedance.py solve-diff 로 정하고, 길이 맞춤 굴곡으로 간격이 벌어진 곳을 확인" % (
             p["pair"], 100 * p["z_frac"], 100 * Z_FRAC_MIN, p["z_min"], p["z_max"]) for p in zbad]
         items += ["%s: 측정 못 함, %s" % (p["pair"], p.get("z_reason") or p.get("reason")) for p in ps if not p.get("z_measured")]
