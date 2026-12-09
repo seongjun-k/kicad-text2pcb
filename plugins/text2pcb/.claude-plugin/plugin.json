@@ -1,6 +1,6 @@
 {
   "name": "text2pcb",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "KiCad 10 PCB and schematic design from one request: work rules, 45° routing, DRC, render scripts, KiCad restart / KiCad 10 PCB·회로도 작업 규칙, 45° 배선·DRC·렌더 스크립트, KiCad 재시작",
   "author": {
     "name": "seongjun-k",

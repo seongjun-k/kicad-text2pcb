@@ -1,6 +1,6 @@
 {
   "name": "text2pcb",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "KiCad 10 PCB and schematic work rules, a new board from one request, 45° routing, placement, silkscreen, DRC and pre-order review scripts / KiCad 10 PCB·회로도 작업 규칙, 말 한 마디로 새 보드 만들기, 45° 배선·배치·실크·DRC·주문 전 검토 스크립트",
   "author": {
     "name": "seongjun-k",
