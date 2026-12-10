@@ -220,12 +220,16 @@ def run(path):
     mm = pcbnew.ToMM
     K = layout.load_cfg(os.path.dirname(os.path.abspath(path)))
     # 6-1. 외곽 밖: 몸체+패드 사각형의 네 꼭짓점이 보드 외곽 다각형 안에 있는지
+    #      가장자리 부품(edge_parts: 커넥터, 버튼)은 몸체가 가장자리 밖으로 나오는 것이 정상이라 패드만 봄
     poly = pcbnew.SHAPE_POLY_SET()
     outside = []
+    edge = re.compile(K["edge_parts"])
     if b.GetBoardPolygonOutlines(poly, False):
         pt = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
         for f in b.GetFootprints():
-            r = layout.outline(f)
+            ps = [layout.box(p.GetBoundingBox()) for p in f.Pads()]
+            r = ((min(q[0] for q in ps), min(q[1] for q in ps), max(q[2] for q in ps), max(q[3] for q in ps))
+                 if ps and edge.match(f.GetReference()) else layout.outline(f))
             if not all(poly.Contains(pt(x, y), -1, pcbnew.FromMM(SNAP)) for x in (r[0], r[2]) for y in (r[1], r[3])):
                 outside.append(f.GetReference())
     # 6-2. 각도
