@@ -15,7 +15,7 @@
 # 팬아웃(기본 켬): 존 넷의 SMD 패드 중 패드 층에 같은 넷 존이 없는 것(4층 안쪽 면, 2층 반대면 존)은 존에 안 닿으므로
 #   패드 중심에서 45° 배수 방향 짧은 선(패드 가장자리 밖 0.6~2mm) 끝에 비아 하나를 둠. 몸체 바깥쪽 방향 먼저, 막히면 옆·안쪽
 #   이미 이어진 패드 덩어리(같은 부품 GND 핀끼리 등)는 비아 하나. 비아·관통 패드가 붙었거나 존 층 패드가 있는 덩어리는 건너뜀
-#   큰 패드(노출 패드·탭, 짧은 변 ≥ 비아 지름 2배)는 패드 안 비아를 먼저 시도. 폭은 경로와 같은 규칙, 간격 검사도 경로와 같음
+#   큰 패드(노출 패드·탭, 짧은 변 ≥ 비아 지름 3배)는 패드 안 비아를 먼저 시도, 작은 패드에는 패드 안 비아를 두지 않음. 폭은 경로와 같은 규칙, 간격 검사도 경로와 같음
 #   팬아웃을 먼저 만들고 연결 경로는 그것을 비켜 감. 못 한 패드는 목록으로 출력 (손으로 비아를 둠)
 # 면 층: 구리 존(어느 넷이든, 같은 넷 존 포함)이 있는 안쪽 층(In*.Cu)은 경로 층·비아 가운데 구간 층에서 뺌
 #   안쪽 존은 GND·전원 면이라 트랙이 지나가면 면이 갈라짐. 바깥 층(F.Cu·B.Cu) 존은 트랙을 비켜 채우는 붓기라 그대로 씀
@@ -46,7 +46,7 @@ VIA_RINGS = (1.0, 1.5, 2.0, 3.0, 4.0)  # 끝점 둘레 비아 후보 거리 [mm]
 VIA_PAIRS = 100              # 비아 2개 조합을 시도하는 최대 수 (실행 시간 상한, 같은 시험에서 60 은 부족)
 DIFF_SUFFIX = (("+", "-"), ("_P", "_N"), ("DP", "DN"))
 FAN_LENS = (0.6, 1.0, 1.5, 2.0)  # 팬아웃 비아 중심의 패드 가장자리 밖 거리 [mm] (임의 값, 시험 보드 보고 조정 필요)
-FAN_IN_PAD = 2.0             # 패드 짧은 변이 비아 지름의 이 배수 이상이면 패드 안 비아 먼저 (노출 패드·탭. 임의 값)
+FAN_IN_PAD = 3.0             # 패드 짧은 변이 비아 지름의 이 배수 이상인 큰 패드(노출 패드, 탭)에만 패드 안 비아를 둠. 2.0 은 크리스털 패드 1.2mm 에도 0.5 비아가 들어감 (2026-12-10)
 
 
 # 1. 후보 경로 생성 (순수 파이썬, 단위 mm)
@@ -533,9 +533,12 @@ def selftest():
     assert not fl and rs[0]["pts"][1][0] <= 1.0 and ok45(rs[0]["pts"]), rs
     rs, vs, fl = fan_all(fan, lambda *a: True, lambda n: 0.15, vd)
     assert not rs and not vs and fl[0][1] == "C1.2", fl
-    rs, vs, fl = fan_all([("GND", 0.2, [("U1.9", (0.0, 0.0), {"F.Cu"}, (0.8, 0.8), (0.0, 0.0), True)])],
+    rs, vs, fl = fan_all([("GND", 0.2, [("U1.9", (0.0, 0.0), {"F.Cu"}, (1.0, 1.0), (0.0, 0.0), True)])],
                          lambda *a: True, lambda n: 0.15, vd)
-    assert not rs and len(vs) == 1 and (vs[0]["x"], vs[0]["y"]) == (0.0, 0.0), vs          # 큰 패드는 패드 안 비아
+    assert not rs and len(vs) == 1 and (vs[0]["x"], vs[0]["y"]) == (0.0, 0.0), vs          # 큰 패드(2.0mm ≥ 3 × 0.6)는 패드 안 비아
+    rs, vs, fl = fan_all([("GND", 0.2, [("Y1.2", (0.0, 0.0), {"F.Cu"}, (0.7, 0.6), (0.0, 0.0), True)])],
+                         lambda *a: True, lambda n: 0.15, vd)
+    assert not vs and fl, vs                                                                 # 크리스털 패드 1.2mm 에는 패드 안 비아 안 둠
     # 팬아웃 뒤 연결: pre 항목은 장애물이자 결과 앞부분
     rs2, vs2, fl = route_all([("A", 0.2, pad("U1.1", 1.9, -2), pad("U2.1", 1.9, 2))], lambda *a: False, lambda n: 0.15,
                              pre=fan_all(fan, lambda *a: False, lambda n: 0.15, vd)[:2])
@@ -775,8 +778,9 @@ def run(argv):
         c = pcbnew.SHAPE_CIRCLE(mm(*v), nm(d / 2))
         for n2, l, t, r, bt, e in obst:
             if n2 == net:
-                # 같은 넷 패드에 반쯤 걸친 비아는 납이 구멍으로 빠져 막음. 패드 안에 다 들어가는 비아(큰 패드 안 비아)만 허용
-                if (e.Type() == pcbnew.PCB_PAD_T and not (l <= v[0] - d / 2 and v[0] + d / 2 <= r and t <= v[1] - d / 2 and v[1] + d / 2 <= bt)
+                # 같은 넷 패드에 걸친 비아는 납이 구멍으로 빠져 막음. 큰 패드(노출 패드, 탭) 안에 다 들어가는 비아만 허용
+                if (e.Type() == pcbnew.PCB_PAD_T and not (min(r - l, bt - t) >= FAN_IN_PAD * d
+                                                          and l <= v[0] - d / 2 and v[0] + d / 2 <= r and t <= v[1] - d / 2 and v[1] + d / 2 <= bt)
                         and any(e.IsOnLayer(lid) and shape(e, lid).Collide(c, 0) for lid in cu)):
                     return True
                 continue
