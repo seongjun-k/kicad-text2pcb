@@ -195,6 +195,20 @@ def check(b):
         near = min(O, key=lambda r: dist(O[r], x, y))
         if near != o and o in O and dist(O[near], x, y) < dist(O[o], x, y):
             bad.append(("실크 소속 혼동", "%s: %s 에 더 가까움, 자기 부품에 가장 가까워야 소속이 분명함" % (o, near)))
+    # 부품 이름표가 아닌 글자(기능 이름, 보드 이름)도 같은 면의 패드와 몸체에 가려지면 안 됨
+    back = {f.GetReference() for f in fps if f.IsFlipped()}
+    for t in silk_texts(b):
+        name, R = t.GetText(), box(t.GetBoundingBox())
+        if (t.GetText().split() or [""])[-1] in C:
+            continue
+        lid = t.GetLayer()
+        cu = pcbnew.B_Cu if lid == pcbnew.B_SilkS else pcbnew.F_Cu
+        r = next((f.GetReference() for f in fps for p in f.Pads() if p.IsOnLayer(cu) and hit(R, box(p.GetBoundingBox()))), None)
+        if r:
+            bad.append(("실크 패드 덮음", "'%s': %s 패드와 닿거나 겹침, 패드 밖이어야 납땜을 방해하지 않음" % (name, r)))
+        r = next((r for r, c in B.items() if (r in back) == (lid == pcbnew.B_SilkS) and hit(R, c)), None)
+        if r:
+            bad.append(("실크 몸체 밑", "'%s': %s 몸체 밑, 몸체 밖이어야 부품에 가려지지 않음" % (name, r)))
     return bad
 
 
