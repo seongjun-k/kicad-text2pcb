@@ -73,8 +73,30 @@ def fp_mismatch(actual, read):
     return abs(actual - read) > max(1, actual * 0.1)
 
 
+# 5-1. 회로도에 없고 넷에도 안 붙은 보드 전용 풋프린트(장착 구멍, 피듀셜) 참조 목록을 돌려주는 함수
+def board_only(sch, pcb):
+    refs = {c.get("reference") for c in sch.get("components", [])}
+    return sorted(f["reference"] for f in pcb.get("footprints", []) if f.get("reference") not in refs and not f.get("connected_nets"))
+
+
+# 5-2. 출고 판정의 FAIL 이 부품 수 불일치뿐이고 그 차이가 보드 전용 풋프린트 수와 같으면 True 를 돌려주는 함수
+COUNT_FAIL = re.compile(r"\[FAIL\] Component count mismatch: schematic (\d+) vs PCB (\d+)")
+
+
+def only_board_only_fail(text, n_board_only):
+    fails = [l for l in text.splitlines() if "[FAIL]" in l]
+    m = [COUNT_FAIL.search(l) for l in fails]
+    return len(fails) == 1 and m[0] is not None and int(m[0].group(2)) - int(m[0].group(1)) == n_board_only
+
+
 # 6. 자체 점검 함수
 def selftest():
+    sch = {"components": [{"reference": "U1"}, {"reference": "R1"}]}
+    pcb = {"footprints": [{"reference": "U1", "connected_nets": ["GND"]}, {"reference": "H1", "connected_nets": []},
+                          {"reference": "TP9", "connected_nets": ["X"]}]}
+    assert board_only(sch, pcb) == ["H1"]
+    t = "  [WARN] x\n  [FAIL] Component count mismatch: schematic 37 vs PCB 41 footprints (diff 4, 11%)"
+    assert only_board_only_fail(t, 4) and not only_board_only_fail(t, 3) and not only_board_only_fail(t + "\n  [FAIL] other", 4)
     two = '(kicad_pcb\n\t(footprint "A:B"\n\t\t(pad "1")\n\t)\n\t(footprint\n\t)\n\t(segment)\n)'
     assert count_footprints(two) == 2 and count_footprints("(kicad_pcb)") == 0
     assert fp_mismatch(15, 2) and not fp_mismatch(15, 15) and not fp_mismatch(1, 0) and fp_mismatch(2, 0)
@@ -128,9 +150,15 @@ if __name__ == "__main__":
         gate += ["--gerbers", "gerbers.json"]
     r = run("fab_release_gate.py", *gate, "--text", check=False)
     print(r.stdout.strip() or r.stderr[-800:])
+    code = r.returncode
+    load = lambda f: json.loads((OUT / f).read_text(encoding="utf-8"))
+    bo = board_only(load("sch.json"), load("pcb.json"))
+    if code == 1 and only_board_only_fail(r.stdout, len(bo)):
+        print(f"판정 보정: 부품 수 차이 {len(bo)}개는 회로도에 없는 보드 전용 풋프린트({', '.join(bo)})라 FAIL 이 아님 → WARN")
+        code = 0
 
     for name, f in (("회로도", "sch.json"), ("PCB", "pcb.json"), ("교차", "cross.json"), ("거버", "gerbers.json"), ("발열", "thermal.json"), ("EMC", "emc.json")):
         show(name, OUT / f)
     print(f"\n세부: {OUT}")
     print(REPORT_LANG)  # 이 출력은 영어(kicad-happy)라 보고가 영어로 따라가는 일이 있어 끝에 둠
-    sys.exit(1 if r.returncode == 1 else 0 if r.returncode == 0 else 2)
+    sys.exit(1 if code == 1 else 0 if code == 0 else 2)
