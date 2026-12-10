@@ -36,7 +36,7 @@ The 4 questions (for a short description). Use a choice-question tool if availab
 ## 2. Fix requirements → `design-spec.md`
 Defaults for AI-decided items (user's words win). Circuit defaults: `checklist.md` section 1:
 - **Main IC**: a previously used part from the parts DB (`parts.py find <function>`) first. Otherwise pick from `parts.py lib` (in the KiCad library) ∩ `parts.py jlc` (in stock). Compare 2-3 candidates, pick one, write the reason.
-- **Layers**: 2. 4 (GND inner layer) for USB high-speed impedance, RF module, many QFN with pitch ≤ 0.5mm, or BGA.
+- **Layers**: 2. 4 (GND inner layer) for USB high-speed impedance, RF module, many QFN with pitch ≤ 0.5mm, or BGA. Also 4 from the start when one QFN with pitch ≤ 0.4mm has about 30 or more signal pins routed out (e.g. every RP2040 GPIO to headers): a 2-layer try left 20+ connections unrouted and had to be redone as 4 layers.
 - **Size**: start from about 3x the sum of part areas, round up to 5mm steps.
 - **Placement**: follow kicad-pcb `references/placement.md`.
 - **Power**: USB-C 5V (CC 5.1k pulldown) → LDO for needed rails; buck if current > 500mA or the step-down ratio is large.
