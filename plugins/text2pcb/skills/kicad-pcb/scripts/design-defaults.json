@@ -24,7 +24,7 @@
   "edge_parts": "^(J|SW|BT|CN|USB)\\d",
   "power_net": "^(\\+|VCC|VDD|VBUS|VIN|VBAT|VSYS|\\d+V\\d*)",
   "edge_gap_mm": 1.0,
-  "decap_max_mm": 2.0,
+  "decap_max_mm": 3.0,
   "decap_c_max_f": 1.1e-6,
   "hole_keep_mm": 3.5,
   "fill_max": 0.5,
