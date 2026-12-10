@@ -126,6 +126,8 @@ def check(b):
             side[ref] = s
             if gaps[s] > K["edge_gap_mm"]:
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.1fmm(가까운 변 %s), %.1fmm 안이어야 꽂거나 누를 수 있음" % (ref, gaps[s], s, K["edge_gap_mm"])))
+        if f.IsFlipped() and f.GetAttributes() & pcbnew.FP_SMD and not K["bottom_smd"]:
+            bad.append(("배치 뒷면", "%s: 뒷면 SMD, 윗면이어야 JLC 단면 조립으로 주문됨(양면 조립이 꼭 필요하면 design-rules.json 에 bottom_smd: true 와 이유)" % ref))
         if f.GetOrientationDegrees() % 90:
             bad.append(("배치 회전", "%s: 회전 %.1f°, 90° 배수여야 부품 정렬과 배선이 단순함" % (ref, f.GetOrientationDegrees())))
     ratio = sum((o[2] - o[0]) * (o[3] - o[1]) for o in (outline(f) for f in fps if not is_hole(f))) / ((e[2] - e[0]) * (e[3] - e[1]))
