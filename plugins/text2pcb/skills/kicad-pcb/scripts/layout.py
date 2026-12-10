@@ -165,48 +165,47 @@ def check(b):
             bad.append(("실크 글자 규격", "'%s': 글자 %.2f/%.2fmm(높이/선폭), %.2f/%.2fmm 이상이어야 제조사가 또렷이 인쇄함" % (name, mm(t.GetTextHeight()), mm(t.GetTextThickness()), K["silk_h_mm"], K["silk_w_mm"])))
         if round(t.GetTextAngleDegrees()) % 360 in (180, 270):
             bad.append(("실크 글자 방향", "'%s': %d° 글자, 0° 또는 90°여야 한 방향으로 읽힘" % (name, round(t.GetTextAngleDegrees()) % 360)))
+    # 글자마다 면(True = 뒷면)을 붙이고, 패드, 몸체, 실크 선, 다른 글자와는 같은 면끼리만 비교함
+    back = {f.GetReference() for f in fps if f.IsFlipped()}
     for f in fps:
         r = f.Reference()
         if r.IsVisible() and r.GetLayer() in SILK:
-            labels.append((f.GetReference(), box(r.GetBoundingBox())))
+            labels.append((f.GetReference(), box(r.GetBoundingBox()), r.GetLayer() == pcbnew.B_SilkS))
     for t in silk_texts(b):
         last = t.GetText().split()[-1] if t.GetText().split() else ""
-        (labels.append((last, box(t.GetBoundingBox()))) if last in C else others.append((t.GetText(), box(t.GetBoundingBox()))))
-    pads = [(f.GetReference(), box(p.GetBoundingBox())) for f in fps for p in f.Pads()]
+        it = (last if last in C else t.GetText(), box(t.GetBoundingBox()), t.GetLayer() == pcbnew.B_SilkS)
+        (labels if last in C else others).append(it)
+    pads = [(f.GetReference(), box(p.GetBoundingBox()), p.IsOnLayer(pcbnew.F_Cu), p.IsOnLayer(pcbnew.B_Cu)) for f in fps for p in f.Pads()]
     B = {f.GetReference(): body(f) for f in fps if not is_hole(f)}
     O = {f.GetReference(): outline(f) for f in fps if not is_hole(f)}
     art = silk_art(fps)
-    for i, (o, L) in enumerate(labels):
+    on_side = lambda fcu, bcu, s: bcu if s else fcu
+    for i, (o, L, s) in enumerate(labels):
         x, y = mid(L)
         if not inside(L, grow(e, -K["board_margin_mm"])):
             bad.append(("실크 보드 밖", "%s: 보드 가장자리 %.1fmm 안쪽이어야 인쇄가 잘리지 않음" % (o, K["board_margin_mm"])))
-        for r, p in pads:
-            if hit(L, p):
+        for r, p, fcu, bcu in pads:
+            if on_side(fcu, bcu, s) and hit(L, p):
                 bad.append(("실크 패드 덮음", "%s: %s 패드와 닿거나 겹침, 패드 밖이어야 납땜을 방해하지 않음" % (o, r))); break
         for r, c in B.items():
-            if hit(L, c):
+            if (r in back) == s and hit(L, c):
                 bad.append(("실크 몸체 밑", "%s: %s 몸체 밑, 몸체 밖이어야 부품에 가려지지 않음" % (o, r))); break
-        for name, R in [(n, R) for j, (n, R) in enumerate(labels) if j != i] + others:
-            if hit(L, R):
+        for name, R, s2 in [it for j, it in enumerate(labels) if j != i] + others:
+            if s2 == s and hit(L, R):
                 bad.append(("실크 글자 겹침", "%s: '%s' 글자와 닿거나 겹침, 떨어져 있어야 읽을 수 있음" % (o, name))); break
         for r, A in art:
-            if hit(L, grow(A, K["silk_art_gap_mm"])):
-                bad.append(("실크 선 근접", "%s: %s 의 실크 선·표시와 %.2fmm 안, %.2fmm 밖이어야 글자와 선이 섞이지 않음" % (o, r, K["silk_art_gap_mm"], K["silk_art_gap_mm"]))); break
-        near = min(O, key=lambda r: dist(O[r], x, y))
+            if (r in back) == s and hit(L, grow(A, K["silk_art_gap_mm"])):
+                bad.append(("실크 선 근접", "%s: %s 의 실크 선, 표시와 %.2fmm 안, %.2fmm 밖이어야 글자와 선이 섞이지 않음" % (o, r, K["silk_art_gap_mm"], K["silk_art_gap_mm"]))); break
+        same = [r for r in O if (r in back) == s]
+        near = min(same, key=lambda r: dist(O[r], x, y)) if same else o
         if near != o and o in O and dist(O[near], x, y) < dist(O[o], x, y):
             bad.append(("실크 소속 혼동", "%s: %s 에 더 가까움, 자기 부품에 가장 가까워야 소속이 분명함" % (o, near)))
     # 부품 이름표가 아닌 글자(기능 이름, 보드 이름)도 같은 면의 패드와 몸체에 가려지면 안 됨
-    back = {f.GetReference() for f in fps if f.IsFlipped()}
-    for t in silk_texts(b):
-        name, R = t.GetText(), box(t.GetBoundingBox())
-        if (t.GetText().split() or [""])[-1] in C:
-            continue
-        lid = t.GetLayer()
-        cu = pcbnew.B_Cu if lid == pcbnew.B_SilkS else pcbnew.F_Cu
-        r = next((f.GetReference() for f in fps for p in f.Pads() if p.IsOnLayer(cu) and hit(R, box(p.GetBoundingBox()))), None)
+    for name, R, s in others:
+        r = next((r for r, p, fcu, bcu in pads if on_side(fcu, bcu, s) and hit(R, p)), None)
         if r:
             bad.append(("실크 패드 덮음", "'%s': %s 패드와 닿거나 겹침, 패드 밖이어야 납땜을 방해하지 않음" % (name, r)))
-        r = next((r for r, c in B.items() if (r in back) == (lid == pcbnew.B_SilkS) and hit(R, c)), None)
+        r = next((r for r, c in B.items() if (r in back) == s and hit(R, c)), None)
         if r:
             bad.append(("실크 몸체 밑", "'%s': %s 몸체 밑, 몸체 밖이어야 부품에 가려지지 않음" % (name, r)))
     return bad
@@ -241,10 +240,15 @@ def silk(b, size, roles, keep=frozenset()):
     roles = {r: n for r, n in roles.items() if r not in keep}  # 유지할 참조 문자는 역할 글자도 건드리지 않음
     names = {"%s %s" % (r, ref) for ref, r in roles.items()}
     old = {t.GetText(): t for t in silk_texts(b) if t.GetText() in names}  # 이전 실행에서 만든 역할 글자는 다시 씀
-    placed = [box(t.GetBoundingBox()) for t in silk_texts(b) if t.GetText() not in names]
-    placed += [box(f.Reference().GetBoundingBox()) for f in fps if f.GetReference() in keep and f.Reference().IsVisible()]  # 유지할 글자는 장애물
-    obst = ([grow(box(p.GetBoundingBox()), K["silk_pad_gap_mm"]) for f in fps for p in f.Pads()]
-            + [grow(o, K["silk_body_gap_mm"]) for o in O.values()] + [grow(A, K["silk_art_gap_mm"]) for _, A in silk_art(fps)])
+    # 장애물과 이미 놓인 글자는 면별로 나눔(키 True = 뒷면). 반대 면의 글자, 부품, SMD 패드는 가리지 않음
+    back = {f.GetReference() for f in fps if f.IsFlipped()}
+    placed = {s: [box(t.GetBoundingBox()) for t in silk_texts(b) if t.GetText() not in names and (t.GetLayer() == pcbnew.B_SilkS) == s] for s in (False, True)}
+    for f in fps:  # 유지할 글자는 장애물
+        if f.GetReference() in keep and f.Reference().IsVisible():
+            placed[f.Reference().GetLayer() == pcbnew.B_SilkS].append(box(f.Reference().GetBoundingBox()))
+    obst = {s: [grow(box(p.GetBoundingBox()), K["silk_pad_gap_mm"]) for f in fps for p in f.Pads() if p.IsOnLayer(pcbnew.B_Cu if s else pcbnew.F_Cu)]
+           + [grow(o, K["silk_body_gap_mm"]) for r, o in O.items() if (r in back) == s]
+           + [grow(A, K["silk_art_gap_mm"]) for r, A in silk_art(fps) if (r in back) == s] for s in (False, True)}
     fail = []
     for f in sorted([f for f in fps if not is_hole(f)], key=lambda f: (O[f.GetReference()][2] - O[f.GetReference()][0]) * (O[f.GetReference()][3] - O[f.GetReference()][1])):
         ref, c = f.GetReference(), O[f.GetReference()]
@@ -276,9 +280,9 @@ def silk(b, size, roles, keep=frozenset()):
                 cands += ring(c, w, h, g)
             for x, y in cands:
                 R = (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
-                if not inside(R, e) or any(hit(R, o) for o in obst) or any(hit(R, grow(p, K["silk_text_gap_mm"])) for p in placed):
+                if not inside(R, e) or any(hit(R, o) for o in obst[f.IsFlipped()]) or any(hit(R, grow(p, K["silk_text_gap_mm"])) for p in placed[f.IsFlipped()]):
                     continue
-                if any(dist(O[o], x, y) <= dist(c, x, y) for o in O if o != ref):
+                if any(dist(O[o], x, y) <= dist(c, x, y) for o in O if o != ref and (o in back) == f.IsFlipped()):
                     continue
                 ok = (x, y, R)
                 break
@@ -286,7 +290,7 @@ def silk(b, size, roles, keep=frozenset()):
                 break
         if ok:
             item.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(ok[0]), pcbnew.FromMM(ok[1])))
-            placed.append(ok[2])
+            placed[f.IsFlipped()].append(ok[2])
         else:
             if item is not r:
                 b.Delete(item)
