@@ -151,6 +151,20 @@ def check(b):
             d = dist(box(p.GetBoundingBox()), x, y)
             if d > K["decap_max_mm"]:
                 bad.append(("배치 디커플링", "%s(%s): %s 전원 핀(%s)에서 %.1fmm, %.1fmm 안이어야 전원 잡음을 막음" % (f.GetReference(), f.GetValue(), p.GetParentFootprint().GetReference(), p.GetNumber(), d, K["decap_max_mm"])))
+    # 레귤레이터: 패드 6개 이하 U 중 GND 와 전원 넷 둘 이상에 걸린 것, 전원 넷마다 값과 상관없이 가장 가까운 커패시터
+    caps = [(c, q) for c in fps if c.GetReference().startswith("C") and len(c.Pads()) == 2 and any("GND" in q.GetNetname().upper() for q in c.Pads()) for q in c.Pads()]
+    for f in fps:
+        if not re.match(r"^U\d", f.GetReference()) or len({p.GetNumber() for p in f.Pads()}) > 6:
+            continue
+        nets = {p.GetNetname() for p in f.Pads()}
+        if not any("GND" in n.upper() for n in nets):
+            continue
+        pnets = sorted(n for n in nets if power.match(n.lstrip("/").upper()))
+        for n in pnets if len(pnets) > 1 else ():
+            pins = [box(p.GetBoundingBox()) for p in f.Pads() if p.GetNetname() == n]
+            near = [(min(dist(r, mm(q.GetPosition().x), mm(q.GetPosition().y)) for r in pins), c.GetReference()) for c, q in caps if q.GetNetname() == n]
+            if near and min(near)[0] > K["reg_cap_max_mm"]:
+                bad.append(("배치 레귤레이터", "%s(%s): %s 핀에서 가장 가까운 커패시터 %s 가 %.1fmm, %.1fmm 안이어야 레귤레이터가 발진하지 않고 전압이 흔들리지 않음" % (f.GetReference(), f.GetValue(), n.lstrip("/"), min(near)[1], min(near)[0], K["reg_cap_max_mm"])))
     for h in [f for f in fps if is_hole(f)]:
         hx, hy = mm(h.GetPosition().x), mm(h.GetPosition().y)
         for f in fps:

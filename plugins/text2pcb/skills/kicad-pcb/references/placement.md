@@ -5,6 +5,7 @@ On a new board, the first placement always comes from `scripts/place.py` (`new-b
 Numeric thresholds are in `scripts/design-defaults.json`, overridden per top-level key by `design-rules.json` in the board folder. The numbers below are one representative value of the defaults. `layout.py check` attaches a reason sentence to every violation.
 What `layout.py check` measures (key names in `design-defaults.json`; no need to read the script):
 - Decoupling: a 2-pad `C*` of at most `decap_c_max_f` (1.1µF, so a 10µF bulk is not checked) with one pad on a power net (`power_net` regex) and the other on GND. Distance = from that power pad's center to the nearest edge of the closest `U*` pad on the same net, limit `decap_max_mm`.
+- Regulator: a `U*` with at most 6 pads, a GND pad and pads on two or more power nets (input and output). For each of those nets, the nearest 2-pad `C*` of any value on that net and GND must have its pad within `reg_cap_max_mm` (10mm) of the regulator pin. A far input or output capacitor lets an LDO oscillate.
 - Edge parts (`edge_parts` regex: J, SW, BT, CN, USB): courtyard to the nearest board edge at most `edge_gap_mm`. All `SW*` on the same edge.
 - Mounting holes: hole center to every other part's courtyard at least `hole_keep_mm`. Rotation a multiple of 90°. Body+pad area / board area at most `fill_max`.
 
