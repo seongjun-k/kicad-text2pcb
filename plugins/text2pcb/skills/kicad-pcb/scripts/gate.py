@@ -140,7 +140,8 @@ def check_conn(pro, drc_unconn):
 
 
 # 11. kce pcb score: 몸체 겹침과 외곽 밖 부품은 위반, 연결선 총 길이(hpwl)는 기록만
-def check_score(pro, nfp):
+#     back = 뒷면 부품 참조 집합. kce 는 면을 구분하지 않으므로 앞면 부품과 뒷면 부품이 위아래로 겹친 쌍은 뺌
+def check_score(pro, nfp, back=()):
     try:
         s = kce(pro, "pcb", "score")
     except RuntimeError as e:
@@ -150,8 +151,11 @@ def check_score(pro, nfp):
         return res("겹침", SKIP, reason=why), res("외곽 밖", SKIP, reason=why), None
     ov, out = s["courtyard_overlaps"], s["outside_outline"]
     fb = len(s.get("courtyard_fallback_refs", []))
-    a = judge("겹침", nfp, nfp, ov["count"], "몸체 폴백 %d" % fb if fb else "",
-              ["%s-%s 면적 %.1f" % (p["a"], p["b"], p["area"]) for p in ov["pairs"]])
+    pairs = [p for p in ov["pairs"] if (p["a"] in back) == (p["b"] in back)]
+    gone = len(ov["pairs"]) - len(pairs)
+    note = ", ".join(x for x in ("몸체 폴백 %d" % fb if fb else "", "앞뒷면 쌍 %d개 제외" % gone if gone else "") if x)
+    a = judge("겹침", nfp, nfp, ov["count"] - gone, note,
+              ["%s-%s 면적 %.1f" % (p["a"], p["b"], p["area"]) for p in pairs])
     b = judge("외곽 밖", nfp, nfp, out["count"], "", [f["reference"] for f in out["footprints"]])
     return a, b, s["hpwl"]["total"]
 
@@ -209,7 +213,7 @@ def check_geom(g, why):
         out.append(judge("차동쌍 길이차", len(ps), len(done), len(over), note, items))
         zd = [p for p in done if p["z_measured"]]
         zbad = [p for p in zd if p["z_frac"] < Z_FRAC_MIN]
-        note = " / ".join("%s 전부 패드 2mm 안이라 짧아서 통과로 셈" % p["pair"] if p.get("z_short") else
+        note = " / ".join("%s 패드 사이 %.1fmm 로 짧아서 통과로 셈" % (p["pair"], max(p["lenP"], p["lenN"])) if p.get("z_short") else
                           "%s %.0f~%.0fΩ, 목표 %.0f±%.0f%% 안 %.0f%%" % (p["pair"], p["z_min"], p["z_max"], p["z_target"], 100 * p["z_tol"], 100 * p["z_frac"]) for p in zd)
         if any(p.get("z_stack_assumed") for p in zd):
             note += " (적층 정보 없어 2층 기본 1.6mm FR4 εr 4.5 로 가정)"
@@ -301,7 +305,7 @@ def run_all(pro):
     checks += [d, u]
     if KCE:
         checks.append(check_conn(pro, unconn))
-        ov, out, values["hpwl_total_mm"] = check_score(pro, nfp)
+        ov, out, values["hpwl_total_mm"] = check_score(pro, nfp, set(g.get("back", ())) if g else ())
         if g is not None and out["status"] == FAIL:  # kce 는 코트야드·금지영역까지 부품 크기로 봄. 몸체+패드가 안에 있으면 위반 아님
             real = [r for r in out["items"] if r in g["outside"]]
             out = judge("외곽 밖", nfp, nfp, len(real), "코트야드만 나간 %d개 제외" % (len(out["items"]) - len(real)), real)
@@ -381,6 +385,12 @@ def selftest():
     assert "적용 규칙 팩: 4layer" in render("x", [], [], "통과", ["4layer"])
     assert render("x", [res("c", FAIL, items=["i"] * 3)] * 20, [], "실패")[-1] == REPORT_LANG
     assert render("x", [], [], "통과")[1] == REPORT_LANG
+    global kce
+    k0, kce = kce, lambda *a: {"outline": {"closed": True}, "hpwl": {"total": 1.0}, "outside_outline": {"count": 0, "footprints": []},
+                              "courtyard_overlaps": {"count": 2, "pairs": [{"a": "U1", "b": "C3", "area": 1.0}, {"a": "C3", "b": "C4", "area": 0.5}]}}
+    ov = check_score(None, 5, {"C3", "C4"})[0]  # U1 앞면, C3 과 C4 뒷면: 앞뒷면 쌍은 빠지고 같은 면 쌍만 남음
+    kce = k0
+    assert ov["violations"] == 1 and ov["items"] == ["C3-C4 면적 0.5"] and "앞뒷면 쌍 1개 제외" in ov["reason"], ov
     assert any(l.startswith("보드별 기준 변경") and "decap_max_mm 2.0→3.0" in l for l in render("x", [], [], "통과", (), ["decap_max_mm 2.0→3.0"]))
     with tempfile.TemporaryDirectory() as d:
         pro = Path(d) / "b.kicad_pro"

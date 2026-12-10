@@ -8,8 +8,10 @@
 #            한도는 design-defaults.json 의 diffpair_skew_mm (보드 폴더 design-rules.json 으로 덮어씀)
 #            임피던스: P 선을 0.2mm 마다 짚어 그 자리의 선폭·N 선까지 간격으로 Zdiff 를 계산(impedance.py 와 같은 식),
 #            목표(diffpair_z_ohm) ± 허용(diffpair_z_tol) 안인 길이 비율 z_frac. 패드에서 2mm 안(팬아웃)은 제외.
+#            패드-패드 경로가 Z_SHORT_MM 이하인 쌍은 재지 않고 통과(z_short)
 #            외층(F.Cu·B.Cu) 마이크로스트립만 계산하고, 스택업은 보드 파일의 stackup 절에서 읽음
 #   pad_numbers  풋프린트별 패드 번호 목록 (번호 없는 패드 제외, 핀-패드 번호 검사용)
+#   back     뒷면에 놓인 부품 참조 목록 (gate.py 겹침 검사에서 앞뒷면 쌍을 빼는 데 씀)
 # 종료 코드: 0 실행함(위반 여부는 JSON 으로 판단) / 2 실행 못 함
 import sys, os, re, math, json, heapq, collections
 
@@ -104,6 +106,7 @@ def pad_nodes(fp, name, nodes):  # 부품의 그 넷 패드마다 (패드 노드
     return out
 
 
+Z_SHORT_MM = 5.0  # [mm] 패드-패드 경로가 이 길이 이하인 차동쌍은 임피던스 검사 통과로 셈
 STACK2_DEFAULT = (1.51, 0.035, 4.5)  # stackup 절 없는 2층 보드의 (h, t [mm], er): JLC 1.6mm FR4 1oz 기본 (90Ω 차동 ≈ 폭 0.37 간격 0.11)
 
 
@@ -200,7 +203,8 @@ def measure_pair(b, base, np_, nn, limit, stack, zt, ztol):
     seg = lambda name: [(b.GetLayerName(t.GetLayer()), mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y), mm(t.GetWidth()))
                         for t in b.GetTracks() if t.GetNetname() == name and t.Type() != pcbnew.PCB_VIA_T]
     pc = [(mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in b.GetPads() if p.GetNetname() in (np_, nn)]
-    z = z_profile(seg(np_), seg(nn), pc, stack, zt, ztol)
+    # Z_SHORT_MM 이하 구간은 임피던스가 어긋나도 반사가 무시할 수준이라 통과로 셈 (USB HS 상승 500ps 기준 임계 길이 약 12mm)
+    z = (1.0, None, None) if max(lp, ln) <= Z_SHORT_MM else z_profile(seg(np_), seg(nn), pc, stack, zt, ztol)
     zinfo = dict(z_measured=False, z_reason="외층 스택업 없음" if not stack else "잴 구간 없음") if z is None else dict(
         z_measured=True, z_frac=round(z[0], 3), z_min=None, z_max=None, z_short=True) if z[1] is None else dict(
         z_measured=True, z_frac=round(z[0], 3), z_min=round(z[1], 1), z_max=round(z[2], 1))
@@ -250,7 +254,7 @@ def run(path):
     # 풋프린트별 패드 번호 (번호 없는 기구·NPTH 패드는 뺌). gate.py 의 핀-패드 번호 검사가 씀
     pads_by_ref = {f.GetReference(): sorted({p.GetNumber() for p in f.Pads() if p.GetNumber()}) for f in b.GetFootprints()}
     return dict(outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
-                pad_numbers=pads_by_ref)
+                pad_numbers=pads_by_ref, back=sorted(f.GetReference() for f in b.GetFootprints() if f.IsFlipped()))
 
 
 def selftest():
