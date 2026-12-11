@@ -171,6 +171,17 @@ def t_route():
         raise Fail("간격 검사를 통과하는 재배선 경로를 찾지 못함(층 %s)" % common)
     rc, out, err = kpy(SCRIPTS / "route.py", plan, "--board", pcb)
     check(rc == 0 and "%s: 미연결 0" % net in out, "재배선 종료 코드 %d, 출력에 '%s: 미연결 0' 없음: %s" % (rc, net, tail(out, err)))
+    # 6-3) area.py: 첫 패드 둘레 0.3mm 상자에 그 패드와 방금 그린 넷 트랙이 나옴
+    x, y = a["xy"]
+    rc, out, err = kpy(SCRIPTS / "area.py", pcb, "%s,%s,%s,%s" % (x - 0.3, y - 0.3, x + 0.3, y + 0.3))
+    want = "PAD %s.%s %s " % (*pads[0].rsplit(":", 1), net)
+    check(rc == 0 and want in out and "TRK %s " % net in out, "area.py 종료 코드 %d, '%s' 와 그 넷 TRK 줄 없음: %s" % (rc, want, tail(out, err)))
+    # 6-4) plan "rip" 으로 방금 그린 넷을 지우면 종료 코드 1, 그 넷 미연결 1 이상
+    rip = TMP / "rip.json"
+    rip.write_text(json.dumps({"routes": [], "rip": [{"net": net}]}), encoding="utf-8")
+    rc, out, err = kpy(SCRIPTS / "route.py", rip, "--board", pcb)
+    check(rc == 1 and re.search(r"%s: 미연결 [1-9]" % re.escape(net), out) and "부분 제거" in out,
+          "rip 종료 코드 %d, 출력에 '%s: 미연결 N(>0)' 없음: %s" % (rc, net, tail(out, err)))
     # 6-2) 다른 넷 패드 위로 가는 plan: 종료 코드 1, 보드 파일 그대로
     base = project().with_suffix(".kicad_pcb")
     before = sha(base)

@@ -123,7 +123,7 @@ Manufacturing: JLCPCB assembly, 0603, Basic parts first
 | `stackup.py` | Write the stackup (thickness, permittivity) into a 4-layer board file |
 | `order.py`, `bom_xlsx.py`, `pins.py` | JLCPCB order folder (Gerber zip, BOM, CPL), Excel BOM and quote, pin map for firmware |
 | `doctor.py`, `kpaths.py` | Setup check, KiCad path lookup |
-| `drc.py`, `pads.py`, `render.py`, `kp.py` | DRC summary, pad coordinates, 2D/3D render, open-board editing helpers |
+| `drc.py`, `pads.py`, `area.py`, `render.py`, `kp.py` | DRC summary, pad coordinates, copper in a box, 2D/3D render, open-board editing helpers |
 
 ### Parts DB
 

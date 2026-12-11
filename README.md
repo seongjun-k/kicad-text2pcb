@@ -123,7 +123,7 @@ Codex는 `new-board 스킬로 ESP32-C3 온습도 로거 만들어줘`처럼 요�
 | `stackup.py` | 4층 보드 파일에 스택업(두께·유전율) 써넣기 |
 | `order.py`, `bom_xlsx.py`, `pins.py` | JLCPCB 주문 폴더(거버 zip·BOM·CPL), 엑셀 BOM·견적, 펌웨어용 핀 맵 |
 | `doctor.py`, `kpaths.py` | 설치 점검, KiCad 경로 탐색 |
-| `drc.py`, `pads.py`, `render.py`, `kp.py` | DRC 요약, 패드 좌표, 2D/3D 렌더, 열린 보드 편집 묶음 |
+| `drc.py`, `pads.py`, `area.py`, `render.py`, `kp.py` | DRC 요약, 패드 좌표, 상자 안 구리 목록, 2D/3D 렌더, 열린 보드 편집 묶음 |
 
 ### 부품 DB
 
