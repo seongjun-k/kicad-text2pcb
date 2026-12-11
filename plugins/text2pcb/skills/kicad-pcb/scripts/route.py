@@ -5,7 +5,8 @@
 #   plan.json = {"routes":[{"net":"VBAT","layer":"F.Cu","width":0.25,"pts":[[x,y],...]}...],
 #                "vias":[{"net":"GND","x":..,"y":..,"d":0.6,"drill":0.3}...],
 #                "widths":{"VBAT":0.5,"/SDA|/SCL":0.2},   # 선택. 넷 이름 또는 정규식(전체 일치) → 폭 [mm]
-#                "pad_vertices":[[x,y],...]}   # 패드 구리 안에 묻힌 꼭짓점은 꺾임 검사 제외 (--board 면 패드 안인지 확인)
+#                "pad_vertices":[[x,y],...],   # 패드 구리 안에 묻힌 꼭짓점은 꺾임 검사 제외 (--board 면 패드 안인지 확인)
+#                "rip":[{"net":"/GP20","box":[x0,y0,x1,y1],"layer":"B.Cu"}...]}  # 선택, 닫힌 파일만. 생성 전에 그 넷의 트랙(양 끝이 box 안)과 비아(중심이 box 안)를 지움. box, layer 생략 가능
 #   폭 우선순위: route 항목 width → widths → 그 넷의 넷클래스 폭 (닫힌 파일). 열린 보드(IPC)는 항목 width 필수
 #   --check        검사만 (생성 안 함). --board 없이는 각도만, --board 와 같이 주면 간격까지 검사
 #   --replace-nets plan 에 나온 넷의 기존 트랙·비아를 지우고 새로 (재배선)
@@ -80,6 +81,14 @@ def desc(it):
     return "비아 %s @%s" % (it[1], it[3])
 
 
+def in_box(box, *pts):
+    # 1-5. 점이 모두 상자 [x0,y0,x1,y1] 안(경계 포함)인지 보는 함수 (box 없으면 참)
+    if not box:
+        return True
+    x0, y0, x1, y1 = min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])
+    return all(x0 <= x <= x1 and y0 <= y <= y1 for x, y in pts)
+
+
 # 2. 각도·꺾임 검사
 def angle_check(plan):
     # 2-1. 세그먼트 각도(45° 배수)와 꺾임(45° 이하)을 검사해 위반 문장 목록을 돌려주는 함수
@@ -124,6 +133,8 @@ def selftest():
     assert pick_width("VBAT", w) == 0.5 and pick_width("/SCL", w) == 0.2
     assert pick_width("Net-(U1A-K)", w) == 0.3 and pick_width("GND", w) is None
     assert pick_width("/SDAX", w) is None                                      # 전체 일치만
+    assert in_box([2, 2, 0, 0], (0, 0), (1, 2)) and not in_box([0, 0, 2, 2], (1, 1), (3, 1))  # 경계 포함, 한 끝이라도 밖이면 제외
+    assert in_box(None, (99, 99))                                              # box 없으면 넷 전체
     clr = lambda n: 0.2
     s = lambda net, y, w=0.25: ("seg", net, "F.Cu", (0, y), (10, y), w)
     assert len(plan_gaps([s("A", 0), s("B", 0.4)], clr)) == 1                  # 간격 0.15 < 0.2
@@ -179,6 +190,24 @@ def run_board(plan, path, check_only, replace):
         for t in old:
             b.Remove(t)
         print("기존 제거", len(old))
+    kill = {}  # plan "rip": 넷마다 트랙(양 끝이 box 안, layer 주면 그 층만)과 비아(중심이 box 안)를 지움. box 없으면 넷 전체
+    xy = lambda p: (pcbnew.ToMM(p.x), pcbnew.ToMM(p.y))
+    for r in plan.get("rip", []):
+        net(r["net"])
+        lid = layer(r["layer"]) if r.get("layer") else None
+        for t in b.GetTracks():
+            if t.GetNetname() != r["net"]:
+                continue
+            if t.Type() == pcbnew.PCB_VIA_T:
+                hit = in_box(r.get("box"), xy(t.GetPosition()))
+            else:
+                hit = lid in (None, t.GetLayer()) and in_box(r.get("box"), xy(t.GetStart()), xy(t.GetEnd()))
+            if hit:
+                kill[t.m_Uuid.AsString()] = t
+    for t in kill.values():
+        b.Remove(t)
+    if plan.get("rip"):
+        print("부분 제거", len(kill))
 
     # 4-3. 폭 결정과 계획 항목 목록
     def clr_of(n):  # 넷 간격 [mm] (보드 최소 간격과 넷클래스 간격 중 큰 값)
@@ -261,7 +290,7 @@ def run_board(plan, path, check_only, replace):
     for p in b.GetPads():
         pads.setdefault(p.GetNetname(), []).append(p)
     unconn = 0
-    for name in sorted(names):
+    for name in sorted(names | {r["net"] for r in plan.get("rip", [])}):
         rest = {p.m_Uuid.AsString(): p for p in pads.get(name, [])}
         clusters = 0
         while rest:
@@ -302,6 +331,8 @@ def run_ipc(plan, replace):
     for n in names:
         if n not in nets:
             die("넷 없음: %s (보드의 넷 이름은 /SDA 처럼 / 가 붙을 수 있음)" % n)
+    if plan.get("rip"):
+        die("rip 은 닫힌 파일(--board)만 지원")
     print("간격 검사 없음(열린 보드 방식)")
     if replace:
         old = [t for t in b.get_tracks() if t.net.name in names] + [v for v in b.get_vias() if v.net.name in names]
