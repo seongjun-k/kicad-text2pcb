@@ -6,7 +6,7 @@
 #                "vias":[{"net":"GND","x":..,"y":..,"d":0.6,"drill":0.3}...],
 #                "widths":{"VBAT":0.5,"/SDA|/SCL":0.2},   # 선택. 넷 이름 또는 정규식(전체 일치) → 폭 [mm]
 #                "pad_vertices":[[x,y],...],   # 패드 구리 안에 묻힌 꼭짓점은 꺾임 검사 제외 (--board 면 패드 안인지 확인)
-#                "rip":[{"net":"/GP20","box":[x0,y0,x1,y1],"layer":"B.Cu"}...]}  # 선택, 닫힌 파일만. 생성 전에 그 넷의 트랙(양 끝이 box 안)과 비아(중심이 box 안)를 지움. box, layer 생략 가능
+#                "rip":[{"net":"/GP20","box":[x0,y0,x1,y1],"layer":"B.Cu"}...]}  # 선택, 닫힌 파일만. 생성 전에 그 넷의 트랙(양 끝이 box 안)과 비아(중심이 box 안)를 지움. box, layer 생략 가능, layer 를 주면 그 층 트랙만(비아 유지)
 #   폭 우선순위: route 항목 width → widths → 그 넷의 넷클래스 폭 (닫힌 파일). 열린 보드(IPC)는 항목 width 필수
 #   --check        검사만 (생성 안 함). --board 없이는 각도만, --board 와 같이 주면 간격까지 검사
 #   --replace-nets plan 에 나온 넷의 기존 트랙·비아를 지우고 새로 (재배선)
@@ -190,7 +190,7 @@ def run_board(plan, path, check_only, replace):
         for t in old:
             b.Remove(t)
         print("기존 제거", len(old))
-    kill = {}  # plan "rip": 넷마다 트랙(양 끝이 box 안, layer 주면 그 층만)과 비아(중심이 box 안)를 지움. box 없으면 넷 전체
+    kill = {}  # plan "rip": 넷마다 트랙(양 끝이 box 안, layer 주면 그 층만)과 비아(중심이 box 안, layer 없을 때만)를 지움. box 없으면 넷 전체
     xy = lambda p: (pcbnew.ToMM(p.x), pcbnew.ToMM(p.y))
     for r in plan.get("rip", []):
         net(r["net"])
@@ -198,8 +198,8 @@ def run_board(plan, path, check_only, replace):
         for t in b.GetTracks():
             if t.GetNetname() != r["net"]:
                 continue
-            if t.Type() == pcbnew.PCB_VIA_T:
-                hit = in_box(r.get("box"), xy(t.GetPosition()))
+            if t.Type() == pcbnew.PCB_VIA_T:  # layer 를 주면 다른 층을 잇는 비아는 남김
+                hit = lid is None and in_box(r.get("box"), xy(t.GetPosition()))
             else:
                 hit = lid in (None, t.GetLayer()) and in_box(r.get("box"), xy(t.GetStart()), xy(t.GetEnd()))
             if hit:
