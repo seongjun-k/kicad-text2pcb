@@ -31,7 +31,8 @@
 #     양 끝은 끝점에서 곧게 나온 뒤 짧게 꺾어 격자에 잇고, 정확한 충돌 검사를 다시 통과한 경로만 채택. 못 찾으면 실패로 남김 (--no-maze 로 끔)
 #     끝점에서 0.1mm 도 곧게 못 나오는 패드(좁은 패드 열 사이가 간격에 막힘)는 격자 탐색도 못 함
 # 뜯어 다시 그리기: 못 만든 연결이 팬아웃만 있는 판에서는 그려지면, 그 경로와 부딪히는 먼저 그린 연결(2개 → 4개 → 6개 이하 순)을 지우고
-#   못 만든 연결을 먼저 그린 뒤 지운 연결을 다시 그림. 모두 다시 그려질 때만 채택하고, 아니면 되돌림 (실행 시간이 2~4배 늘 수 있음)
+#   못 만든 연결을 먼저 그린 뒤 지운 연결을 다시 그림. 모두 다시 그려질 때만 채택하고, 아니면 되돌림 (최대 40초 더 걸림)
+#   혼자 그린 경로는 보통 후보를 먼저 쓰고, 안 되면 다른 넷 경로가 지나는 칸에 비용을 더한 격자 탐색 경로로 다시 시도
 #   비아는 관통 비아만 씀. 블라인드·베리드 비아는 제조 비용이 커서 지원하지 않음 (관통 비아는 안쪽 면 존이 비켜 채워짐)
 #   모든 세그먼트는 45° 배수, 꺾임은 45° 이하(route.py 검사와 같은 규칙)
 # 비아 크기: 보드 설정의 사용자 비아 크기 첫 항목, 없으면 넷클래스 비아 (보드 최소 비아 크기·드릴보다 작으면 최소값)
@@ -40,7 +41,7 @@
 #   간격 = 보드 최소 간격과 넷클래스 간격 중 큰 값 (route.py 와 같음). 통과하는 첫 후보를 채택
 # 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
-import sys, os, json, math, re, heapq
+import sys, os, json, math, re, heapq, time
 from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show
 
 SPLITS = (0.5, 0.25, 0.75)   # 두 번 꺾임 경로에서 첫 직선이 차지하는 비율 후보
@@ -64,6 +65,8 @@ MAZE_VIA_STEP = 2            # 격자 탐색 비아 후보 위치 간격 (격자
 MAZE_SLACK = 0.02            # 격자 점유 판정에 더하는 여유 [mm] (격자 점 사이 세그먼트가 간격을 살짝 파고드는 것 방지)
 FAN_IN_PAD = 3.0             # 패드 짧은 변이 비아 지름의 이 배수 이상인 큰 패드(노출 패드, 탭)에만 패드 안 비아를 둠. 2.0 은 크리스털 패드 1.2mm 에도 0.5 비아가 들어감 (2026-12-10)
 RIPUP_CAPS = (2, 4, 6)       # 뜯어 다시 그리기 회차별 최대 연결 수 (2층 시험 보드 2개: 한도 6 한 번은 사례 3 보드가 나빠지고, 4 는 사례 2 보드에 부족했음, 2026-12-11)
+RIPUP_SECONDS = 40           # 뜯어 다시 그리기에 쓰는 시간 상한 [s] (에이전트 셸 기본 제한 2분 안에 끝나게. 사례 4 보드 첫 배선 39s, 2026-12-11)
+MAZE_SOFT = 1.0              # 뜯을 연결을 고를 때 다른 넷 경로가 지나는 칸에 더하는 비용 [mm 길이 환산] (칸 0.1mm 의 10배, 트랙 하나 가로지르기 ≈ 6mm 우회, 임의 값)
 
 
 # 1. 후보 경로 생성 (순수 파이썬, 단위 mm)
@@ -244,13 +247,14 @@ def turn_ok(d1, d2):
 
 
 def maze_route(a, la, b, lb, layers, cell_free, via_ok, stub, pitch=MAZE_PITCH, margin=MAZE_MARGIN, via_cost=MAZE_VIA_COST,
-               max_expand=MAZE_EXPAND, reach=MAZE_REACH, via_step=MAZE_VIA_STEP, hw=MAZE_HW):
+               max_expand=MAZE_EXPAND, reach=MAZE_REACH, via_step=MAZE_VIA_STEP, hw=MAZE_HW, cell_cost=None):
     # 1-10. 전역 격자(칸 (i, j) = (i*pitch, j*pitch) [mm]) 위 A* 로 a(층 집합 la) → b(층 집합 lb) 를 잇는 함수. via_route 와 같은 모양으로 돌려줌
     #       ([(층, 경로)...], [비아 위치...]) 또는 None. layers 는 경로에 쓸 수 있는 층, cell_free(층, i, j) 는 칸 중심에 선 트랙이 안 막히면 True
     #       via_ok(점) 는 비아를 둘 수 있으면 True (None 이면 층을 안 바꿈). stub(층, p, q) 는 p → q 를 정확히 검사한 단순 후보 경로 목록(짧은 순)
     #       상태 = (i, j, 층, 방향), 이동 = 같은 방향 한 칸 또는 ±45° 꺾어 한 칸 (한 꼭짓점에서 90° 이상 꺾지 않음)
     #       a 와 b 는 격자 밖이라 가까운 칸(reach 이내)과 stub 으로 이음. 꺾임은 stub 끝 방향과 격자 첫 이동 사이에서도 45° 이하로 맞춤
-    #       비용 = 길이 + 꺾임 MAZE_TURN + 층 바꿈 via_cost, 휴리스틱 = 8방향 거리. 비아는 via_step 칸 간격 위치에만 둠
+    #       비용 = 길이 + 꺾임 MAZE_TURN + 층 바꿈 via_cost (+ cell_cost(층, i, j) 가 있으면 들어가는 칸마다 그 값), 휴리스틱 = 8방향 거리
+    #       비아는 via_step 칸 간격 위치에만 둠
     s2 = math.sqrt(2)
     lidx = {l: k for k, l in enumerate(layers)}
     starts, ends = [lidx[l] for l in layers if l in la], {lidx[l] for l in lb if l in lidx}
@@ -315,7 +319,7 @@ def maze_route(a, la, b, lb, layers, cell_free, via_ok, stub, pitch=MAZE_PITCH, 
             if not (i0 <= ni <= i1 and j0 <= nj <= j1) or not cell_free(lay, ni, nj):
                 continue
             k2 = (ni, nj, li, nd)
-            g2 = g + pitch * (s2 if nd % 2 else 1) + (MAZE_TURN if d != 8 and nd != d else 0)
+            g2 = g + pitch * (s2 if nd % 2 else 1) + (MAZE_TURN if d != 8 and nd != d else 0) + (cell_cost(lay, ni, nj) if cell_cost else 0)
             if g2 < best.get(k2, math.inf) - EPS:
                 best[k2], par[k2] = g2, key
                 push(k2, g2)
@@ -509,26 +513,28 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
     vlayers = via and [l for l in via["layers"] if l not in avoid]
     pre_r, pre_v = (list(pre[0]), list(pre[1])) if pre else ([], [])
 
-    def one(c, placed, vias):
+    def one(c, placed, vias, soft=None):
         # 2-9-1. 연결 c 하나를 placed·vias 를 피해 그려 (경로 dict 목록, 비아 dict 목록, 격자 탐색 여부) 또는 실패 이유를 돌려주는 함수
+        #        soft 가 있으면 패턴 후보 없이 격자 탐색만, soft 항목(다른 넷)이 지나는 칸은 막지 않고 비용만 더함 (뜯을 연결을 적게 고르는 용도)
         net, w, pa, pb = c
         blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
         la, lb = pa[2] - avoid, pb[2] - avoid
         layers = layer_order(la, lb, force)
         d, drill = via["size"](net) if via else (0, 0)
         legs, vs, used = None, [], False
-        for lay in layers:
+        for lay in layers if soft is None else ():
             path = first_free(pa[1], pb[1], lambda p, q, lay=lay: blocked(lay, p, q))
             if path:
                 legs = [(lay, path)]
                 break
-        if legs is None and via and not force:
+        if legs is None and via and not force and soft is None:
             got = via_route(pa[1], la, pb[1], lb, vlayers, via_ok, blocked, drill + via["h2h"])
             if got:
                 legs, vs = got
         if legs is None and maze and la and lb:
             ml = vlayers if via and not force else layers
-            got = maze(net, w, pa[1], la, pb[1], lb, ml, via_ok if via and not force else None, blocked, placed)
+            got = maze(net, w, pa[1], la, pb[1], lb, ml, via_ok if via and not force else None, blocked, placed,
+                       **({} if soft is None else {"soft": soft}))
             if got and legs_ok(got[0], got[1], pa[1], pb[1], blocked, via_ok if via and not force else None,
                                drill + via["h2h"] if via else 0):
                 legs, vs = got
@@ -552,26 +558,32 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
         done[i] = got
         placed += plan_items(got[0], got[1])
         vias += got[1]
+    t_end = time.monotonic() + RIPUP_SECONDS
     for cap, i in [(cap, i) for cap in ripup for i in order if why.get(i) == "후보 모두 충돌"]:
         if i not in why:
             continue
-        alone = one(conns[i], plan_items(pre_r, pre_v), list(pre_v))
-        if isinstance(alone, str):
-            continue
-        mine = plan_items(alone[0], alone[1])
-        hits = [k for k, g in done.items() if any(plan_hit(it, plan_items(g[0], g[1]), clr_of) for it in mine)]
-        if not hits or len(hits) > cap:
-            continue
-        trial = {k: g for k, g in done.items() if k not in hits}
-        for k in [i] + hits:
-            rs, vs = flat(trial)
-            got = one(conns[k], plan_items(rs, vs), vs)
-            if isinstance(got, str):
+        if time.monotonic() > t_end:
+            break
+        # 혼자 그린 경로: 보통 후보(최단에 가까움) 먼저, 안 되면 다른 넷 경로를 비용으로 피한 격자 탐색 경로
+        for soft in (None, True) if maze else (None,):
+            alone = one(conns[i], plan_items(pre_r, pre_v), list(pre_v), soft and plan_items(*flat(done)))
+            if isinstance(alone, str):
+                continue
+            mine = plan_items(alone[0], alone[1])
+            hits = [k for k, g in done.items() if any(plan_hit(it, plan_items(g[0], g[1]), clr_of) for it in mine)]
+            if not hits or len(hits) > cap:
+                continue
+            trial = {k: g for k, g in done.items() if k not in hits}
+            for k in [i] + hits:
+                rs, vs = flat(trial)
+                got = one(conns[k], plan_items(rs, vs), vs)
+                if isinstance(got, str):
+                    break
+                trial[k] = got
+            else:
+                done = trial
+                del why[i]
                 break
-            trial[k] = got
-        else:
-            done = trial
-            del why[i]
     if stats is not None and maze:
         stats["maze"] = sum(g[2] for g in done.values())
     routes, vias = flat(done)
@@ -783,7 +795,7 @@ def selftest():
     assert all(ok45(c) and not any(full(l, p, q) for p, q in zip(c, c[1:])) for l, c in got[0])
     assert got[0][0][1][-1] == got[0][1][1][0] == got[1][0] and got[0][1][1][-1] == (10, 0)
     # route_all 연결: 격자 탐색 결과는 정확한 검사(blocked)를 다시 통과해야 채택. 검사에서 걸리면 실패로 남김
-    mz = lambda net, w, a, la, b, lb, ml, vok, blk, placed: maze_route(a, la, b, lb, ml, mfree, vok, mstub(lambda l, p, q: blk(l, p, q)), margin=10.0, hw=1.0)
+    mz = lambda net, w, a, la, b, lb, ml, vok, blk, placed, soft=None: maze_route(a, la, b, lb, ml, mfree, vok, mstub(lambda l, p, q: blk(l, p, q)), margin=10.0, hw=1.0)
     ra = ("A", 0.2, pad("U1.1", 0, 0), pad("U2.1", 10, 0))
     wb = lambda n, lay, w, p, q: wall_hit(lay, p, q)
     st = {}
@@ -791,7 +803,7 @@ def selftest():
     assert not fl and not vs and len(rs) == 1 and ok45(rs[0]["pts"]) and st == {"maze": 1}, (rs, fl, st)
     rs, vs, fl = route_all([ra], wb, lambda n: 0.15)
     assert fl and not rs, rs                                                              # --no-maze 와 같음
-    lie = lambda net, w, a, la, b, lb, ml, vok, blk, placed: ([("F.Cu", [a, b])], [])      # 벽을 지나는 엉터리 결과
+    lie = lambda net, w, a, la, b, lb, ml, vok, blk, placed, soft=None: ([("F.Cu", [a, b])], [])      # 벽을 지나는 엉터리 결과
     rs, vs, fl = route_all([ra], wb, lambda n: 0.15, maze=lie, stats={})
     assert fl and not rs, (rs, fl)
     # 뜯어 다시 그리기: 짧은 A 직선이 먼저 서면 양옆 벽 때문에 B 가 못 지나감. B 를 먼저 세우고 A 를 B 끝 너머로 돌리면 둘 다 됨
@@ -1059,7 +1071,7 @@ def run(argv):
     # 4-3-1. 격자 탐색용 점유 격자: (층, 폭, 넷 간격)마다 칸 중심에 그 폭 트랙이 서면 간격이 모자라는 다른 넷 집합을 칸별로 둠
     #        보드 기존 항목은 처음 쓸 때 한 번 찍고, 이번 plan 항목(placed)은 같은 목록이 늘어난 만큼만 덧찍음. 외곽선 판정은 층과 무관해 따로 둠
     pitch = MAZE_PITCH
-    occ, edge_memo = {}, {}
+    occ, edge_memo, soft_occ = {}, {}, {}
     mobst = []  # (넷, 좌, 위, 우, 아래 [mm], 항목, 직선 트랙이면 (시작, 끝, 폭))
     for n2, l, t, r, bt, e in obst:
         sg = (xy(e.GetStart()), xy(e.GetEnd()), to(e.GetWidth())) if e.Type() == pcbnew.PCB_TRACE_T else None
@@ -1117,9 +1129,17 @@ def run(argv):
                                 or any(pt_seg(p, e1, e2) < w / 2 + edge_clr + MAZE_SLACK for e1, e2 in edges))
         return edge_memo[k]
 
-    def maze_fn(net, w, a, la, b2, lb, layers, via_ok, blocked, placed):
+    def maze_fn(net, w, a, la, b2, lb, layers, via_ok, blocked, placed, soft=None):
         ck, wk, vd = clr_of(net), round(w, 4), round(via_size(net)[0], 4)
-        maps = {}
+        maps, smaps = {}, {}
+        for lay in layers if soft is not None else ():  # soft 항목 점유 격자 (보드 항목 없이)
+            m = soft_occ.setdefault((lay, wk, ck), {"base": {}, "cells": None, "done": 0, "src": None})
+            occ_sync(m, lay, wk, ck, soft)
+            smaps[lay] = m["cells"]
+
+        def soft_cost(lay, i, j):
+            s = smaps[lay].get((i, j))
+            return MAZE_SOFT if s and (len(s) > 1 or net not in s) else 0
         for lay in set(layers) | (set(cu_names) if via_ok else set()):
             for ww in ((wk,) if lay in layers else ()) + ((vd,) if via_ok else ()):
                 m = occ_map(lay, ww, ck)
@@ -1187,7 +1207,8 @@ def run(argv):
             return ok
         if not (any(rays(l, a) for l in layers if l in la) and any(rays(l, b2) for l in layers if l in lb)):
             return None                     # 한쪽 끝점에서 0.1mm 도 곧게 못 나오면(패드 열 사이가 간격에 막힘) 격자까지 닿을 길이 없음
-        return maze_route(a, la, b2, lb, layers, cell_free, vok if via_ok else None, stub, pitch)
+        return maze_route(a, la, b2, lb, layers, cell_free, vok if via_ok else None, stub, pitch,
+                          cell_cost=soft_cost if soft is not None else None)
 
     via = None if "--no-vias" in argv else {
         "layers": layer_order(cu_names, cu_names, None), "size": via_size, "h2h": h2h, "blocked": blocked_via}
