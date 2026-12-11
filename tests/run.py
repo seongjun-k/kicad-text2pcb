@@ -176,6 +176,8 @@ def t_route():
     rc, out, err = kpy(SCRIPTS / "area.py", pcb, "%s,%s,%s,%s" % (x - 0.3, y - 0.3, x + 0.3, y + 0.3))
     want = "PAD %s.%s %s " % (*pads[0].rsplit(":", 1), net)
     check(rc == 0 and want in out and "TRK %s " % net in out, "area.py 종료 코드 %d, '%s' 와 그 넷 TRK 줄 없음: %s" % (rc, want, tail(out, err)))
+    rc, out, err = kpy(SCRIPTS / "area.py", pcb, pads[0].rsplit(":", 1)[0])
+    check(rc == 0 and out.startswith("FP ") and want in out, "area.py 부품 모드 종료 코드 %d, FP 줄이나 '%s' 없음: %s" % (rc, want, tail(out, err)))
     # 6-4) plan "rip" 으로 방금 그린 넷을 지우면 종료 코드 1, 그 넷 미연결 1 이상
     rip = TMP / "rip.json"
     rip.write_text(json.dumps({"routes": [], "rip": [{"net": net}]}), encoding="utf-8")
