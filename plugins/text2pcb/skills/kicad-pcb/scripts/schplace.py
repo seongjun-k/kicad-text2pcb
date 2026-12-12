@@ -711,10 +711,15 @@ def selftest():
               nets=[dict(name="A", pins=["U1:2", "R1:1"]), dict(name="B", pins=["U1:6", "R2:1"])])
     res = plan(it, {"X:OPA": OPA, "Device:R": R}, K, "A4")
     assert res["fail"] and any("U1:6(유닛 2)" in t for t in res["todo"]) and "R1" in res["place"]
+    assert slash_nets(dict(nets=[dict(name="/JACK", pins=[]), dict(name="VIN", pins=[])])) == ["/JACK"]
     print("selftest 통과")
 
 
 # 7. 실행
+def slash_nets(intent):  # 앞에 / 가 붙은 넷 이름 목록. sch apply 가 / 를 {slash} 로 바꿔 넷이 /{slash}VIN 이 되고 PCB 까지 그 이름으로 감
+    return [n["name"] for n in intent.get("nets", []) if n["name"].startswith("/")]
+
+
 def die(msg):  # 실행 못 함: 종료 코드 2
     print(msg, file=sys.stderr)
     sys.exit(2)
@@ -771,6 +776,8 @@ def main(a):
         K = layout.load_cfg(os.path.dirname(os.path.abspath(path)))
     except (OSError, ValueError) as ex:
         die("실행 못 함: %s" % ex)
+    if slash_nets(intent):
+        die("실행 못 함: intent 넷 이름 앞의 / 를 빼야 함(/{slash}이름 이 됨): %s" % ", ".join(slash_nets(intent)))
     libs = sorted({c["lib_id"] for c in intent["components"]})
     try:
         with ThreadPoolExecutor(4) as ex:

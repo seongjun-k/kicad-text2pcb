@@ -24,7 +24,7 @@
 #   덮어쓰기 전 기존 회로도를 <이름>.kicad_sch.bak 으로 남긴다
 import sys, os, re, json, math, glob, shutil, subprocess, tempfile
 from concurrent.futures import ThreadPoolExecutor
-from schplace import CHAR, BODY, POWER_HALF, POWER_LEN, LABEL_CHAR, BORDER, PAPER, TITLE, hit
+from schplace import CHAR, BODY, POWER_HALF, POWER_LEN, LABEL_CHAR, BORDER, PAPER, TITLE, hit, slash_nets
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 STUB = 2.54  # [mm] 핀 끝 ~ 전원 심볼 사이 선 길이
@@ -307,6 +307,8 @@ def blank_schematic(dst, name):
 def main(proj, intent_path, style_path):
     intent = json.load(open(intent_path, encoding="utf-8"))
     style = json.load(open(style_path, encoding="utf-8"))
+    if slash_nets(intent):
+        sys.exit(print("실행 못 함: intent 넷 이름 앞의 / 를 빼야 함(/{slash}이름 이 됨): %s" % ", ".join(slash_nets(intent)), file=sys.stderr) or 2)
     pro = glob.glob(os.path.join(proj, "*.kicad_pro"))[0]
     name = os.path.splitext(os.path.basename(pro))[0]
     sch = os.path.join(proj, name + ".kicad_sch")
