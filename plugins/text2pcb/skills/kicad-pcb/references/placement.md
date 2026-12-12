@@ -10,6 +10,7 @@ What `layout.py check` measures (key names in `design-defaults.json`; no need to
 - Mounting holes: hole center to every other part's courtyard at least `hole_keep_mm`. Rotation a multiple of 90°. Body+pad area / board area at most `fill_max`.
 
 - Order: fixed points (outline, mounting holes, connectors, antenna) → divide blocks (power input / regulator / MCU / sensor / output) into rectangles and sketch them in design-spec → center part per block → surrounding parts. Signal flows one way, from input to output.
+- Standard form factors (Arduino Uno/Mega/Nano/Micro/Pro Mini, Raspberry Pi HAT/uHAT, BeagleBone cape, Nucleo-64, TI BoosterPack, EuroCard and others): read the outline, mounting holes and header footprints with their coordinates from the KiCad template board `template/<name>/<name>.kicad_pcb` (next to the `demos` folder that `python scripts/kpaths.py` prints) instead of working them out. The Arduino_Uno template has no ICSP header.
 - Plugged or pressed parts (connectors, pin headers, buttons, switches, battery terminals) go on the board edge. Connector opening flush with the edge (courtyard extending outside the board is normal); keep clear the front where the cable plug enters. Headers parallel to the edge.
 - Buttons grouped on one side in a row, leaving room to press and for labels. LEDs where visible (edge, or next to the connector they describe).
 - Sensors on the edge far from heat sources (regulator, MCU). Antenna at an edge corner, switching regulator and crystal on the opposite side.
