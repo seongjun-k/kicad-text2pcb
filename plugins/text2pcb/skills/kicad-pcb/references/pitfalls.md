@@ -13,6 +13,7 @@ Read before using kce write commands and when stuck.
 - kce `sch set-field REF Footprint name` does no library check. Use `sch set-footprint` for footprints. On first save the whole schematic file is re-sorted, so the diff is large.
 - Most kce write commands save without DRC (only `place`, `legalize` and `update` exit with code 3 without saving if a new DRC error appears). After writing, recheck with `check drc`.
 - If the folder has two or more `.kicad_pro`, kce requires `-p`.
+- kce `project rules custom-add -c` shorthand keeps only `min`/`max`/`opt` values: `-c "min_resolved_spokes 1"` writes `(constraint min_resolved_spokes)` with the number dropped. For a constraint that takes a bare number, pass the full form `-c "(constraint min_resolved_spokes 1)"` (kce 0.2.0, checked on a demo copy).
 - Autorouting: kce `pcb autoroute` completed the connections on the demo board but not at exact 45° (24 of 31 segments). The default is hand routing + route.py. kce `pcb route` and `pcb diffpair route` report success without avoiding obstacles, so DRC right after is mandatory.
 - In Git Bash, a net name starting with `/` (`/VPACK`) passed as an argument is converted to a path. Prefix with `MSYS_NO_PATHCONV=1`.
 
@@ -25,6 +26,7 @@ Read before using kce write commands and when stuck.
 
 ## DRC·naming
 - KiCad DRC does not flag a via of the same net placed inside a pad. Keep vias out of SMD pads; nothing reports it.
+- Through-hole GND pads under GND zones on both layers give DRC `starved_thermal` when traces leave room for only 1 of the 2 thermal spokes a zone needs (both ATmega328P showcase runs, 6 to 29 hits). Move the trace off the pad, or add a GND via within about 2 mm (try spots with `route.py --check` first). If that is not possible, allow 1 spoke for GND with `kce -p $P project rules custom-add gnd-1-spoke -c "(constraint min_resolved_spokes 1)" --condition "A.NetName == 'GND'"` and say so in the report.
 - KiCad (and `gate.py`) treat two nets as a differential pair only when their names end in P/N or +/- with a matching mate (`USB_DP`/`USB_DN`, `D+`/`D-`). Name pair nets this way in intent.json, or length/impedance checks skip them.
 
 ## Schematic
