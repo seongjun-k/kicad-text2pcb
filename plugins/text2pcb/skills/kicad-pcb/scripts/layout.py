@@ -367,10 +367,11 @@ def selftest():
     assert out[0] == "위반 %d" % (SHOW + 3) and out[1] == "[가] %d건" % (SHOW + 2) and out[1 + SHOW] == "  항목%d" % (SHOW - 1)
     assert out[SHOW + 2] == "  외 2건" and out[-2:] == ["[나] 1건", "  하나"], out
     # 6) 외곽 다각형: 오른쪽 위 모서리를 깎은 보드(우노처럼), 깎인 자리 글자는 bbox 안이어도 밖
-    ps = pcbnew.SHAPE_POLY_SET(); ps.NewOutline()
-    for x, y in [(0, 0), (60, 0), (66, 6), (66, 50), (0, 50)]:
-        ps.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
-    assert on_board(ps, (10, 10, 20, 12), 0.3) and not on_board(ps, (62, 1, 65, 3), 0.3) and not on_board(ps, (10, 49, 20, 49.9), 0.3)
+    if pcbnew:  # 일반 python 에서는 pcbnew 가 없어 건너뜀
+        ps = pcbnew.SHAPE_POLY_SET(); ps.NewOutline()
+        for x, y in [(0, 0), (60, 0), (66, 6), (66, 50), (0, 50)]:
+            ps.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
+        assert on_board(ps, (10, 10, 20, 12), 0.3) and not on_board(ps, (62, 1, 65, 3), 0.3) and not on_board(ps, (10, 49, 20, 49.9), 0.3)
     assert on_board(None, (99, 99, 100, 100), 0.3)
     print("selftest 통과")
 
