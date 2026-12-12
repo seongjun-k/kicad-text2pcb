@@ -33,7 +33,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 - For an IC with a single manufacturer, write one substitute part (or "none found") in the part card.
 
 ## 3. Schematic review (after `sch apply` matches, before the PCB)
-- Rail list: source, regulator, max load, loss P = (Vin − Vout) × I. SOT-23 LDO up to about 0.3W, SOT-223 about 1W.
+- Rail list: source, regulator, max load, loss P = (Vin − Vout) × I. SOT-23 LDO up to about 0.3W, SOT-223 about 1W. For a Wi-Fi/BLE module the max load is the supply current its datasheet asks for, not the average (ESP32-S3-MINI-1: at least 0.5A, Table 6-2), so 5V to 3.3V loses about 0.85W: pick a SOT-223 LDO or a buck already at part selection (two ESP32 showcase runs picked a SOT-23-5 LDO; one failed the thermal review and had to swap it after routing).
 - For a regulator set by a divider, compute Vout = Vref × (1 + R1/R2) with the datasheet Vref and match it to the rail name.
 - Places that differ from the section 1 defaults, floating CMOS inputs, 5V signals going to 3.3V-only inputs.
 - Whether the programming path (USB/UART/SWD) is actually connected.
