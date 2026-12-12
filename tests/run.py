@@ -266,6 +266,15 @@ def t_render():
     ink = im and sum(1 for c in im.getdata() if c != (255, 255, 255)) / (im.width * im.height)
     check(im and abs(im.width - 160) <= 1 and abs(im.height - 160) <= 1 and ink > 0.1,
           "--box 종료 코드 %d, 크기 %s, 구리 비율 %s: %s" % (rc, im and im.size, ink, tail(out, err)))
+    # 회로도: 종이 전체 그림, --box 는 회로도 좌표라 첫 기호 둘레 20mm 상자에 선(흰색 아닌 픽셀)이 있음
+    sch = project().with_suffix(".kicad_sch")
+    rc, out, err = sh([sys.executable, SCRIPTS / "render.py", sch, png])
+    check(rc == 0 and Image.open(png).width > 1500, "회로도 종료 코드 %d: %s" % (rc, tail(out, err)))
+    x, y = map(float, re.search(r'\(lib_id "[^"]+"\)\s*\(at ([-\d.]+) ([-\d.]+)', sch.read_text(encoding="utf-8")).groups())
+    rc, out, err = sh([sys.executable, SCRIPTS / "render.py", sch, png, "--box", "%s,%s,%s,%s" % (x - 10, y - 10, x + 10, y + 10)])
+    im = Image.open(png).convert("RGB") if rc == 0 else None
+    ink = im and sum(1 for c in im.getdata() if max(c) < 200) / (im.width * im.height)
+    check(im and abs(im.width - 1600) <= 2 and ink > 0.005, "회로도 --box 종료 코드 %d, 크기 %s, 선 비율 %s: %s" % (rc, im and im.size, ink, tail(out, err)))
 
 
 K, KCE = ("kicad",), ("kicad", "kce")

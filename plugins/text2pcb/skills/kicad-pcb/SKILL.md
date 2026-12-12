@@ -47,7 +47,7 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | Electrical/manufacturing review | `scripts/review.py <board folder>` |
 | Pad coordinates | board open in KiCad: `scripts/pads.py REF...` (plain `python`, IPC); board file (new-board flow): `"$KPY" scripts/area.py board REF...` (one line per pad) or `kce --json -p $P pcb footprint REF` (never estimate) |
 | Copper in a box (closed board) | `"$KPY" scripts/area.py board x0,y0,x1,y1` |
-| Viewing | `scripts/render.py board out.png [--box x0,y0,x1,y1]` (plain `python`, not `$KPY`: it needs pypdfium2; `--box` zooms into an area), schematic with `kicad-cli sch export pdf` |
+| Viewing | `scripts/render.py board out.png [--box x0,y0,x1,y1]` (plain `python`, not `$KPY`: it needs pypdfium2; `--box` zooms into an area), schematic the same way with the `.kicad_sch` |
 | Schematic coordinate draft (fills intent `at`/`angle`) | `scripts/schplace.py intent.json` |
 | Schematic cleanup drawing | `scripts/schstyle.py $P intent.json sch-style.json` |
 | Parts, datasheets, stock, cards | `scripts/parts.py` |
