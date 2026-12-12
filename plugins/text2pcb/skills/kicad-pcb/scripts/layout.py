@@ -106,6 +106,21 @@ def silk_art(fps):  # 부품에 그려진 실크 선·1번 핀 표시 (글자 �
     return [(f.GetReference(), box(g.GetBoundingBox())) for f in fps for g in f.GraphicalItems() if g.GetLayer() in SILK and g.GetClass() == "PCB_SHAPE"]
 
 
+def board_poly(b):  # 보드 외곽 다각형(SHAPE_POLY_SET), 못 만들면 None
+    ps = pcbnew.SHAPE_POLY_SET()
+    return ps if b.GetBoardPolygonOutlines(ps, False) else None
+
+
+def on_board(ps, R, m):
+    """사각형 R [mm] 을 m 만큼 키운 네 꼭짓점이 모두 외곽 다각형 ps 안인지 보는 함수.
+    외곽 사각형(bbox)만 보면 우노처럼 모서리가 비스듬한 보드에서 잘리는 글자를 놓침. ps 가 None 이면 참"""
+    if ps is None:
+        return True
+    g = grow(R, m)
+    tol = pcbnew.FromMM(0.1)  # 외곽선 폭 절반까지 안으로 침(bbox 는 선 폭을 포함해 사각형 보드에서 예전 검사와 같게)
+    return all(ps.Contains(pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y)), -1, tol) for x in (g[0], g[2]) for y in (g[1], g[3]))
+
+
 def silk_texts(b):
     return [d for d in b.GetDrawings() if d.GetClass() == "PCB_TEXT" and d.GetLayer() in SILK]
 
@@ -194,9 +209,10 @@ def check(b):
     O = {f.GetReference(): outline(f) for f in fps if not is_hole(f)}
     art = silk_art(fps)
     on_side = lambda fcu, bcu, s: bcu if s else fcu
+    ps, m = board_poly(b), K["board_margin_mm"]
     for i, (o, L, s) in enumerate(labels):
         x, y = mid(L)
-        if not inside(L, grow(e, -K["board_margin_mm"])):
+        if not inside(L, grow(e, -K["board_margin_mm"])) or not on_board(ps, L, m):
             bad.append(("실크 보드 밖", "%s: 보드 가장자리 %.1fmm 안쪽이어야 인쇄가 잘리지 않음" % (o, K["board_margin_mm"])))
         for r, p, fcu, bcu in pads:
             if on_side(fcu, bcu, s) and hit(L, p):
@@ -216,6 +232,8 @@ def check(b):
             bad.append(("실크 소속 혼동", "%s: %s 에 더 가까움, 자기 부품에 가장 가까워야 소속이 분명함" % (o, near)))
     # 부품 이름표가 아닌 글자(기능 이름, 보드 이름)도 같은 면의 패드와 몸체에 가려지면 안 됨
     for name, R, s in others:
+        if not inside(R, grow(e, -m)) or not on_board(ps, R, m):
+            bad.append(("실크 보드 밖", "'%s': 보드 가장자리 %.1fmm 안쪽이어야 인쇄가 잘리지 않음" % (name, m)))
         r = next((r for r, p, fcu, bcu in pads if on_side(fcu, bcu, s) and hit(R, p)), None)
         if r:
             bad.append(("실크 패드 덮음", "'%s': %s 패드와 닿거나 겹침, 패드 밖이어야 납땜을 방해하지 않음" % (name, r)))
@@ -248,7 +266,7 @@ def ring(c, w, h, g):  # 부품 외곽 c 둘레의 글자 상자(w×h) 중심 �
 
 
 def silk(b, size, roles, keep=frozenset()):
-    e = grow(box(b.GetBoardEdgesBoundingBox()), -K["board_margin_mm"])
+    e, ps = grow(box(b.GetBoardEdgesBoundingBox()), -K["board_margin_mm"]), board_poly(b)
     fps = list(b.GetFootprints())
     O = {f.GetReference(): outline(f) for f in fps if not is_hole(f)}
     roles = {r: n for r, n in roles.items() if r not in keep}  # 유지할 참조 문자는 역할 글자도 건드리지 않음
@@ -294,7 +312,7 @@ def silk(b, size, roles, keep=frozenset()):
                 cands += ring(c, w, h, g)
             for x, y in cands:
                 R = (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
-                if not inside(R, e) or any(hit(R, o) for o in obst[f.IsFlipped()]) or any(hit(R, grow(p, K["silk_text_gap_mm"])) for p in placed[f.IsFlipped()]):
+                if not inside(R, e) or not on_board(ps, R, K["board_margin_mm"]) or any(hit(R, o) for o in obst[f.IsFlipped()]) or any(hit(R, grow(p, K["silk_text_gap_mm"])) for p in placed[f.IsFlipped()]):
                     continue
                 if any(dist(O[o], x, y) <= dist(c, x, y) for o in O if o != ref and (o in back) == f.IsFlipped()):
                     continue
@@ -348,6 +366,12 @@ def selftest():
     out = report([("가", "항목%d" % i) for i in range(SHOW + 2)] + [("나", "하나")])
     assert out[0] == "위반 %d" % (SHOW + 3) and out[1] == "[가] %d건" % (SHOW + 2) and out[1 + SHOW] == "  항목%d" % (SHOW - 1)
     assert out[SHOW + 2] == "  외 2건" and out[-2:] == ["[나] 1건", "  하나"], out
+    # 6) 외곽 다각형: 오른쪽 위 모서리를 깎은 보드(우노처럼), 깎인 자리 글자는 bbox 안이어도 밖
+    ps = pcbnew.SHAPE_POLY_SET(); ps.NewOutline()
+    for x, y in [(0, 0), (60, 0), (66, 6), (66, 50), (0, 50)]:
+        ps.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
+    assert on_board(ps, (10, 10, 20, 12), 0.3) and not on_board(ps, (62, 1, 65, 3), 0.3) and not on_board(ps, (10, 49, 20, 49.9), 0.3)
+    assert on_board(None, (99, 99, 100, 100), 0.3)
     print("selftest 통과")
 
 
