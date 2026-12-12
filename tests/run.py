@@ -196,6 +196,14 @@ def t_route():
 def t_layout():
     rc, out, err = kpy(SCRIPTS / "layout.py", "check", project().with_suffix(".kicad_pcb"))
     check(rc in (0, 1), "종료 코드 %d (0 또는 1 기대): %s" % (rc, tail(out, err)))
+    # 미리 숨긴 참조 문자는 silk 가 다시 놓지 않으므로 마지막 줄 전체 목록에 나와야 함
+    pro = project()
+    ref = kce(pro, "pcb", "footprints")[0]["reference"]
+    rc, out, err = sh(["kce", "-p", pro, "pcb", "set-field", ref, "Reference", ref, "--hidden"])
+    check(rc == 0, "kce set-field --hidden 실패: " + tail(out, err))
+    rc, out, err = kpy(SCRIPTS / "layout.py", "silk", pro.with_suffix(".kicad_pcb"))
+    m = re.search(r"참조 문자가 안 보이는 부품 전체[^:]*: (.*)", out)
+    check(rc in (0, 1) and m and ref in m.group(1).split(", "), "silk 전체 숨김 목록에 %s 없음: %s" % (ref, tail(out, err)))
 
 
 def t_place():

@@ -7,6 +7,7 @@
 #          위반마다 이유 문장이 붙고, 같은 종류는 개수 한 줄 + 처음 10개만 보임
 #          종료 코드 0 위반 없음 / 1 위반 / 2 실행 못 함(사용법 오류, 보드 못 엶)
 #   silk   참조 문자를 부품 바로 옆 빈자리에 놓고 크기를 통일. 자리가 없으면 숨기고 목록 출력
+#          숨긴 참조 문자는 다시 실행해도 다시 놓지 않으므로, 마지막 줄에 지금 안 보이는 부품 전체를 출력
 #          --role REF=역할 은 참조 문자 대신 "역할 REF" 글자 하나로 표시(다시 실행해도 중복 안 됨)
 #          --keep REF,REF 는 그 참조 문자를 옮기지도 숨기지도 않음(다른 글자에는 장애물로 작용)
 #          정리 뒤에도 실크 위반이 있으면 종료 코드 1, 없으면 0, 실행 못 하면 2
@@ -428,6 +429,9 @@ if __name__ == "__main__":
     fail = silk(b, size, roles, keep)
     pcbnew.SaveBoard(a[1], b)
     print("실크 배치 완료. 자리 없어 숨김: %s" % (", ".join(fail) or "없음"))
+    shown = {t.GetText().split()[-1] for t in silk_texts(b) if t.GetText().split()}  # "역할 REF" 글자로 보이는 부품
+    hidden = sorted(f.GetReference() for f in b.GetFootprints() if not is_hole(f) and not f.Reference().IsVisible() and f.GetReference() not in shown)
+    print("참조 문자가 안 보이는 부품 전체(이전 실행에서 숨긴 것 포함, 보고에 적을 것): %s" % (", ".join(hidden) or "없음"))
     bad = [x for x in check(b) if x[0].startswith("실크")]
     print("\n".join(report(bad, "남은 실크 위반")))
     sys.exit(1 if bad else 0)
