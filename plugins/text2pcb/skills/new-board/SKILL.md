@@ -9,7 +9,7 @@ argument-hint: "[만들 보드 설명, 또는 채운 요구사항 양식]"
 The user only says what to build. The agent decides the rest and builds it to the end.
 After requirements are fixed, do not ask for confirmation (no "shall I proceed?" mid-design). If the user interrupts, fix it then.
 When space runs out, grow the board or add layers; never remove circuit parts (decoupling capacitors, protection diodes and the like) to make room (kicad-pcb `references/placement.md`).
-Ask questions and write the final report in the user's language. The Korean questions, choices, verdict labels and design-spec headings below are reference wording; translate them for a user writing in another language. Keep the line `상용 교류: 허용` verbatim (`gate.py` matches it). Script output is Korean; summarize it in the user's language.
+Ask questions and write the final report in the user's language. Progress updates too: every message to the user stays in the language of the request for the whole run, even after long stretches of English skill files and tool output (a test run drifted to English mid-way and reported in English to a Korean request). The Korean questions, choices, verdict labels and design-spec headings below are reference wording; translate them for a user writing in another language. Keep the line `상용 교류: 허용` verbatim (`gate.py` matches it). Script output is Korean; summarize it in the user's language.
 
 Scripts: `scripts/` in the `kicad-pcb` skill folder (`parts.py` etc. below; in Claude Code `${CLAUDE_PLUGIN_ROOT}/skills/kicad-pcb/scripts/`). The `kicad-pcb` skill is the authority on design rules and tools; its per-step files are in its `references/` and `packs/`.
 Claude Code starts with `/text2pcb:new-board`; Codex etc. start with this skill name or a request like "새 보드 만들어줘".

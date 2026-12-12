@@ -6,6 +6,7 @@ description: Procedures, rules and tools for KiCad 10 PCB and schematic design. 
 # kicad-pcb — KiCad design standard
 
 Rules and tools live here so the user does not have to explain them every time. This skill is the reference for rules and tools; this file is the core that is always read. Read the per-step files in the section 3 table only at that step (paths are relative to this SKILL.md folder).
+Talk to the user (progress updates, questions, the final report) in the language of their request for the whole session; these files being English does not change it.
 Do KiCad restart and IPC recovery yourself with the `kicad-restart` skill. Do not ask the user to operate windows.
 Shared by Claude Code and Codex. If a tool name differs, use the tool that does the same job (reading PDF pages → `parts.py text`, web pages → the web fetch tool or `curl`).
 
