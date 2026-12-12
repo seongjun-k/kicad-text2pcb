@@ -256,6 +256,16 @@ def t_render():
                       env={"KICAD_API_SOCKET": str(TMP / "no.sock")})
     check(rc == 0 and png.is_file(), "종료 코드 %d: %s" % (rc, tail(out, err)))
     check(png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", "PNG 파일이 아님")
+    # --box: 패드 둘레 2mm 상자 → 80px/mm 로 160x160, 흰색 아닌(구리) 픽셀이 10% 넘음 (스루홀 패드라 가운데는 구멍)
+    from PIL import Image
+    net, pads, _ = target()
+    x, y = pad(project(), pads[0])["xy"]
+    rc, out, err = sh([sys.executable, SCRIPTS / "render.py", project().with_suffix(".kicad_pcb"), png, "--no-save", "--layers", "F.Cu,B.Cu",
+                       "--box", "%s,%s,%s,%s" % (x - 1, y - 1, x + 1, y + 1)])
+    im = Image.open(png).convert("RGB") if rc == 0 else None
+    ink = im and sum(1 for c in im.getdata() if c != (255, 255, 255)) / (im.width * im.height)
+    check(im and abs(im.width - 160) <= 1 and abs(im.height - 160) <= 1 and ink > 0.1,
+          "--box 종료 코드 %d, 크기 %s, 구리 비율 %s: %s" % (rc, im and im.size, ink, tail(out, err)))
 
 
 K, KCE = ("kicad",), ("kicad", "kce")

@@ -1,5 +1,6 @@
 # 보드 → 이미지. 2D 레이어(PDF→PNG) 또는 3D 윗면
-# 사용: python render.py <board> <out.png> [--layers F.Cu,F.Silkscreen,Edge.Cuts] [--3d] [--no-save]
+# 사용: python render.py <board> <out.png> [--layers F.Cu,F.Silkscreen,Edge.Cuts] [--3d] [--no-save] [--box x0,y0,x1,y1]
+#   --box: 2D 에서 보드 좌표 [mm] 상자만 확대해 그림 (긴 변 약 1600px, 최대 80px/mm). 손배선할 자리 확인용
 #   KiCad 에 같은 이름의 보드가 열려 있으면 먼저 저장한다(kicad-cli 는 파일만 읽음). 다른 보드가 열려 있으면 건드리지 않는다.
 #   종료 코드: 0 그림 / 1 kicad-cli 실패 / 2 실행 못 함(KiCad·pypdfium2·pillow 없음)
 import sys, os, subprocess, argparse
@@ -13,6 +14,7 @@ ap.add_argument("board"); ap.add_argument("out")
 ap.add_argument("--layers", default="F.Cu,F.Silkscreen,F.Courtyard,Edge.Cuts")
 ap.add_argument("--3d", dest="three", action="store_true")
 ap.add_argument("--no-save", action="store_true")
+ap.add_argument("--box")
 a = ap.parse_args()
 board = os.path.abspath(a.board)
 if not os.path.isfile(board):
@@ -49,7 +51,18 @@ if a.three:
 
 pdf = os.path.splitext(a.out)[0] + ".pdf"
 cli("pcb", "export", "pdf", "--layers", a.layers, "--mode-single", "--drill-shape-opt=2", "-o", pdf, board)
-img = pypdfium2.PdfDocument(pdf)[0].render(scale=300 / 72).to_pil().convert("RGB")
+page = pypdfium2.PdfDocument(pdf)[0]
+if a.box:  # PDF 는 보드 좌표 그대로(1:1, 왼쪽 위 원점)라 mm 를 pt 로 바꿔 그 부분만 그림
+    try:
+        bx0, by0, bx1, by1 = map(float, a.box.split(","))
+    except ValueError:
+        sys.exit(print("실행 못 함: --box 형식은 x0,y0,x1,y1 [mm]", file=sys.stderr) or 2)
+    x0, x1, y0, y1 = min(bx0, bx1), max(bx0, bx1), min(by0, by1), max(by0, by1)
+    pt, (w, h) = 72 / 25.4, page.get_size()  # crop 은 (왼, 아래, 오른, 위) 쪽에서 잘라 낼 양 [pt]
+    px = min(80, 1600 / max(x1 - x0, y1 - y0, 1))  # [px/mm]
+    page.render(scale=px / pt, crop=(x0 * pt, h - y1 * pt, w - x1 * pt, y0 * pt)).to_pil().convert("RGB").save(a.out)
+    print(a.out, "(%.0f px/mm)" % px); sys.exit(0)
+img = page.render(scale=300 / 72).to_pil().convert("RGB")
 x0, y0, x1, y1 = ImageOps.invert(img).getbbox()  # 흰 여백을 뺀 그림 영역
 m = 20  # [px] 여백 (300dpi 기준 약 1.7mm)
 img.crop((max(x0 - m, 0), max(y0 - m, 0), min(x1 + m, img.width), min(y1 + m, img.height))).save(a.out)
