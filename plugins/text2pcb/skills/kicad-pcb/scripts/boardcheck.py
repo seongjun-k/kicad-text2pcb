@@ -149,14 +149,17 @@ def z_profile(segP, segN, pads, stack, target, tol, step=0.2, clear=2.0):
                 continue
             tot += 1
             near = min(((seg_dist(x, y, a, b, c, d), wn) for l, a, b, c, d, wn in segN if l == layer), default=None)
-            if layer not in stack or near is None:
-                continue
-            wa = (w + near[1]) / 2
-            gap = near[0] - wa
-            if not 0.01 <= gap <= 1.5:
+            if layer not in stack:
                 continue
             h, t, er = stack[layer]
-            z = impedance.diff_microstrip(wa, gap, h, t, er)
+            if near is None or near[0] - (w + near[1]) / 2 > 1.5:  # 짝 선이 같은 층에 없거나 1.5mm 넘게 떨어진 곳은 결합 없는 두 선, Zdiff = 2 x 단일 선 Z0
+                z = 2 * impedance.microstrip(w, h, t, er)[0]
+            else:
+                wa = (w + near[1]) / 2
+                gap = near[0] - wa
+                if gap < 0.01:
+                    continue
+                z = impedance.diff_microstrip(wa, gap, h, t, er)
             zs.append(z)
             good += abs(z - target) <= tol * target
     if not tot and near_pad:
@@ -277,9 +280,14 @@ def selftest():
     f, lo, hi = z_profile(P, N, [(0, 0), (20, 0)], st, 90, 0.10)
     assert f == 1.0 and 85 < lo <= hi < 95, (f, lo, hi)
     f2 = z_profile(P, [("F.Cu", 0, 0.34, 10, 0.34, 0.17), ("F.Cu", 10, 0.34, 20, 8, 0.17)], [(0, 0), (20, 0)], st, 90, 0.10)[0]
-    assert 0.4 < f2 < 0.8, f2                                                             # 뒤 절반은 짝 선이 1.5mm 넘게 멀어져 목표 밖
+    assert f2 == 1.0, f2                                                                  # 뒤 절반은 짝 선과 멀어지지만 h 0.1 에서는 결합 없는 두 선도 약 99Ω
+    s2 = {"F.Cu": (1.51, 0.035, 4.5)}
+    f4 = z_profile([("F.Cu", 0, 0, 20, 0, 0.37)], [("F.Cu", 0, 3, 20, 3, 0.37)], [], s2, 90, 0.10)[0]
+    assert f4 == 0.0, f4                                                                  # 2층 1.6mm 에서 3mm 떨어진 두 선은 약 220Ω 로 목표 밖
     assert z_profile([("F.Cu", 0, 0, 3, 0, 0.17)], N, [(0, 0), (3, 0)], {}, 90, 0.10) == (1.0, None, None)  # 전부 패드 근처
-    assert z_profile(P, N, [], {}, 90, 0.10) is None and z_profile(P, [("B.Cu", 0, 0.34, 20, 0.34, 0.17)], [], st, 90, 0.10) is None
+    assert z_profile(P, N, [], {}, 90, 0.10) is None
+    f3, lo3, hi3 = z_profile(P, [("B.Cu", 0, 0.34, 20, 0.34, 0.17)], [], st, 90, 0.10)                  # 짝 선이 다른 층: 결합 없는 두 선
+    assert abs(lo3 - 2 * impedance.microstrip(0.17, 0.1, 0.035, 4.4)[0]) < 1e-6 and lo3 == hi3, (f3, lo3)
     print("boardcheck selftest 통과")
 
 

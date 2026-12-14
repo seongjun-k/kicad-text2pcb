@@ -369,11 +369,11 @@ def pin_sides(pts, centre, tol=0.5):
 
 
 def pins(b, refs, size, back_side, given=None):
-    # 4-1. 헤더 핀 이름표를 놓고 놓지 못한 "REF.핀" 목록을 돌려주는 함수
+    # 4-1. 헤더 핀 이름표를 놓고 (놓지 못한 "REF.핀" 목록, 놓은 글자 집합)을 돌려주는 함수
     e, ps = grow(box(b.GetBoardEdgesBoundingBox()), -K["board_margin_mm"]), board_poly(b)
     centre = mid(box(b.GetBoardEdgesBoundingBox()))
     fps = list(b.GetFootprints())
-    fail = []
+    fail, done = [], set()
     for ref in refs:
         f = next(x for x in fps if x.GetReference() == ref)
         s = back_side or f.IsFlipped()  # 이름표 면 (True = 뒷면)
@@ -427,7 +427,8 @@ def pins(b, refs, size, back_side, given=None):
             b.Add(t)
             t.thisown = 0  # 보드가 소유
             placed.append(R)
-    return fail
+            done.add(label(p))
+    return fail, done
 
 
 # 5. 자체 점검 (pcbnew 없이)
@@ -556,11 +557,14 @@ if __name__ == "__main__":
         refs, size, back_side, given = args
         if set(refs) - {f.GetReference() for f in b.GetFootprints()}:
             die("보드에 없는 참조: %s" % ", ".join(sorted(set(refs) - {f.GetReference() for f in b.GetFootprints()})))
-        fail = pins(b, refs, size, back_side, given)
+        fail, done = pins(b, refs, size, back_side, given)
         pcbnew.SaveBoard(a[1], b)
         print("핀 이름표 배치 완료(%s). 자리 없어 못 놓은 핀: %s" % ("뒷면" if back_side else "부품 면", ", ".join(fail) or "없음"))
-        bad = [x for x in check(b) if x[0].startswith("실크")]
-        print("\n".join(report(bad, "남은 실크 위반")))
+        if fail and not back_side:
+            print("  부품 면에 자리가 없으면 --back 으로 뒷면에 놓을 수 있음(다른 면의 같은 이름표는 지우지 않으므로 한쪽만 쓸 것)")
+        labels = {"'%s'" % t for t in done}
+        bad = [x for x in check(b) if x[0].startswith("실크") and x[1].split(":")[0] in labels]  # 이 명령이 놓은 이름표의 위반만
+        print("\n".join(report(bad, "핀 이름표 실크 위반")))
         sys.exit(1 if bad or fail else 0)
     size, roles, keep = args
     if keep - {f.GetReference() for f in b.GetFootprints()}:
