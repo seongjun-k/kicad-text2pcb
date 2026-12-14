@@ -1,0 +1,15 @@
+# 스크립트 자체 점검(KiCad 불필요). KiCad 통합 테스트는 이 러너에 KiCad 가 없어 건너뜀으로 나옴
+name: tests
+on:
+  push:
+  pull_request:
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install openpyxl pypdfium2 pillow
+      - run: python tests/run.py
