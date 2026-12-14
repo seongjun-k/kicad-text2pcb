@@ -1,6 +1,7 @@
 # 배치·실크 검사와 참조 문자 자동 배치 (닫힌 보드 파일, KiCad 내장 python. 경로는 kpaths.py 출력의 python 줄 = $KPY)
 # 사용: "$KPY" layout.py check <board.kicad_pcb>
 #       "$KPY" layout.py silk  <board.kicad_pcb> [--size 1.0] [--role SW1=RESET --role J2=UART ...] [--keep U1,J2]
+#       "$KPY" layout.py pins  <board.kicad_pcb> J2 J3 ... [--back] [--size 1.0] [--name J3.20=EN ...]
 #       "$KPY" layout.py --selftest        (pcbnew 없이 도는 자체 점검)
 #   check  배치(꽂거나 누르는 부품은 가장자리, 버튼은 한 변, 디커플링 거리, 장착 구멍 여유, 회전, 면적 사용률)와
 #          실크(패드 덮음, 부품 밑, 겹침, 보드 밖, 다른 부품과 헷갈림, 글자 규격, 180° 글자) 위반 목록.
@@ -11,6 +12,11 @@
 #          --role REF=역할 은 참조 문자 대신 "역할 REF" 글자 하나로 표시(다시 실행해도 중복 안 됨)
 #          --keep REF,REF 는 그 참조 문자를 옮기지도 숨기지도 않음(다른 글자에는 장애물로 작용)
 #          정리 뒤에도 실크 위반이 있으면 종료 코드 1, 없으면 0, 실행 못 하면 2
+#   pins   핀 헤더(커넥터) 핀마다 넷 이름표(/GP0 → GP0, +3V3 → 3V3)를 핀 옆에 놓음. 이름 없는 넷(Net-(…), 연결 없음)은 건너뜀
+#          한 줄 헤더는 보드 안쪽으로, 두 줄 헤더는 줄마다 바깥쪽으로. 부품과 같은 면이면 몸체 밖에서 시작
+#          --name REF.핀=글자 는 그 핀 이름표를 넷 이름 대신 그 글자로. --back 은 뒷면 실크(앞면이 붐빌 때). 다시 실행하면 그 핀 근처의 같은 이름표를 지우고 새로 놓음
+#          자리 없는 핀은 놓지 않고 목록 출력. 참조 문자 silk 보다 먼저 실행(silk 가 이름표를 장애물로 봄)
+#          놓지 못한 핀이나 실크 위반이 있으면 종료 코드 1
 # 설계값은 design-defaults.json 에 있고, 보드 파일과 같은 폴더의 design-rules.json 이 있으면 최상위 키 단위로 덮어씀
 import sys, os, re, math, json
 
@@ -202,7 +208,7 @@ def check(b):
         if r.IsVisible() and r.GetLayer() in SILK:
             labels.append((f.GetReference(), box(r.GetBoundingBox()), r.GetLayer() == pcbnew.B_SilkS))
     for t in silk_texts(b):
-        last = t.GetText().split()[-1] if t.GetText().split() else ""
+        last = t.GetText().split()[-1] if len(t.GetText().split()) > 1 else ""  # "역할 REF" 만 부품 이름표. 한 단어 글자(핀 이름표 D2 등)는 같은 이름 부품이 있어도 아님
         it = (last if last in C else t.GetText(), box(t.GetBoundingBox()), t.GetLayer() == pcbnew.B_SilkS)
         (labels if last in C else others).append(it)
     pads = [(f.GetReference(), box(p.GetBoundingBox()), p.IsOnLayer(pcbnew.F_Cu), p.IsOnLayer(pcbnew.B_Cu)) for f in fps for p in f.Pads()]
@@ -332,6 +338,98 @@ def silk(b, size, roles, keep=frozenset()):
     return fail
 
 
+PIN_SLIDE = (0, 0.3, -0.3, 0.6, -0.6)  # [mm] 자리가 없을 때 이름표를 핀 줄 방향으로 비키는 거리 (2.54mm 간격에서 이웃 핀 이름표와 안 섞이는 범위, 임의 값)
+
+
+def pin_label(net):  # 넷 이름 → 핀 이름표 글자. 이름 없는 넷이면 None
+    n = net.split("/")[-1]
+    if not n or n.startswith(("unconnected-", "Net-(")):
+        return None
+    return n[1:] if n[0] == "+" and len(n) > 1 else n
+
+
+def pin_sides(pts, centre, tol=0.5):
+    """핀 중심 [(x, y)] → 핀마다 (축, 방향). 축 "x" = 세로 줄이라 이름표를 x 방향으로 비킴, "y" = 가로 줄.
+    방향 +1/-1, 놓을 수 없는 가운데 줄은 None. 한 줄이면 보드 중심(centre) 쪽, 여러 줄이면 바깥 두 줄만 바깥쪽"""
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    ax = "x" if max(ys) - min(ys) >= max(xs) - min(xs) else "y"
+    k = 0 if ax == "x" else 1
+    rows = []
+    for v in sorted(p[k] for p in pts):
+        if not rows or v - rows[-1] > tol:
+            rows.append(v)
+    out = []
+    for p in pts:
+        i = min(range(len(rows)), key=lambda j: abs(rows[j] - p[k]))
+        if len(rows) == 1:
+            out.append((ax, 1 if centre[k] > rows[0] else -1))
+        else:
+            out.append((ax, -1 if i == 0 else 1 if i == len(rows) - 1 else None))
+    return out
+
+
+def pins(b, refs, size, back_side, given=None):
+    # 4-1. 헤더 핀 이름표를 놓고 놓지 못한 "REF.핀" 목록을 돌려주는 함수
+    e, ps = grow(box(b.GetBoardEdgesBoundingBox()), -K["board_margin_mm"]), board_poly(b)
+    centre = mid(box(b.GetBoardEdgesBoundingBox()))
+    fps = list(b.GetFootprints())
+    fail = []
+    for ref in refs:
+        f = next(x for x in fps if x.GetReference() == ref)
+        s = back_side or f.IsFlipped()  # 이름표 면 (True = 뒷면)
+        layer = pcbnew.B_SilkS if s else pcbnew.F_SilkS
+        label = lambda p: (given or {}).get("%s.%s" % (ref, p.GetNumber())) or pin_label(p.GetNetname())
+        pads = [p for p in f.Pads() if p.GetNumber() and label(p)]
+        if not pads:
+            continue
+        mine = [(pcbnew.ToMM(p.GetPosition().x), pcbnew.ToMM(p.GetPosition().y)) for p in pads]
+        names = {label(p) for p in pads} | {pin_label(p.GetNetname()) for p in pads}
+        for t in silk_texts(b):  # 이전 실행의 같은 이름표(핀에서 6mm 안)는 지우고 새로 놓음
+            if t.GetLayer() == layer and t.GetText() in names and any(math.dist(mid(box(t.GetBoundingBox())), q) < 6 for q in mine):
+                b.Delete(t)
+        others = [x for x in fps if x is not f and not is_hole(x)]
+        obst = ([grow(box(p.GetBoundingBox()), K["silk_pad_gap_mm"]) for x in fps for p in x.Pads() if p.IsOnLayer(pcbnew.B_Cu if s else pcbnew.F_Cu)]
+                + [grow(outline(x), K["silk_body_gap_mm"]) for x in others if x.IsFlipped() == s]
+                + [grow(A, K["silk_art_gap_mm"]) for r, A in silk_art(others) if (next(x for x in others if x.GetReference() == r).IsFlipped()) == s])
+        placed = [box(t.GetBoundingBox()) for t in silk_texts(b) if (t.GetLayer() == pcbnew.B_SilkS) == s]
+        placed += [box(x.Reference().GetBoundingBox()) for x in fps if x.Reference().IsVisible() and (x.Reference().GetLayer() == pcbnew.B_SilkS) == s]
+        own = [outline(f)] + [A for r, A in silk_art([f])] if f.IsFlipped() == s else []  # 같은 면이면 몸체, 실크 선 밖에서 시작
+        for p, (ax, side) in zip(pads, pin_sides(mine, centre)):
+            pr = box(p.GetBoundingBox())
+            if side is None:
+                fail.append("%s.%s" % (ref, p.GetNumber())); continue
+            t = pcbnew.PCB_TEXT(b)
+            t.SetText(label(p)); t.SetLayer(layer); t.SetMirrored(s)
+            t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
+            t.SetTextThickness(pcbnew.FromMM(K["silk_w_mm"]))
+            t.SetHorizJustify(pcbnew.GR_TEXT_H_ALIGN_CENTER); t.SetVertJustify(pcbnew.GR_TEXT_V_ALIGN_CENTER)
+            t.SetTextAngleDegrees(0 if ax == "x" else 90)
+            t.SetPosition(pcbnew.VECTOR2I(0, 0))
+            bb = box(t.GetBoundingBox())
+            w, h = bb[2] - bb[0], bb[3] - bb[1]
+            px, py = mid(pr)
+            band = [pr] + [o for o in own if (o[1] <= py <= o[3] if ax == "x" else o[0] <= px <= o[2])]  # 핀과 같은 높이(세로 줄) 또는 같은 열(가로 줄)에 걸친 것
+            g = K["silk_gap_mm"]
+            if ax == "x":
+                edge = max(o[2] for o in band) if side > 0 else min(o[0] for o in band)
+                cands = [(edge + side * (g + w / 2), py + d) for d in PIN_SLIDE]
+            else:
+                edge = max(o[3] for o in band) if side > 0 else min(o[1] for o in band)
+                cands = [(px + d, edge + side * (g + h / 2)) for d in PIN_SLIDE]
+            for x, y in cands:
+                R = (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+                if (inside(R, e) and on_board(ps, R, K["board_margin_mm"]) and not any(hit(R, o) for o in obst)
+                        and not any(hit(R, grow(q, K["silk_text_gap_mm"])) for q in placed)):
+                    break
+            else:
+                fail.append("%s.%s" % (ref, p.GetNumber())); continue
+            t.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y)))
+            b.Add(t)
+            t.thisown = 0  # 보드가 소유
+            placed.append(R)
+    return fail
+
+
 # 5. 자체 점검 (pcbnew 없이)
 def selftest():
     import tempfile
@@ -374,6 +472,16 @@ def selftest():
             ps.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
         assert on_board(ps, (10, 10, 20, 12), 0.3) and not on_board(ps, (62, 1, 65, 3), 0.3) and not on_board(ps, (10, 49, 20, 49.9), 0.3)
     assert on_board(None, (99, 99, 100, 100), 0.3)
+    # 7) 핀 이름표: 넷 이름 정리, 한 줄 헤더는 보드 중심 쪽, 두 줄 헤더는 줄마다 바깥, 세 줄이면 가운데 줄 없음
+    assert pin_label("/GP0") == "GP0" and pin_label("+3V3") == "3V3" and pin_label("GND") == "GND" and pin_label("/sub/SDA") == "SDA"
+    assert pin_label("Net-(J2-Pad3)") is None and pin_label("unconnected-(J2-Pin_4-Pad4)") is None and pin_label("") is None
+    col = [(10, 0), (10, 2.54), (10, 5.08)]
+    assert pin_sides(col, (30, 3)) == [("x", 1)] * 3 and pin_sides(col, (0, 3)) == [("x", -1)] * 3
+    assert pin_sides([(0, 50), (2.54, 50), (5.08, 50)], (3, 20)) == [("y", -1)] * 3
+    two = [(0, 0), (2.54, 0), (0, 2.54), (2.54, 2.54), (0, 5.08), (2.54, 5.08)]
+    assert [s for _, s in pin_sides(two, (99, 99))] == [-1, 1, -1, 1, -1, 1]
+    grid = [(x, y) for y in (0, 2.54, 5.08) for x in (0, 2.54, 5.08)]
+    assert [s for _, s in pin_sides(grid, (99, 99))][:3] == [-1, None, 1]
     print("selftest 통과")
 
 
@@ -402,12 +510,33 @@ def parse_silk(a):  # silk 옵션 해석. 사용법 오류는 ValueError
     return size, roles, keep
 
 
+def parse_pins(a):  # pins 옵션 해석 → (참조 목록, 글자 높이, 뒷면 여부, {"REF.핀": 글자}). 사용법 오류는 ValueError
+    refs, size, back_side, given, i = [], K["silk_h_mm"], False, {}, 2
+    while i < len(a):
+        if a[i] == "--back":
+            back_side = True; i += 1
+        elif a[i] == "--size" and i + 1 < len(a):
+            size = float(a[i + 1]); i += 2
+        elif a[i] == "--name" and i + 1 < len(a):
+            k, _, v = a[i + 1].partition("=")
+            if "." not in k or not v:
+                raise ValueError("--name 은 REF.핀=글자 형식: %s" % a[i + 1])
+            given[k] = v; i += 2
+        elif a[i].startswith("--"):
+            raise ValueError("알 수 없는 인자 또는 값 없음: %s" % a[i])
+        else:
+            refs.append(a[i]); i += 1
+    if not refs:
+        raise ValueError("pins 는 헤더 참조(J2 J3 ...)가 하나 이상 필요")
+    return refs, size, back_side, given
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a == ["--selftest"]:
         selftest()
         sys.exit(0)
-    if len(a) < 2 or a[0] not in ("check", "silk"):
+    if len(a) < 2 or a[0] not in ("check", "silk", "pins"):
         die(open(__file__, encoding="utf-8").read().split("\nimport")[0])
     if pcbnew is None:
         die("pcbnew 를 불러올 수 없음. KiCad 내장 python 으로 실행(kpaths.py 출력의 python 줄)")
@@ -415,7 +544,7 @@ if __name__ == "__main__":
         die("보드 파일 없음: %s" % a[1])
     try:
         K.update(load_cfg(os.path.dirname(os.path.abspath(a[1]))))
-        args = parse_silk(a) if a[0] == "silk" else None
+        args = parse_silk(a) if a[0] == "silk" else parse_pins(a) if a[0] == "pins" else None
         b = pcbnew.LoadBoard(a[1])
     except (ValueError, OSError, RuntimeError) as ex:
         die("실행 못 함: %s" % ex)
@@ -423,13 +552,23 @@ if __name__ == "__main__":
         bad = check(b)
         print("\n".join(report(bad)))
         sys.exit(1 if bad else 0)
+    if a[0] == "pins":
+        refs, size, back_side, given = args
+        if set(refs) - {f.GetReference() for f in b.GetFootprints()}:
+            die("보드에 없는 참조: %s" % ", ".join(sorted(set(refs) - {f.GetReference() for f in b.GetFootprints()})))
+        fail = pins(b, refs, size, back_side, given)
+        pcbnew.SaveBoard(a[1], b)
+        print("핀 이름표 배치 완료(%s). 자리 없어 못 놓은 핀: %s" % ("뒷면" if back_side else "부품 면", ", ".join(fail) or "없음"))
+        bad = [x for x in check(b) if x[0].startswith("실크")]
+        print("\n".join(report(bad, "남은 실크 위반")))
+        sys.exit(1 if bad or fail else 0)
     size, roles, keep = args
     if keep - {f.GetReference() for f in b.GetFootprints()}:
         die("--keep 참조 문자가 보드에 없음: %s" % ", ".join(sorted(keep - {f.GetReference() for f in b.GetFootprints()})))
     fail = silk(b, size, roles, keep)
     pcbnew.SaveBoard(a[1], b)
     print("실크 배치 완료. 자리 없어 숨김: %s" % (", ".join(fail) or "없음"))
-    shown = {t.GetText().split()[-1] for t in silk_texts(b) if t.GetText().split()}  # "역할 REF" 글자로 보이는 부품
+    shown = {t.GetText().split()[-1] for t in silk_texts(b) if len(t.GetText().split()) > 1}  # "역할 REF" 글자로 보이는 부품
     hidden = sorted(f.GetReference() for f in b.GetFootprints() if not is_hole(f) and not f.Reference().IsVisible() and f.GetReference() not in shown)
     print("참조 문자가 안 보이는 부품 전체(이전 실행에서 숨긴 것 포함, 보고에 적을 것): %s" % (", ".join(hidden) or "없음"))
     bad = [x for x in check(b) if x[0].startswith("실크")]

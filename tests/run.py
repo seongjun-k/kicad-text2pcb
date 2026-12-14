@@ -211,6 +211,16 @@ def t_layout():
     rc, out, err = kpy(SCRIPTS / "layout.py", "silk", pro.with_suffix(".kicad_pcb"))
     m = re.search(r"참조 문자가 안 보이는 부품 전체[^:]*: (.*)", out)
     check(rc in (0, 1) and m and ref in m.group(1).split(", "), "silk 전체 숨김 목록에 %s 없음: %s" % (ref, tail(out, err)))
+    # pins: --name 으로 준 핀 이름표가 놓이거나(보드에 한 번) 못 놓은 핀 목록에 나오고, 다시 실행해도 겹쳐 쌓이지 않음
+    _, pads, _ = target()
+    pref, num = pads[0].rsplit(":", 1)
+    pcb = pro.with_suffix(".kicad_pcb")
+    for _ in range(2):
+        rc, out, err = kpy(SCRIPTS / "layout.py", "pins", pcb, pref, "--back", "--name", "%s.%s=TSTA" % (pref, num))
+        n = pcb.read_text(encoding="utf-8").count('"TSTA"')
+        m = re.search(r"못 놓은 핀: (.*)", out)
+        check(rc in (0, 1) and m and (n == 1 or (n == 0 and "%s.%s" % (pref, num) in m.group(1).split(", "))),
+              "pins 종료 코드 %d, 이름표 %d개: %s" % (rc, n, tail(out, err)))
 
 
 def t_place():
