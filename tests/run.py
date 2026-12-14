@@ -171,6 +171,7 @@ def t_route():
         raise Fail("간격 검사를 통과하는 재배선 경로를 찾지 못함(층 %s)" % common)
     rc, out, err = kpy(SCRIPTS / "route.py", plan, "--board", pcb)
     check(rc == 0 and "%s: 미연결 0" % net in out, "재배선 종료 코드 %d, 출력에 '%s: 미연결 0' 없음: %s" % (rc, net, tail(out, err)))
+    check(Path(pcb + ".bak").is_file(), "저장했는데 %s.bak 이 없음" % pcb)
     # 6-3) area.py: 첫 패드 둘레 0.3mm 상자에 그 패드와 방금 그린 넷 트랙이 나옴
     x, y = a["xy"]
     rc, out, err = kpy(SCRIPTS / "area.py", pcb, "%s,%s,%s,%s" % (x - 0.3, y - 0.3, x + 0.3, y + 0.3))
@@ -178,12 +179,18 @@ def t_route():
     check(rc == 0 and want in out and "TRK %s " % net in out, "area.py 종료 코드 %d, '%s' 와 그 넷 TRK 줄 없음: %s" % (rc, want, tail(out, err)))
     rc, out, err = kpy(SCRIPTS / "area.py", pcb, pads[0].rsplit(":", 1)[0])
     check(rc == 0 and out.startswith("FP ") and want in out, "area.py 부품 모드 종료 코드 %d, FP 줄이나 '%s' 없음: %s" % (rc, want, tail(out, err)))
-    # 6-4) plan "rip" 으로 방금 그린 넷을 지우면 종료 코드 1, 그 넷 미연결 1 이상
+    # 6-4) plan "rip" 으로 방금 그린 넷을 지우고 다시 잇지 않으면 종료 코드 1, 그 넷 미연결 1 이상, 보드 파일 그대로
     rip = TMP / "rip.json"
     rip.write_text(json.dumps({"routes": [], "rip": [{"net": net}]}), encoding="utf-8")
+    before = sha(pcb)
     rc, out, err = kpy(SCRIPTS / "route.py", rip, "--board", pcb)
-    check(rc == 1 and re.search(r"%s: 미연결 [1-9]" % re.escape(net), out) and "부분 제거" in out,
-          "rip 종료 코드 %d, 출력에 '%s: 미연결 N(>0)' 없음: %s" % (rc, net, tail(out, err)))
+    check(rc == 1 and re.search(r"%s: 미연결 [1-9]" % re.escape(net), out) and "부분 제거" in out and "저장 안 함" in out,
+          "rip 종료 코드 %d, 출력에 '%s: 미연결 N(>0)' 나 '저장 안 함' 없음: %s" % (rc, net, tail(out, err)))
+    check(sha(pcb) == before, "rip 뒤 미연결이 늘었는데 보드 파일이 바뀜")
+    # 6-5) 보드 외곽 밖 트랙: 종료 코드 1, '외곽 밖' 위반, 보드 파일 그대로
+    rc, out, err = kpy(SCRIPTS / "route.py", plan_file(net, common[0], (a["xy"][0] + 500, a["xy"][1]), (a["xy"][0] + 510, a["xy"][1])), "--board", pcb)
+    check(rc == 1 and "외곽 밖" in out, "외곽 밖 plan 종료 코드 %d, '외곽 밖' 없음: %s" % (rc, tail(out, err)))
+    check(sha(pcb) == before, "외곽 밖 plan 인데 보드 파일이 바뀜")
     # 6-2) 다른 넷 패드 위로 가는 plan: 종료 코드 1, 보드 파일 그대로
     base = project().with_suffix(".kicad_pcb")
     before = sha(base)
@@ -271,7 +278,7 @@ def t_render():
     rc, out, err = sh([sys.executable, SCRIPTS / "render.py", project().with_suffix(".kicad_pcb"), png, "--no-save", "--layers", "F.Cu,B.Cu",
                        "--box", "%s,%s,%s,%s" % (x - 1, y - 1, x + 1, y + 1)])
     im = Image.open(png).convert("RGB") if rc == 0 else None
-    ink = im and sum(1 for c in im.getdata() if c != (255, 255, 255)) / (im.width * im.height)
+    ink = im and sum(n for n, c in im.getcolors(im.width * im.height) if c != (255, 255, 255)) / (im.width * im.height)
     check(im and abs(im.width - 160) <= 1 and abs(im.height - 160) <= 1 and ink > 0.1,
           "--box 종료 코드 %d, 크기 %s, 구리 비율 %s: %s" % (rc, im and im.size, ink, tail(out, err)))
     # 회로도: 종이 전체 그림, --box 는 회로도 좌표라 첫 기호 둘레 20mm 상자에 선(흰색 아닌 픽셀)이 있음
@@ -281,7 +288,7 @@ def t_render():
     x, y = map(float, re.search(r'\(lib_id "[^"]+"\)\s*\(at ([-\d.]+) ([-\d.]+)', sch.read_text(encoding="utf-8")).groups())
     rc, out, err = sh([sys.executable, SCRIPTS / "render.py", sch, png, "--box", "%s,%s,%s,%s" % (x - 10, y - 10, x + 10, y + 10)])
     im = Image.open(png).convert("RGB") if rc == 0 else None
-    ink = im and sum(1 for c in im.getdata() if max(c) < 200) / (im.width * im.height)
+    ink = im and sum(n for n, c in im.getcolors(im.width * im.height) if max(c) < 200) / (im.width * im.height)
     check(im and abs(im.width - 1600) <= 2 and ink > 0.005, "회로도 --box 종료 코드 %d, 크기 %s, 선 비율 %s: %s" % (rc, im and im.size, ink, tail(out, err)))
 
 

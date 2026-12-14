@@ -12,10 +12,13 @@
 #   --replace-nets plan 에 나온 넷의 기존 트랙·비아를 지우고 새로 (재배선)
 # 규칙: 세그먼트 각도는 45° 배수, 꺾임은 45° 이하(직각 금지).
 #       닫힌 파일은 다른 넷의 패드·트랙·비아와 간격도 본다(같은 층끼리, 비아·관통 패드는 모든 층. 존은 제외).
-#       위반이 하나라도 있으면 생성하지 않는다.
+#       보드 외곽 밖, 외곽선과 간격(보드 설정의 구리-외곽 간격), 트랙/비아 금지 룰 영역도 본다.
+#       위반이 하나라도 있으면 생성하지 않는다. 열린 보드(IPC)는 각도만 보므로 넣은 뒤 DRC 로 확인.
 # 닫힌 파일은 생성 뒤 저장 전에 plan 넷마다 "미연결 N"을 출력한다(존 있는 넷은 "존 채움 뒤 확인"으로 따로 적고 위반으로 세지 않음).
+#   존 없는 넷의 미연결이 생성 전보다 늘면(rip, --replace-nets 로 지운 연결을 plan 이 다시 잇지 못함) 저장하지 않는다.
+#   저장할 때 바로 전 파일을 X.kicad_pcb.bak 으로 남긴다.
 # 종료 코드: 0 통과 / 1 위반(각도·간격·미연결) / 2 실행 못 함(인자·plan 오류, 넷·층 없음, 보드·KiCad 못 엶)
-import sys, json, math, re
+import sys, os, json, math, re, shutil
 
 CLR_FALLBACK = 0.15  # 보드에 최소 간격이 없을 때 쓰는 값 [mm] (임의 값, 제조사 규격 확인 후 조정 필요)
 MAX_SHOW = 20        # 화면에 찍는 위반 줄 수 상한
@@ -89,6 +92,37 @@ def in_box(box, *pts):
     return all(x0 <= x <= x1 and y0 <= y <= y1 for x, y in pts)
 
 
+def edge_ok(p, q, w, edges, margin):
+    # 1-6. 세그먼트가 외곽선 변들과 (폭/2 + margin) 이상 떨어져 있는지 보는 함수 (외곽 안쪽인지는 따로 확인)
+    return all(seg_seg(p, q, e1, e2) >= w / 2 + margin for e1, e2 in edges)
+
+
+def inside(p, poly):
+    # 1-7. 점이 다각형(꼭짓점 목록) 안에 있는지 보는 함수 (반직선 교차 수)
+    n, c = len(poly), False
+    for i in range(n):
+        (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
+        if (y1 > p[1]) != (y2 > p[1]) and p[0] < x1 + (p[1] - y1) * (x2 - x1) / (y2 - y1):
+            c = not c
+    return c
+
+
+def board_outline(b, pcbnew):
+    # 1-8. 보드 외곽을 (바깥 외곽선 꼭짓점 목록들, 바깥과 구멍 외곽선의 변 목록) [mm] 으로 돌려주는 함수. 외곽을 못 만들면 ([], [])
+    to = pcbnew.ToMM
+    poly = pcbnew.SHAPE_POLY_SET()
+    outlines, edges = [], []
+    if b.GetBoardPolygonOutlines(poly, True):
+        for i in range(poly.OutlineCount()):
+            chains = [poly.Outline(i)] + [poly.Hole(i, j) for j in range(poly.HoleCount(i))]
+            for k, ch in enumerate(chains):
+                pts = [(to(ch.CPoint(j).x), to(ch.CPoint(j).y)) for j in range(ch.PointCount())]
+                edges += list(zip(pts, pts[1:] + pts[:1]))
+                if k == 0:
+                    outlines.append(pts)
+    return outlines, edges
+
+
 # 2. 각도·꺾임 검사
 def angle_check(plan):
     # 2-1. 세그먼트 각도(45° 배수)와 꺾임(45° 이하)을 검사해 위반 문장 목록을 돌려주는 함수
@@ -96,6 +130,7 @@ def angle_check(plan):
     bad = []
     for r in plan["routes"]:
         pts = [tuple(map(float, p)) for p in r["pts"]]
+        pts = [p for i, p in enumerate(pts) if i == 0 or p != pts[i - 1]]  # 같은 점 연속(길이 0 세그먼트)은 방향이 없어 뺌
         angs = []
         for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
             a = math.degrees(math.atan2(y2 - y1, x2 - x1))
@@ -147,6 +182,12 @@ def selftest():
     assert angle_check({"routes": [{"net": "N", "pts": [[0, 0], [5, 5], [10, 5]]}]}) == []
     assert len(angle_check({"routes": [{"net": "N", "pts": [[0, 0], [5, 3]]}]})) == 1
     assert len(angle_check({"routes": [{"net": "N", "pts": [[0, 0], [5, 0], [5, 5]]}]})) == 1
+    assert angle_check({"routes": [{"net": "N", "pts": [[0, 0], [0, 5], [0, 5], [5, 10]]}]}) == []        # 같은 점 연속, 실제 꺾임 45°
+    assert len(angle_check({"routes": [{"net": "N", "pts": [[0, 0], [5, 0], [5, 0], [5, 5]]}]})) == 1     # 같은 점 연속, 실제 꺾임 90°
+    sq = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    assert inside((5, 5), sq) and not inside((11, 5), sq)
+    edges = list(zip(sq, sq[1:] + sq[:1]))
+    assert edge_ok((2, 5), (8, 5), 0.2, edges, 0.3) and not edge_ok((0.2, 5), (8, 5), 0.2, edges, 0.3)
     print("selftest 통과")
 
 
@@ -183,6 +224,20 @@ def run_board(plan, path, check_only, replace):
     names = {r["net"] for r in plan["routes"]} | {v["net"] for v in plan.get("vias", [])}
     for n in names:
         net(n)
+
+    def unrouted(name):  # 넷의 패드가 몇 덩어리인지 세어 (덩어리 수 - 1) 을 미연결로 봄
+        c = b.GetConnectivity()
+        rest = {p.m_Uuid.AsString(): p for p in b.GetPads() if p.GetNetname() == name}
+        clusters = 0
+        while rest:
+            clusters += 1
+            first = rest.pop(next(iter(rest)))
+            for x in c.GetConnectedItems(first):
+                rest.pop(x.m_Uuid.AsString(), None)
+        return max(clusters - 1, 0)
+    watch = names | {r["net"] for r in plan.get("rip", [])}
+    b.BuildConnectivity()
+    before = {n: unrouted(n) for n in watch}  # 지우기 전 미연결. 저장 전에 이보다 늘어난 넷이 있으면 저장 안 함
 
     # 4-2. 재배선: 지울 항목은 메모리에서만 지우고 저장 전까지 파일은 그대로
     if replace:
@@ -258,6 +313,24 @@ def run_board(plan, path, check_only, replace):
                         pcbnew.ToMM(e.GetPosition().x), pcbnew.ToMM(e.GetPosition().y))
                     bad.append("간격 %s ↔ %s %s%s < %.2fmm" % (desc(it), label, nn, pos, need))
                     break
+    # 4-4-1. 보드 외곽 밖, 외곽선과 간격, 트랙/비아 금지 룰 영역 (routegen 과 같은 기준)
+    outlines, edges = board_outline(b, pcbnew)
+    edge_clr = pcbnew.ToMM(ds.m_CopperEdgeClearance)
+    keep = [z for z in b.Zones() if z.GetIsRuleArea()]
+    for it, lids, shp in segs:
+        p, q = it[3], it[4] or it[3]
+        if outlines and not all(any(inside(x, o) for o in outlines) for x in (p, q)):
+            bad.append("외곽 밖 %s" % desc(it))
+        elif not edge_ok(p, q, it[5], edges, edge_clr):
+            bad.append("외곽 간격 %s < %.2fmm" % (desc(it), edge_clr))
+        for z in keep:
+            if it[0] == "via":
+                hit = z.GetDoNotAllowVias() and z.Outline().Collide(mm(*p), nm(it[5] / 2))
+            else:
+                hit = z.GetDoNotAllowTracks() and z.IsOnLayer(lids[0]) and z.Outline().Collide(pcbnew.SEG(mm(*p), mm(*q)), nm(it[5] / 2))
+            if hit:
+                bad.append("금지 영역 %s (%s)" % (desc(it), z.GetZoneName() or "이름 없음"))
+                break
     # 4-5. 보고
     print("간격 검사: 계획 %d개 · 위반 %d" % (len(items), len(bad)))
     show(bad)
@@ -271,6 +344,8 @@ def run_board(plan, path, check_only, replace):
     n = 0
     for r in plan["routes"]:
         for (x1, y1), (x2, y2) in zip(r["pts"], r["pts"][1:]):
+            if (x1, y1) == (x2, y2):
+                continue
             t = pcbnew.PCB_TRACK(b)
             t.SetStart(mm(x1, y1)); t.SetEnd(mm(x2, y2)); t.SetWidth(nm(r["width"]))
             t.SetLayer(layer(r["layer"])); t.SetNet(net(r["net"]))
@@ -282,31 +357,27 @@ def run_board(plan, path, check_only, replace):
         b.Add(o); n += 1
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
 
-    # 4-7. 연결 확인: 넷의 패드가 몇 덩어리인지 세어 (덩어리 수 - 1)을 미연결로 봄
+    # 4-7. 연결 확인. 존 없는 넷의 미연결이 생성 전보다 늘면(rip, --replace-nets 로 지운 연결을 plan 이 다시 잇지 못함) 저장 안 함
     b.BuildConnectivity()
-    c = b.GetConnectivity()
     zone_nets = {z.GetNetname() for z in b.Zones()}
-    pads = {}
-    for p in b.GetPads():
-        pads.setdefault(p.GetNetname(), []).append(p)
-    unconn = 0
-    for name in sorted(names | {r["net"] for r in plan.get("rip", [])}):
-        rest = {p.m_Uuid.AsString(): p for p in pads.get(name, [])}
-        clusters = 0
-        while rest:
-            clusters += 1
-            first = rest[next(iter(rest))]
-            rest.pop(first.m_Uuid.AsString())
-            for x in c.GetConnectedItems(first):
-                rest.pop(x.m_Uuid.AsString(), None)
-        k = max(clusters - 1, 0)
+    unconn, worse = 0, []
+    for name in sorted(watch):
+        k = unrouted(name)
         if name in zone_nets:
             print("%s: 미연결 %d (존 채움 뒤 확인)" % (name, k))
         else:
             print("%s: 미연결 %d" % (name, k))
             unconn += k
+            if k > before[name]:
+                worse.append("%s %d→%d" % (name, before[name], k))
+    if worse:
+        print("→ 미연결이 생성 전보다 늘어 저장 안 함 (보드 파일 그대로): %s" % ", ".join(worse))
+        print("  지운 연결을 다시 잇는 경로를 같은 plan 에 넣고 다시 실행")
+        return unconn
+    # 4-8. 저장. 바로 전 파일을 .bak 으로 남김 (되돌리기: .bak 을 원래 이름으로 복사)
+    shutil.copy2(path, path + ".bak")
     pcbnew.SaveBoard(path, b)
-    print("생성", n, "→", path)
+    print("생성", n, "→", path, "(이전 파일: %s.bak)" % os.path.basename(path))
     return unconn
 
 
@@ -333,7 +404,7 @@ def run_ipc(plan, replace):
             die("넷 없음: %s (보드의 넷 이름은 /SDA 처럼 / 가 붙을 수 있음)" % n)
     if plan.get("rip"):
         die("rip 은 닫힌 파일(--board)만 지원")
-    print("간격 검사 없음(열린 보드 방식)")
+    print("간격 검사 없음(열린 보드 방식). 넣은 뒤 DRC 로 확인하거나, 저장하고 닫은 보드에 --board 로 넣으면 간격까지 검사함")
     if replace:
         old = [t for t in b.get_tracks() if t.net.name in names] + [v for v in b.get_vias() if v.net.name in names]
         b.remove_items(old)

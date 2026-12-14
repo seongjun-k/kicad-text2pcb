@@ -12,7 +12,7 @@
 #   --no-vias 비아를 쓰지 않음 (같은 층 경로만, 팬아웃도 안 함)
 #   --no-fanout 존 넷 팬아웃을 만들지 않음
 #   --no-maze 격자 탐색(아래 후보 목록 맨 끝 단계)을 쓰지 않음
-# 기본 제외: 구리 존이 있는 넷(존으로 이어짐), 차동쌍(이름 끝이 +/-, _P/_N, DP/DN 로 짝지어진 넷. 길이 맞춰 따로 그림)
+# 기본 제외: 구리 존이 있는 넷(존으로 이어짐), 차동쌍(gate.py 4 의 이름 규칙으로 짝지어진 넷. 길이 맞춰 따로 그림)
 # 팬아웃(기본 켬): 존 넷의 SMD 패드 중 패드 층에 같은 넷 존이 없는 것(4층 안쪽 면, 2층 반대면 존)은 존에 안 닿으므로
 #   패드 중심에서 45° 배수 방향 짧은 선(패드 가장자리 밖 0.6~2mm) 끝에 비아 하나를 둠. 몸체 바깥쪽 방향 먼저, 막히면 옆·안쪽
 #   이미 이어진 패드 덩어리(같은 부품 GND 핀끼리 등)는 비아 하나. 비아·관통 패드가 붙었거나 존 층 패드가 있는 덩어리는 건너뜀
@@ -42,7 +42,8 @@
 # 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re, heapq, time
-from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show
+from gate import diff_pair_nets
+from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline
 
 SPLITS = (0.5, 0.25, 0.75)   # 두 번 꺾임 경로에서 첫 직선이 차지하는 비율 후보
 DETOURS = (0.5, 1.0, 2.0)    # 직선 우회 때 옆으로 비키는 거리 [mm] (임의 값, 보드 밀도 보고 조정 필요)
@@ -51,7 +52,6 @@ DIRS8 = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
 EPS = 1e-6                   # 길이 0 판정 [mm]
 VIA_RINGS = (1.0, 1.5, 2.0, 3.0, 4.0)  # 끝점 둘레 비아 후보 거리 [mm] (4층 면 층 제외 시험 보드에서 3·4mm 가 필요했음, 2026-12-07)
 VIA_PAIRS = 100              # 비아 2개 조합을 시도하는 최대 수 (실행 시간 상한, 같은 시험에서 60 은 부족)
-DIFF_SUFFIX = (("+", "-"), ("_P", "_N"), ("DP", "DN"))
 FAN_LENS = (0.6, 1.0, 1.5, 2.0)  # 팬아웃 비아 중심의 패드 가장자리 밖 거리 [mm] (임의 값, 시험 보드 보고 조정 필요)
 MAZE_PITCH = 0.1             # 격자 탐색 격자 간격 [mm] (전역 격자, 원점 (0, 0). 임의 값, 시험 보드 보고 조정 필요)
 MAZE_MARGIN = 6.0            # 격자 탐색 창 = 두 끝 외접 사각형 + 이 여유 [mm] (3.0 은 2층 시험 보드에서 우회로가 창 밖이라 못 찾는 연결이 있었음, 2026-12-10)
@@ -376,14 +376,8 @@ def legs_ok(legs, vs, a, b, blocked, via_ok, sep):
 
 # 2. 넷 고르기·연결 순서 (순수 파이썬)
 def diff_nets(names):
-    # 2-1. 이름 끝이 +/-, _P/_N, DP/DN 로 짝지어지는 차동쌍 넷 집합을 돌려주는 함수 (대소문자 무시)
-    up = {n.upper(): n for n in names}
-    out = set()
-    for u, n in up.items():
-        for p, q in DIFF_SUFFIX:
-            if u.endswith(p) and u[:-len(p)] + q in up:
-                out |= {n, up[u[:-len(p)] + q]}
-    return out
+    # 2-1. 차동쌍 넷 이름 집합을 돌려주는 함수 (판별 규칙은 gate.py 4 와 같음)
+    return {n for _, p, q in diff_pair_nets(names) for n in (p, q)}
 
 
 def foot(p, a, b):
@@ -654,21 +648,6 @@ def fan_all(fans, blocked_board, clr_of, via):
     return routes, vias, fails
 
 
-def edge_ok(p, q, w, edges, margin):
-    # 2-14. 세그먼트가 외곽선 변들과 (폭/2 + margin) 이상 떨어져 있는지 보는 함수 (외곽 안쪽인지는 따로 확인)
-    return all(seg_seg(p, q, e1, e2) >= w / 2 + margin for e1, e2 in edges)
-
-
-def inside(p, poly):
-    # 2-15. 점이 다각형(꼭짓점 목록) 안에 있는지 보는 함수 (반직선 교차 수)
-    n, c = len(poly), False
-    for i in range(n):
-        (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
-        if (y1 > p[1]) != (y2 > p[1]) and p[0] < x1 + (p[1] - y1) * (x2 - x1) / (y2 - y1):
-            c = not c
-    return c
-
-
 # 3. 자체 점검
 def selftest():
     def ok45(c):
@@ -836,10 +815,6 @@ def selftest():
     assert len(e) == 2 and {(p[0], q[0]) for p, q in e} == {("A", "C"), ("D", "B")}, e
     assert layer_order({"F.Cu", "B.Cu"}, {"F.Cu", "B.Cu", "In1.Cu"}, None) == ["F.Cu", "B.Cu"]
     assert layer_order({"F.Cu"}, {"F.Cu"}, "B.Cu") == []
-    sq = [(0, 0), (10, 0), (10, 10), (0, 10)]
-    assert inside((5, 5), sq) and not inside((11, 5), sq)
-    edges = list(zip(sq, sq[1:] + sq[:1]))
-    assert edge_ok((2, 5), (8, 5), 0.2, edges, 0.3) and not edge_ok((0.2, 5), (8, 5), 0.2, edges, 0.3)
     print("selftest 통과")
 
 
@@ -993,16 +968,7 @@ def run(argv):
     via_keep = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowVias()]
     h2h = to(ds.m_HoleToHoleMin)
     vlist = list(ds.m_ViasDimensionsList)
-    poly = pcbnew.SHAPE_POLY_SET()
-    outlines, edges = [], []
-    if b.GetBoardPolygonOutlines(poly, True):
-        for i in range(poly.OutlineCount()):
-            chains = [poly.Outline(i)] + [poly.Hole(i, j) for j in range(poly.HoleCount(i))]
-            for k, ch in enumerate(chains):
-                pts = [(to(ch.CPoint(j).x), to(ch.CPoint(j).y)) for j in range(ch.PointCount())]
-                edges += list(zip(pts, pts[1:] + pts[:1]))
-                if k == 0:
-                    outlines.append(pts)
+    outlines, edges = board_outline(b, pcbnew)
     edge_clr = to(ds.m_CopperEdgeClearance)
     shapes = {}
 
