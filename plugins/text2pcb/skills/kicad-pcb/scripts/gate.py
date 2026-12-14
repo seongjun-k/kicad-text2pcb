@@ -15,6 +15,7 @@ ITEMS_MAX = 20     # [개] gate.json 에 적는 위반 항목 수 상한
 Z_FRAC_MIN = 0.8   # 팬아웃을 뺀 차동쌍 길이 중 목표 임피던스 안이어야 하는 비율
 SCREEN_MAX = 26    # [줄] 화면 상한
 MODEL_FIX = "라이브러리에 STEP 이 없으면 다른 풋프린트, 또는 KiCad demos 폴더의 같은 이름 STEP 을 프로젝트 3d/ 로 복사 후 kce pcb model set"
+KCE = shutil.which("kce")  # 없으면 kce 검사는 SKIPPED
 REPORT_LANG = "최종 보고는 사용자가 처음 요청한 언어로 작성 (이 파일들의 언어가 아님)"
 RUN_TIMEOUT = 300  # [s] 외부 명령 하나의 제한 시간 (임의 값, 큰 보드에서 확인 후 조정 필요)
 
@@ -43,19 +44,31 @@ def verdict(checks, zones=()):
     return ("통과(검사 없음 구간 있음)" if zones else "통과"), 0
 
 
-# 4. 차동쌍 이름 판별: 끝이 P/N 또는 +/- 이고 짝이 모두 있는 넷의 기준 이름 목록
+# 4. 차동쌍 이름 판별 (gate, boardcheck, routegen 공용). 대소문자 무시, 앞의 / 무시.
+#    끝 글자가 P/N 또는 +/- 이고 그 앞이 D(맨 앞, _ 나 USB 뒤, 숫자 하나 붙어도 됨), TX, RX, CLK, _ 로 끝나는 이름만 봄:
+#    USB_DP/DN, D+/D-, ETH_TXP/TXN, RX+/RX-, CLK_P/CLK_N, MIPI_D0P/D0N.
+#    BAT+/BAT-, VIN+/VIN-, VREF+/-, IN+/IN-, VOUTP/VOUTN 같은 전원, 아날로그 넷은 차동쌍이 아님
+DIFF_RE = re.compile(r"^(.*(?:(?:^|_|USB)D\d?|TX\d?|RX\d?|CLK|_))([PN+-])$")
+
+
+def diff_pair_nets(names):
+    # 4-1. (기준 이름, P 넷, N 넷) 목록을 돌려주는 함수. 넷 이름은 받은 그대로
+    up = {}
+    for n in names:
+        up.setdefault(n.lstrip("/").upper(), n)
+    out = []
+    for u, n in sorted(up.items()):
+        m = DIFF_RE.match(u)
+        if m and m.group(2) in "P+":
+            mate = up.get(m.group(1) + {"P": "N", "+": "-"}[m.group(2)])
+            if mate:
+                out.append((n.lstrip("/")[:-1], n, mate))
+    return out
+
+
 def diff_pairs(names):
-    low = {n.lstrip("/") for n in names}
-    out = set()
-    for n in low:
-        m = re.match(r"^(.*?)(P|N|p|n|\+|-)$", n)
-        if not m or not m.group(1):
-            continue
-        base, s = m.groups()
-        mate = {"P": "N", "N": "P", "p": "n", "n": "p", "+": "-", "-": "+"}[s]
-        if base + mate in low:
-            out.add(base)
-    return sorted(out)
+    # 4-2. 차동쌍 기준 이름 목록을 돌려주는 함수
+    return sorted({base for base, _, _ in diff_pair_nets(names)})
 
 
 # 5. 외부 명령을 돌려 (종료 코드, 표준출력, 표준오류) 를 돌려주는 함수, 실행 못 하면 OSError
@@ -141,7 +154,7 @@ def check_conn(pro, drc_unconn):
 
 # 11. kce pcb score: 몸체 겹침과 외곽 밖 부품은 위반, 연결선 총 길이(hpwl)는 기록만
 #     back = 뒷면 부품 참조 집합. kce 는 면을 구분하지 않으므로 앞면 부품과 뒷면 부품이 위아래로 겹친 쌍은 뺌
-def check_score(pro, nfp, back=()):
+def check_score(pro, nfp, back=(), body_out=None):
     try:
         s = kce(pro, "pcb", "score")
     except RuntimeError as e:
@@ -156,7 +169,12 @@ def check_score(pro, nfp, back=()):
     note = ", ".join(x for x in ("몸체 폴백 %d" % fb if fb else "", "앞뒷면 쌍 %d개 제외" % gone if gone else "") if x)
     a = judge("겹침", nfp, nfp, ov["count"] - gone, note,
               ["%s-%s 면적 %.1f" % (p["a"], p["b"], p["area"]) for p in pairs])
-    b = judge("외곽 밖", nfp, nfp, out["count"], "", [f["reference"] for f in out["footprints"]])
+    refs = [f["reference"] for f in out["footprints"]]
+    if body_out is not None and refs:  # kce 는 코트야드와 금지영역까지 부품 크기로 봄. 몸체+패드(boardcheck)가 안에 있으면 위반 아님
+        real = [r for r in refs if r in body_out]
+        b = judge("외곽 밖", nfp, nfp, len(real), "코트야드만 나간 %d개 제외" % (len(refs) - len(real)) if len(real) < len(refs) else "", real)
+    else:
+        b = judge("외곽 밖", nfp, nfp, out["count"], "", refs)
     return a, b, s["hpwl"]["total"]
 
 
@@ -305,18 +323,15 @@ def run_all(pro):
     checks += [d, u]
     if KCE:
         checks.append(check_conn(pro, unconn))
-        ov, out, values["hpwl_total_mm"] = check_score(pro, nfp, set(g.get("back", ())) if g else ())
-        if g is not None and out["status"] == FAIL:  # kce 는 코트야드·금지영역까지 부품 크기로 봄. 몸체+패드가 안에 있으면 위반 아님
-            real = [r for r in out["items"] if r in g["outside"]]
-            out = judge("외곽 밖", nfp, nfp, len(real), "코트야드만 나간 %d개 제외" % (len(out["items"]) - len(real)), real)
+        ov, out, values["hpwl_total_mm"] = check_score(pro, nfp, set(g.get("back", ())) if g else (),
+                                                       set(g["outside"]) if g is not None else None)
         md = check_models(pro, nfp)
         if g is not None and g.get("nomodel") and md["status"] != SKIP:  # kce 는 모델 파일이 없는 것만 봄. 모델 항목 자체가 없는 실장 부품을 더함
             md = judge("3D 모델", nfp, md["checked"] + len(g["nomodel"]), md["violations"] + len(g["nomodel"]), MODEL_FIX,
                        md["items"] + ["%s 모델 항목 없음" % r for r in g["nomodel"]])
         checks += [ov, out, md]
     else:
-        why = "kce 를 찾지 못함(PATH)"
-        checks += [res(n, SKIP, reason=why) for n in ("연결(kce)", "겹침", "외곽 밖", "3D 모델")]
+        checks += [res(n, SKIP, reason="kce 를 찾지 못함(PATH)") for n in ("연결(kce)", "겹침", "외곽 밖", "3D 모델")]
     checks.append(check_layout(pcb, nfp))
     checks += check_geom(g, why)
     checks.append(check_pinpad(pro, g, why))
@@ -372,9 +387,12 @@ def selftest():
     assert verdict(mk(SKIP, SKIP)) == ("실행 못 함", 2)
     assert judge("a", 5, 5, 0)["status"] == PASS and judge("a", 5, 5, 2)["status"] == FAIL
     assert judge("a", 5, 0, 0)["status"] == NOCOV and judge("a", 5, 3, 0)["excluded"] == 2
-    assert diff_pairs(["/USB_DP", "USB_DN", "D+", "D-", "VBUS", "GND", "EN", "VIN", "CLK_P", "CLK_n", "+3V3", "RX+", "TX-"]) == ["D", "USB_D"]
+    assert diff_pairs(["/USB_DP", "USB_DN", "D+", "D-", "VBUS", "GND", "EN", "VIN", "CLK_P", "CLK_n", "+3V3", "RX+", "TX-"]) == ["CLK_", "D", "USB_D"]
     assert diff_pairs(["/ETH_TXP", "/ETH_TXN"]) == ["ETH_TX"]
     assert diff_pairs(["SCL", "SDA", "Net-(U1A-K)", "unconnected-(P5-Pad1)", "P", "N"]) == []
+    assert diff_pairs(["BAT+", "BAT-", "IN+", "IN-", "VOUTP", "VOUTN", "/LED_EN", "/LED_EP", "VREF+", "VREF-", "LED_RED+", "LED_RED-"]) == []
+    assert diff_pairs(["SW_N", "SW_P", "MIPI_D0P", "MIPI_D0N", "/HDMI_CLK+", "/HDMI_CLK-", "CLK_P", "CLK_n"]) == ["CLK_", "HDMI_CLK", "MIPI_D0", "SW_"]
+    assert diff_pair_nets(["/USB_DN", "/USB_DP", "GND"]) == [("USB_D", "/USB_DP", "/USB_DN")]
     assert applied_packs(4, ["D+", "D-"], '(footprint "RF_Module:ESP32-S3-WROOM-1"') == ["4layer", "diffpair-usb", "rf-module"]
     assert applied_packs(2, ["SCL"], "") == [] and MAINS_OK.search("- 상용 교류: 허용 [사용자]") and not MAINS_OK.search("상용 교류 없음")
     c = [("U3", ["1", "2", "7", "10"], False), ("R1", ["1", "2"], False), ("H1", [], False), ("U9", ["1"], False), ("J1", ["1"], True), ("U4", ["1", "2"], False)]
@@ -415,11 +433,14 @@ if __name__ == "__main__":
         print("사용: python gate.py <프로젝트 폴더 또는 .kicad_pro>", file=sys.stderr)
         sys.exit(2)
     p = Path(sys.argv[1]).resolve()
-    pro = p if p.suffix == ".kicad_pro" else next(iter(sorted(p.glob("*.kicad_pro"))), None)
+    found = [p] if p.suffix == ".kicad_pro" else sorted(p.glob("*.kicad_pro"))
+    if len(found) > 1:
+        print("폴더에 .kicad_pro 가 여러 개: %s (.kicad_pro 경로로 지정)" % ", ".join(f.name for f in found), file=sys.stderr)
+        sys.exit(2)
+    pro = found[0] if found else None
     if not pro or not pro.is_file() or not pro.with_suffix(".kicad_pcb").is_file():
         print(".kicad_pro 또는 .kicad_pcb 없음: %s" % p, file=sys.stderr)
         sys.exit(2)
-    KCE = shutil.which("kce")
     checks, zones, values = run_all(pro)
     word, code = verdict(checks, zones)
     (pro.parent / "gate.json").write_text(json.dumps(

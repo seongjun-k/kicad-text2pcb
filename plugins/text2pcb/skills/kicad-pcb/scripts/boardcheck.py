@@ -20,7 +20,7 @@ try:
 except ImportError:  # --selftest 는 pcbnew 없이 돎
     pcbnew = None
 import layout, impedance
-from gate import diff_pairs
+from gate import diff_pair_nets
 
 SNAP = 0.01  # [mm] 이 안에서 만나는 끝점은 같은 점으로 봄
 
@@ -241,17 +241,14 @@ def run(path):
     # 6-3. 차동쌍
     names = [n for n in b.GetNetsByName().keys()]
     names = [str(n) for n in names if str(n)]
-    low = {n.lstrip("/"): n for n in names}
     stack = outer_stack(open(path, encoding="utf-8", errors="replace").read())
     assumed = not stack and b.GetCopperLayerCount() == 2
     if assumed:  # 2층은 보드 파일에 stackup 절이 없는 경우가 많아 JLC 기본 2층으로 보고 잼
         stack = {"F.Cu": STACK2_DEFAULT, "B.Cu": STACK2_DEFAULT}
     pairs = []
-    for base in diff_pairs(names):
-        for sp, sn in (("P", "N"), ("p", "n"), ("+", "-")):
-            if base + sp in low and base + sn in low:
-                pairs.append(dict(measure_pair(b, base, low[base + sp], low[base + sn], K["diffpair_skew_mm"], stack, K["diffpair_z_ohm"], K["diffpair_z_tol"]),
-                                  z_stack_assumed=assumed))
+    for base, pn, nn in diff_pair_nets(names):
+        pairs.append(dict(measure_pair(b, base, pn, nn, K["diffpair_skew_mm"], stack, K["diffpair_z_ohm"], K["diffpair_z_tol"]),
+                          z_stack_assumed=assumed))
     # 실장 부품(SMD·스루홀 속성)인데 3D 모델 항목이 아예 없는 풋프린트. 장착 구멍처럼 속성 없는 것은 제외
     nomodel = sorted(f.GetReference() for f in b.GetFootprints()
                      if f.GetAttributes() & (pcbnew.FP_SMD | pcbnew.FP_THROUGH_HOLE) and len(f.Models()) == 0)
