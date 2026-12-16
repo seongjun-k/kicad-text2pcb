@@ -6,7 +6,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 | Item | Default |
 |---|---|
 | Decoupling | 100nF (X7R) per power pin, one 10µF per rail. Analog supply (VDDA): ferrite bead + 1µF + 10nF |
-| USB-C sink (5V) | 5.1k on CC1·CC2 to GND **each** (tied together fails with e-marker cables). Connect both D+ pins and both D- pins. D+/D- ESD array right next to the connector, TVS on VBUS. Shield to GND (direct or 1M ∥ 4.7nF) |
+| USB-C sink (5V) | 5.1k on CC1·CC2 to GND **each** (tied together fails with e-marker cables). Connect both D+ pins and both D- pins. D+/D- ESD array right next to the connector, TVS on VBUS. An ESD array with a VBUS pin (USBLC6-2) gets 100nF from that pin to GND right at the pin (ST layout figure). Shield to GND (direct or 1M ∥ 4.7nF) |
 | LDO | Input 1~10µF; output per the datasheet's minimum capacitance·ESR. Check dropout (1117 types need over 1V, so no lithium 1-cell → 3.3V) |
 | Reset·enable | 10k pullup + 0.1~1µF. Never leave an enable pin floating |
 | Boot pin | Pullup/pulldown per the MCU strapping table. BOOT·RESET buttons to GND. STM32G0/C0: BOOT0 shares PA14 with SWCLK and ships with option bit nBOOT_SEL=1, so the pin is ignored until firmware or STM32CubeProgrammer clears nBOOT_SEL (a blank chip still starts its bootloader). If you add a BOOT button there, say so in the report |
