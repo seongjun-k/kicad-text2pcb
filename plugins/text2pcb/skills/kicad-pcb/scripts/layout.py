@@ -62,6 +62,10 @@ def box(bb):
     return (mm(bb.GetLeft()), mm(bb.GetTop()), mm(bb.GetRight()), mm(bb.GetBottom()))
 
 
+def inset_part(ref, fpid):  # 꽂는 입구가 없는 가장자리 부품(위에서 누르는 버튼, 핀 헤더/소켓): 변에 붙이는 대신 edge_inset_mm 안쪽
+    return bool(re.search(r"PinHeader|PinSocket", fpid) or (ref.startswith("SW") and not re.search(r"side|hori|right", fpid, re.I)))
+
+
 def grow(r, d):
     return (r[0] - d, r[1] - d, r[2] + d, r[3] + d)
 
@@ -149,6 +153,8 @@ def check(b):
             side[ref] = s
             if gaps[s] > K["edge_gap_mm"]:
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.1fmm(가까운 변 %s), %.1fmm 안이어야 꽂거나 누를 수 있음" % (ref, gaps[s], s, K["edge_gap_mm"])))
+            elif gaps[s] < K["edge_inset_mm"] - 1e-6 and inset_part(ref, f.GetFPIDAsString()):
+                bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), 버튼과 핀 헤더는 %.1fmm 이상 안쪽이어야 기판 분리 때 손상되지 않음" % (ref, gaps[s], s, K["edge_inset_mm"])))
         if f.IsFlipped() and f.GetAttributes() & pcbnew.FP_SMD and not K["bottom_smd"]:
             bad.append(("배치 뒷면", "%s: 뒷면 SMD, 윗면이어야 JLC 단면 조립으로 주문됨(양면 조립이 꼭 필요하면 design-rules.json 에 bottom_smd: true 와 이유)" % ref))
         if f.GetOrientationDegrees() % 90:
@@ -453,6 +459,9 @@ def selftest():
         cfg = load_cfg(d)
         assert set(cfg) - {"_설명"} == set(cfg["_설명"]), set(cfg) ^ set(cfg["_설명"])
         re.compile(cfg["edge_parts"]); re.compile(cfg["power_net"])
+        assert cfg["edge_inset_mm"] < cfg["edge_gap_mm"]
+        assert inset_part("SW1", "Button_Switch_SMD:SW_SPST_TL3342") and not inset_part("SW1", "Button_Switch_SMD:SW_SPST_EVQP7A_SideActuated")
+        assert inset_part("J2", "Connector_PinHeader_2.54mm:PinHeader_1x20_P2.54mm_Vertical") and not inset_part("J1", "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12")
         with open(os.path.join(d, RULES), "w", encoding="utf-8") as fh:
             json.dump({"decap_max_mm": 5.0, "_메모": 1}, fh)
         assert load_cfg(d)["decap_max_mm"] == 5.0 and load_cfg(d)["edge_gap_mm"] == cfg["edge_gap_mm"]

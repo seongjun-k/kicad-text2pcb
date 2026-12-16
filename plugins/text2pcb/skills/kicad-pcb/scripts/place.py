@@ -441,7 +441,8 @@ def make_plan(parts, B, n_holes, forced, K):
         rots = {r: edge_rot(parts[r], s) for r in refs}
         lo, hi = (B[0], B[2]) if s in ("top", "bottom") else (B[1], B[3])
         for r, c in zip(refs, spread([along(parts[r], s) for r in refs], lo, hi)):
-            pz = edge_try(parts[r], rots[r], s, c, parts[r]["court"], occ, B, holes, K, hi - lo)
+            court = grow(parts[r]["court"], K["edge_inset_mm"]) if layout.inset_part(r, parts[r]["fpid"]) else parts[r]["court"]
+            pz = edge_try(parts[r], rots[r], s, c, court, occ, B, holes, K, hi - lo)
             if pz:
                 put(pz)
                 desc.append("%s=%s" % (r, SIDE_KO[s]))
@@ -624,6 +625,7 @@ def selftest():
     for r, z in pl.items():
         assert inside(z["solid"], B) and all(dist(z["solid"], hx, hy) >= K["hole_keep_mm"] for hx, hy in hole_pts(B, 4, 3.5)), r
     assert pl["J1"]["court"][3] <= 145 and 145 - pl["J1"]["court"][3] < K["edge_gap_mm"] and pl["U1"]["solid"][1] >= 100 and pl["U1"]["rot"] == 0
+    assert K["edge_inset_mm"] - 1e-9 <= pl["SW1"]["court"][0] - B[0] < K["edge_gap_mm"], pl["SW1"]["court"]  # 버튼은 변에서 edge_inset_mm 안쪽
     # 9-1) 회로도에서 온 H1·H2 가 있으면 --holes 0 이어도 둘 다 모서리로 옮기고 새로 만들지 않음
     p2 = dict(parts, H2=dict(parts["H1"], ref="H2"))
     st = make_plan(p2, B, 0, {}, K)["steps"]
