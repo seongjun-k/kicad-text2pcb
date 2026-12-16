@@ -128,6 +128,13 @@ def power_box(ex, ey, lib, angle, net):
     return (ex - h, ey - L, ex + h, ey) if up else (ex - h, ey, ex + h, ey + L)
 
 
+def field_clashes(obst):
+    """보이는 Reference·Value 글자가 다른 부품의 글자나 몸체와 겹치는 곳 목록을 돌려주는 함수(자기 핀과의 겹침은 수동 부품마다 걸려 보지 않음)"""
+    fields = [o for o in obst if o[2] and not o[3]]
+    out = ["%s ↔ %s" % (a[1], b[1]) for i, a in enumerate(fields) for b in fields[i + 1:] if a[2] != b[2] and hit(a[0], b[0])]
+    return out + ["%s ↔ %s" % (a[1], b[1]) for a in fields for b in obst if b[3] and a[2] != b[2] and hit(a[0], b[0])]
+
+
 def seg_box(x0, y0, x1, y1):
     return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
@@ -251,6 +258,12 @@ def selftest():
     assert power_box(0, 0, "power:+3V3", 0, "+3V3") == (-2.54, -5.08, 2.54, 0)
     assert power_box(0, 0, "power:GND", 0, "GND")[3] == 5.08 and power_box(0, 0, "power:GND", 180, "GND")[1] == -5.08
     assert body_box([L(0, 0), L(0, 5.08)], (5, 2.54)) == (0, -2.54, 2.54, 7.62)
+    # 글자 겹침: 다른 부품의 글자·몸체만, 자기 몸체와 라벨은 빼고 봄
+    fb = lambda r: (body_box([L(0, 0), L(0, 5.08)], (0, 0)), r + " 몸체", r, True)
+    ob = [((0, 0, 5, 1.27), "H1 Value", "H1", False), ((4, 0, 9, 1.27), "H2 Value", "H2", False), ((0, 2, 3, 3), "H1 Reference", "H1", False),
+          ((10, 0, 12, 1), "라벨 X", None, False), fb("C1")]
+    assert field_clashes(ob) == ["H1 Value ↔ H2 Value", "H1 Value ↔ C1 몸체", "H1 Reference ↔ C1 몸체"], field_clashes(ob)
+    assert field_clashes([((0, 0, 5, 1.27), "C1 Value", "C1", False), fb("C1")]) == []
     # 자리 고르기: 비면 기본 자리, 심볼 자리에 글자가 있으면 선을 늘림, 가로 핀은 심볼을 뒤집음, fixed 는 그대로 두고 겹침 알림
     up = {"x": 0, "y": 0, "outward": [0, -1]}
     assert pick_spot(up, "+3V3", "power:+3V3", STUB, False, [], "U1") == (STUB, 0, None)
@@ -376,6 +389,7 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     at, texts = sch_texts(text, style.get("fields"))
     obst = [(b, d, r, False) for b, d, r in texts] + [(body_box(got[r], at.get(r, (0, 0))), r + " 몸체", r, True) for r in refs if r in at]
     xy = lambda x, y: "%g,%g" % (round(x, 3), round(y, 3))
+    clash = ["글자 " + c for c in field_clashes(obst)]
     if "power_wires" not in style and style.get("auto_power_wires", True):
         pnet = {p: n for n in power for p in nets[n] if p in pins}
         pwires, skip = bundle(pins, pnet)  # 다른 넷 핀도 넘겨야 그 핀을 사이에 둔 쌍을 거름
@@ -383,7 +397,7 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
             print("전원 핀 자동 묶음 %d쌍: %s" % (len(pwires), " ".join("%s-%s" % (a, b) for a, b, _ in pwires)))
 
     # 3) 전원 심볼(핀마다 짧은 선, 겹치면 늘리거나 뒤집음), PWR_FLAG, 실선, 실선 넷 이름표, 블록 제목, 표제란
-    steps, done, clash = [], set(), []
+    steps, done = [], set()
     edge = edge_boxes(style.get("paper", "A4"))  # 깃발에만 적용(전원 심볼은 부품 바로 옆이라 테두리 판정을 넣지 않음)
     lines = line_boxes(text, pins)  # 깃발 선 판정용 선·핀 점, 깃발 선을 그리는 대로 더함
     spots, stubs = {}, {}  # 넷별 전원 심볼 자리 [(핀, ex, ey, lib)], 핀별 전원 심볼 선 상자
