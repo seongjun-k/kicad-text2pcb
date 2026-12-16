@@ -645,26 +645,28 @@ def fan_all(fans, blocked_board, clr_of, via):
     # 2-13. 존 넷 SMD 패드마다 짧은 45° 선 끝에 비아 하나를 두어 면 층까지 잇는 (routes, vias, 실패 목록)을 돌려주는 함수
     #       fans = [(넷, 폭, [패드...])], 패드 = (이름, (x, y), 층 집합, (반폭, 반높이), 몸체 중심, SMD 여부), 덩어리마다 하나
     #       덩어리 안 패드를 차례로 시도해 하나가 성공하면 끝. 큰 패드(짧은 변 ≥ FAN_IN_PAD × 비아 지름)는 패드 안 비아를 먼저 시도
+    #       선 폭은 넷 폭과 패드 짧은 변 중 작은 값 (0.4mm 피치 QFN 전원 핀에 넷 폭 0.4 를 쓰면 옆 핀과 간격이 안 나옴)
     routes, vias, placed, fails = [], [], [], []
-    for net, w, pads in fans:
-        blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
+    for net, w0, pads in fans:
         d, drill = via["size"](net)
         got = None
         for name, xy, lays, half, body, _ in pads:
             lay = next(iter(lays))
+            w = round(min(w0, 2 * min(half)), 4)
+            blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
             if 2 * min(half) >= FAN_IN_PAD * d and via_ok(xy):
-                got = (None, xy)
+                got = (None, xy, w)
                 break
             for v in fan_spots(xy, half, body):
                 if via_ok(v) and not blocked(lay, xy, v):
-                    got = (lay, v)
+                    got = (lay, v, w)
                     break
             if got:
                 break
         if not got:
             fails.append((net, ",".join(p[0] for p in pads), "둘 곳 없음"))
             continue
-        lay, v = got
+        lay, v, w = got
         if lay:
             routes.append({"net": net, "layer": lay, "width": w, "pts": [list(xy), list(v)]})
             placed.append(("seg", net, lay, xy, v, w))
@@ -774,6 +776,9 @@ def selftest():
     rs, vs, fl = fan_all([("GND", 0.2, [("Y1.2", (0.0, 0.0), {"F.Cu"}, (0.7, 0.6), (0.0, 0.0), True)])],
                          lambda *a: True, lambda n: 0.15, vd)
     assert not vs and fl, vs                                                                 # 크리스털 패드 1.2mm 에는 패드 안 비아 안 둠
+    rs, vs, fl = fan_all([("+3V3", 0.4, [("U1.1", (1.0, 0.0), {"F.Cu"}, (0.4, 0.1), (0.0, 0.0), True)])],
+                         lambda *a: False, lambda n: 0.15, vd)
+    assert rs[0]["width"] == 0.2, rs                                                         # 좁은 QFN 핀은 넷 폭 대신 패드 폭
     # 팬아웃 뒤 연결: pre 항목은 장애물이자 결과 앞부분
     rs2, vs2, fl = route_all([("A", 0.2, pad("U1.1", 1.9, -2), pad("U2.1", 1.9, 2))], lambda *a: False, lambda n: 0.15,
                              pre=fan_all(fan, lambda *a: False, lambda n: 0.15, vd)[:2])
