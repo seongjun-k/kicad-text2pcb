@@ -125,6 +125,19 @@ def board_outline(b, pcbnew):
     return outlines, edges
 
 
+def hole_of(e, pcbnew):
+    # 1-9. 패드/비아의 구멍을 (끝1, 끝2, 반지름) [mm] 으로 돌려주는 함수 (긴 구멍은 두 끝 사이 선분, 구멍 없으면 None)
+    to = pcbnew.ToMM
+    if e.Type() == pcbnew.PCB_VIA_T:
+        c = (to(e.GetPosition().x), to(e.GetPosition().y))
+        return c, c, to(e.Cast().GetDrillValue()) / 2
+    if e.Type() == pcbnew.PCB_PAD_T and e.GetDrillSize().x > 0:
+        h = e.GetEffectiveHoleShape()
+        s = h.GetSeg()
+        return (to(s.A.x), to(s.A.y)), (to(s.B.x), to(s.B.y)), to(h.GetWidth()) / 2
+    return None
+
+
 # 2. 각도·꺾임 검사
 def angle_check(plan):
     # 2-1. 세그먼트 각도(45° 배수)와 꺾임(45° 이하)을 검사해 위반 문장 목록을 돌려주는 함수
@@ -296,6 +309,8 @@ def run_board(plan, path, check_only, replace):
             for x, y in plan.get("pad_vertices", []) if not any(p.HitTest(mm(x, y)) for p in b.GetPads())]
     obst = [("패드 %s.%s" % (p.GetParentFootprint().GetReference(), p.GetNumber()), p)
             for p in b.GetPads()] + [("비아" if t.Type() == pcbnew.PCB_VIA_T else "트랙", t) for t in b.GetTracks()]
+    hole_clr = pcbnew.ToMM(ds.m_HoleClearance)  # 다른 넷 구멍(NPTH 포함)과 구리 사이 [mm]
+    holes = {id(e): hole_of(e, pcbnew) for _, e in obst}
     for it, lids, shp in segs:
         x0, y0 = it[3]
         x1, y1 = it[4] or it[3]
@@ -303,6 +318,10 @@ def run_board(plan, path, check_only, replace):
             if e.GetNetname() == it[1]:
                 continue
             need = max(clr_of(it[1]), clr_of(e.GetNetname()))
+            h = holes[id(e)]
+            if h and seg_seg(it[3], it[4] or it[3], h[0], h[1]) < it[5] / 2 + h[2] + hole_clr - 1e-6:
+                bad.append("구멍 간격 %s ↔ %s 구멍 < %.2fmm" % (desc(it), label, hole_clr))
+                continue
             pad = it[5] / 2 + need
             box = (min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad)
             bb = e.GetBoundingBox()

@@ -31,7 +31,7 @@
 #     양 끝은 끝점에서 곧게 나온 뒤 짧게 꺾어 격자에 잇고, 정확한 충돌 검사를 다시 통과한 경로만 채택. 못 찾으면 실패로 남김 (--no-maze 로 끔)
 #     끝점에서 0.1mm 도 곧게 못 나오는 패드(좁은 패드 열 사이가 간격에 막힘)는 격자 탐색도 못 함
 # 뜯어 다시 그리기: 못 만든 연결이 팬아웃만 있는 판에서는 그려지면, 그 경로와 부딪히는 먼저 그린 연결(2개 → 4개 → 6개 이하 순)을 지우고
-#   못 만든 연결을 먼저 그린 뒤 지운 연결을 다시 그림. 모두 다시 그려질 때만 채택하고, 아니면 되돌림 (최대 40초 더 걸림, 기본 꺼짐: RIPUP_CAPS)
+#   못 만든 연결을 먼저 그린 뒤 지운 연결을 다시 그림. 모두 다시 그려질 때만 채택하고, 아니면 되돌림 (최대 약 90초 더 걸림: RIPUP_SECONDS)
 #   혼자 그린 경로는 보통 후보를 먼저 쓰고, 안 되면 다른 넷 경로가 지나는 칸에 비용을 더한 격자 탐색 경로로 다시 시도
 #   비아는 관통 비아만 씀. 블라인드·베리드 비아는 제조 비용이 커서 지원하지 않음 (관통 비아는 안쪽 면 존이 비켜 채워짐)
 #   모든 세그먼트는 45° 배수, 꺾임은 45° 이하(route.py 검사와 같은 규칙)
@@ -43,7 +43,7 @@
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re, heapq, time
 from gate import diff_pair_nets
-from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline
+from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of
 
 SPLITS = (0.5, 0.25, 0.75)   # 두 번 꺾임 경로에서 첫 직선이 차지하는 비율 후보
 DETOURS = (0.5, 1.0, 2.0)    # 직선 우회 때 옆으로 비키는 거리 [mm] (임의 값, 보드 밀도 보고 조정 필요)
@@ -64,9 +64,12 @@ MAZE_JOG = 0.6               # 끝점에서 곧게 나온 점과 격자 칸 사�
 MAZE_VIA_STEP = 2            # 격자 탐색 비아 후보 위치 간격 (격자 칸 수. 2 = 0.2mm 간격)
 MAZE_SLACK = 0.02            # 격자 점유 판정에 더하는 여유 [mm] (격자 점 사이 세그먼트가 간격을 살짝 파고드는 것 방지)
 FAN_IN_PAD = 3.0             # 패드 짧은 변이 비아 지름의 이 배수 이상인 큰 패드(노출 패드, 탭)에만 패드 안 비아를 둠. 2.0 은 크리스털 패드 1.2mm 에도 0.5 비아가 들어감 (2026-12-10)
-RIPUP_CAPS = ()              # 뜯어 다시 그리기 회차별 최대 연결 수, 기본 꺼짐. (2, 4, 6) 으로 켜면 남는 연결은 줄지만 RP2040 예시 보드 전체 실행이 켬 $15.1~15.6 / 끔 $13.8 (2026-12-12 측정)
-RIPUP_SECONDS = 40           # 뜯어 다시 그리기에 쓰는 시간 상한 [s] (에이전트 셸 기본 제한 2분 안에 끝나게. 사례 4 보드 첫 배선 39s, 2026-12-11)
+RIPUP_CAPS = (2, 4, 6)      # 뜯어 다시 그리기 회차별 최대 연결 수 (() 이면 안 함). 예시 보드 4종 못 만든 연결 합계 끔 22개 → 켬 9개 (2026-12-17 측정)
+RIPUP_SECONDS = 90           # 뜯어 다시 그리기에 쓰는 시간 상한 [s] (4층 RP2040 보드에서 40 은 남는 연결 5개, 90 은 4개, 전체 실행 약 130s, 2026-12-17 측정)
 MAZE_SOFT = 1.0              # 뜯을 연결을 고를 때 다른 넷 경로가 지나는 칸에 더하는 비용 [mm 길이 환산] (칸 0.1mm 의 10배, 트랙 하나 가로지르기 ≈ 6mm 우회, 임의 값)
+PH_CELL = 1.0                # plan_hit 칸 색인 한 칸 크기 [mm]
+PH_MIN = 64                  # plan_hit 이 칸 색인을 쓰는 최소 항목 수 (작은 목록은 그냥 훑는 게 빠름, 임의 값)
+_PH = {}                     # id(목록) → [목록, 색인한 항목 수, {(칸 x, 칸 y): [항목]}]
 
 
 # 1. 후보 경로 생성 (순수 파이썬, 단위 mm)
@@ -448,7 +451,29 @@ def plan_hit(it, placed, clr_of):
         q = x[4] if x[0] == "seg" else x[3]
         return min(x[3][0], q[0]) - h, min(x[3][1], q[1]) - h, max(x[3][0], q[0]) + h, max(x[3][1], q[1]) + h
     x0, y0, x1, y1 = box(it)
-    for o in placed:
+    if len(placed) < PH_MIN:
+        near = placed
+    else:  # 큰 목록은 칸 색인으로 가까운 항목만 봄 (같은 목록이 늘어난 만큼만 덧넣음)
+        ent = _PH.get(id(placed))
+        if ent is None or ent[0] is not placed or ent[1] > len(placed):
+            if len(_PH) > 16:
+                _PH.clear()
+            ent = _PH[id(placed)] = [placed, 0, {}]
+        grid = ent[2]
+        for o in placed[ent[1]:]:
+            b, r = box(o), clr_of(o[1])
+            for gx in range(math.floor((b[0] - r) / PH_CELL), math.floor((b[2] + r) / PH_CELL) + 1):
+                for gy in range(math.floor((b[1] - r) / PH_CELL), math.floor((b[3] + r) / PH_CELL) + 1):
+                    grid.setdefault((gx, gy), []).append(o)
+        ent[1] = len(placed)
+        r, seen, near = clr_of(it[1]) + 1e-6, set(), []
+        for gx in range(math.floor((x0 - r) / PH_CELL), math.floor((x1 + r) / PH_CELL) + 1):
+            for gy in range(math.floor((y0 - r) / PH_CELL), math.floor((y1 + r) / PH_CELL) + 1):
+                for o in grid.get((gx, gy), ()):
+                    if id(o) not in seen:
+                        seen.add(id(o))
+                        near.append(o)
+    for o in near:
         if o[1] == it[1] or (o[0] == "seg" and it[0] == "seg" and o[2] != it[2]):
             continue
         ox0, oy0, ox1, oy1 = box(o)
@@ -815,6 +840,14 @@ def selftest():
     assert len(e) == 2 and {(p[0], q[0]) for p, q in e} == {("A", "C"), ("D", "B")}, e
     assert layer_order({"F.Cu", "B.Cu"}, {"F.Cu", "B.Cu", "In1.Cu"}, None) == ["F.Cu", "B.Cu"]
     assert layer_order({"F.Cu"}, {"F.Cu"}, "B.Cu") == []
+    import random   # plan_hit 칸 색인 결과가 전부 훑기와 같은지
+    rnd = random.Random(1)
+    rp = lambda: (round(rnd.uniform(0, 20), 2), round(rnd.uniform(0, 20), 2))
+    many = [("seg", "N%d" % (k % 7), rnd.choice(("F.Cu", "B.Cu")), rp(), rp(), 0.2) if k % 3 else ("via", "N%d" % (k % 7), None, rp(), None, 0.6)
+            for k in range(PH_MIN + 40)]
+    for k in range(200):
+        it = ("seg", "N%d" % (k % 9), "F.Cu", rp(), rp(), 0.2) if k % 2 else ("via", "N%d" % (k % 9), None, rp(), None, 0.6)
+        assert plan_hit(it, many, lambda n: 0.15) == any(plan_gaps([it, o], lambda n: 0.15) for o in many if o[1] != it[1]), it
     print("selftest 통과")
 
 
@@ -967,6 +1000,8 @@ def run(argv):
     keepouts = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
     via_keep = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowVias()]
     h2h = to(ds.m_HoleToHoleMin)
+    hole_clr = to(ds.m_HoleClearance)  # 다른 넷 구멍(NPTH 포함)과 구리 사이 [mm]
+    hole_at = {id(e[5]): hole_of(e[5], pcbnew) for e in obst}
     vlist = list(ds.m_ViasDimensionsList)
     outlines, edges = board_outline(b, pcbnew)
     edge_clr = to(ds.m_CopperEdgeClearance)
@@ -992,10 +1027,13 @@ def run(argv):
             if n2 == net:
                 continue
             need = max(clr_of(net), clr_of(n2))
-            m = w / 2 + need
+            m = w / 2 + max(need, hole_clr)
             if r < min(p[0], q[0]) - m or l > max(p[0], q[0]) + m or bt < min(p[1], q[1]) - m or t > max(p[1], q[1]) + m:
                 continue
             if e.IsOnLayer(lid) and shape(e, lid).Collide(seg, nm(need)):
+                return True
+            h = hole_at[id(e)]
+            if h and seg_seg(p, q, h[0], h[1]) < w / 2 + h[2] + hole_clr:
                 return True
         return False
 
@@ -1026,10 +1064,13 @@ def run(argv):
                     return True
                 continue
             need = max(clr_of(net), clr_of(n2))
-            m = d / 2 + need
+            m = d / 2 + max(need, hole_clr)
             if r < v[0] - m or l > v[0] + m or bt < v[1] - m or t > v[1] + m:
                 continue
             if any(e.IsOnLayer(lid) and shape(e, lid).Collide(c, nm(need)) for lid in cu):
+                return True
+            h = hole_at[id(e)]
+            if h and pt_seg(v, h[0], h[1]) < d / 2 + h[2] + hole_clr:
                 return True
         return False
 
