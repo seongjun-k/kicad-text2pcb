@@ -31,6 +31,8 @@ STUB = 2.54  # [mm] 핀 끝 ~ 전원 심볼 사이 선 길이
 FLAG_GAP = 7.62  # [mm] 전원 심볼 ~ PWR_FLAG 가로 간격 (5.08 은 두 이름 글자가 겹침)
 BUNDLE = 5.08  # [mm] 자동 묶기 핀 간격 상한
 WIRE_PAD = 0.1  # [mm] 선·핀 점 상자 반폭 (닿기만 해도 겹침으로 보게)
+PIN_LEN = 2.54  # [mm] 핀 선 길이 (KiCad 표준 심볼 대부분), 글자가 핀 선·핀 번호에 걸치는지 볼 때 씀
+PIN_PAD = 0.3  # [mm] 핀 선 상자 반폭
 STUB_MORE = 4  # 겹침 피하기에서 선을 STUB 씩 늘리는 최대 횟수 (임의 값, 큰 보드에서 확인 후 조정 필요)
 
 
@@ -128,11 +130,27 @@ def power_box(ex, ey, lib, angle, net):
     return (ex - h, ey - L, ex + h, ey) if up else (ex - h, ey, ex + h, ey + L)
 
 
-def field_clashes(obst):
-    """보이는 Reference·Value 글자가 다른 부품의 글자나 몸체와 겹치는 곳 목록을 돌려주는 함수(자기 핀과의 겹침은 수동 부품마다 걸려 보지 않음)"""
+def title_box(t, x, y, size):
+    """블록 제목 글자 상자를 돌려주는 함수 (kce sch text 는 왼쪽 아래 기준, 글자 폭은 크기와 같다고 봄)"""
+    return (x, y - size, x + len(t) * size, y)
+
+
+def field_clashes(obst, got):
+    """보이는 Reference·Value 글자가 다른 부품의 글자·몸체, 블록 제목, 또는 핀이 셋 이상인 자기 부품의 핀 선과 겹치는 곳 목록을 돌려주는 함수.
+    got = {ref: kce sch pins 결과}. 2핀 수동 부품은 글자가 핀 옆에 붙는 것이 정상이라 자기 핀은 보지 않음"""
     fields = [o for o in obst if o[2] and not o[3]]
     out = ["%s ↔ %s" % (a[1], b[1]) for i, a in enumerate(fields) for b in fields[i + 1:] if a[2] != b[2] and hit(a[0], b[0])]
-    return out + ["%s ↔ %s" % (a[1], b[1]) for a in fields for b in obst if b[3] and a[2] != b[2] and hit(a[0], b[0])]
+    out += ["%s ↔ %s" % (a[1], b[1]) for a in fields for b in obst if (b[3] or b[1].startswith("제목")) and a[2] != b[2] and hit(a[0], b[0])]
+    for a in fields:
+        pl = got.get(a[2], [])
+        for p in pl if len(pl) > 2 else []:
+            o = p["outward"]
+            x0, y0, x1, y1 = seg_box(p["x"], p["y"], p["x"] - o[0] * PIN_LEN, p["y"] - o[1] * PIN_LEN)
+            w, h = (PIN_PAD if o[0] == 0 else 0), (PIN_PAD if o[1] == 0 else 0)
+            if hit(a[0], (x0 - w, y0 - h, x1 + w, y1 + h)):
+                out.append("%s ↔ 자기 핀 %s" % (a[1], p["number"]))
+                break
+    return out
 
 
 def seg_box(x0, y0, x1, y1):
@@ -262,8 +280,14 @@ def selftest():
     fb = lambda r: (body_box([L(0, 0), L(0, 5.08)], (0, 0)), r + " 몸체", r, True)
     ob = [((0, 0, 5, 1.27), "H1 Value", "H1", False), ((4, 0, 9, 1.27), "H2 Value", "H2", False), ((0, 2, 3, 3), "H1 Reference", "H1", False),
           ((10, 0, 12, 1), "라벨 X", None, False), fb("C1")]
-    assert field_clashes(ob) == ["H1 Value ↔ H2 Value", "H1 Value ↔ C1 몸체", "H1 Reference ↔ C1 몸체"], field_clashes(ob)
-    assert field_clashes([((0, 0, 5, 1.27), "C1 Value", "C1", False), fb("C1")]) == []
+    assert field_clashes(ob, {}) == ["H1 Value ↔ H2 Value", "H1 Value ↔ C1 몸체", "H1 Reference ↔ C1 몸체"], field_clashes(ob, {})
+    assert field_clashes([((0, 0, 5, 1.27), "C1 Value", "C1", False), fb("C1")], {}) == []
+    assert title_box("AB", 10, 20, 2.0) == (10, 18.0, 14.0, 20)
+    assert field_clashes([((0, 0, 5, 1.27), "C1 Value", "C1", False), ((3, -1, 9, 0.5), "제목 X", None, False)], {}) == ["C1 Value ↔ 제목 X"]
+    top = lambda n, x: {"number": n, "x": x, "y": 0, "outward": [0, -1]}
+    u = [((-1, 1, 6, 2.27), "U1 Value", "U1", False)]  # 위 핀 선(y 0~2.54)에 걸친 값 글자
+    assert field_clashes(u, {"U1": [top("5", 2.54), top("8", 20), top("6", 30)]}) == ["U1 Value ↔ 자기 핀 5"]
+    assert field_clashes(u, {"U1": [top("1", 2.54), top("2", 20)]}) == [] and field_clashes(u, {"U1": [top("5", 7.0), top("8", 20), top("6", 30)]}) == []
     # 자리 고르기: 비면 기본 자리, 심볼 자리에 글자가 있으면 선을 늘림, 가로 핀은 심볼을 뒤집음, fixed 는 그대로 두고 겹침 알림
     up = {"x": 0, "y": 0, "outward": [0, -1]}
     assert pick_spot(up, "+3V3", "power:+3V3", STUB, False, [], "U1") == (STUB, 0, None)
@@ -388,8 +412,9 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     text = open(sch, encoding="utf-8").read()
     at, texts = sch_texts(text, style.get("fields"))
     obst = [(b, d, r, False) for b, d, r in texts] + [(body_box(got[r], at.get(r, (0, 0))), r + " 몸체", r, True) for r in refs if r in at]
+    titles = [(title_box(t, x, y, size), "제목 " + t, None, False) for t, x, y, size in style.get("texts", [])]  # 피하지 않고 알림만(선을 늘리면 테두리로 감)
     xy = lambda x, y: "%g,%g" % (round(x, 3), round(y, 3))
-    clash = ["글자 " + c for c in field_clashes(obst)]
+    clash = ["글자 " + c for c in field_clashes(obst + titles, got)]
     if "power_wires" not in style and style.get("auto_power_wires", True):
         pnet = {p: n for n in power for p in nets[n] if p in pins}
         pwires, skip = bundle(pins, pnet)  # 다른 넷 핀도 넘겨야 그 핀을 사이에 둔 쌍을 거름
@@ -416,6 +441,7 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
             if bad:
                 clash.append("%s 심볼 (%s) ↔ %s" % (pin, xy(ex, ey), bad))
             obst.append((power_box(ex, ey, lib, ang, net), "%s 심볼(%s)" % (net, pin), None, False))
+            clash += ["%s 심볼 (%s) ↔ %s" % (pin, xy(ex, ey), t[1]) for t in titles if hit(obst[-1][0], t[0]) or hit(pad(seg_box(p["x"], p["y"], ex, ey)), t[0])]
             steps.append(["sch", "wire", xy(p["x"], p["y"]) + ";" + xy(ex, ey)])
             steps.append(["sch", "power", net, "--at", xy(ex, ey), "--lib-id", lib, "--angle", str(ang)])
             spots.setdefault(net, []).append((pin, ex, ey, lib))
@@ -465,7 +491,7 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
         t = style["title"]
         steps.append(["sch", "title"] + sum([["--" + k, str(v)] for k, v in t.items()], []))
     if clash and not guard:
-        print("겹침 %d곳 (style.json 의 place·stubs·fields 로 직접 옮길 것):" % len(clash))
+        print("겹침 %d곳 (style.json 의 place·stubs·fields·texts 로 직접 옮길 것):" % len(clash))
         for c in clash:
             print("  겹침: " + c)
     plan = os.path.join(proj, ".schstyle-plan.json")
