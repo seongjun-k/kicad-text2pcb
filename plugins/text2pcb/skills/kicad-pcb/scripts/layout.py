@@ -147,14 +147,16 @@ def check(b):
     side = {}
     for f in fps:
         ref, c = f.GetReference(), C[f.GetReference()]
+        gaps = {"왼쪽": c[0] - e[0], "위": c[1] - e[1], "오른쪽": e[2] - c[2], "아래": e[3] - c[3]}
+        s = min(gaps, key=gaps.get)
         if edge_parts.match(ref):
-            gaps = {"왼쪽": c[0] - e[0], "위": c[1] - e[1], "오른쪽": e[2] - c[2], "아래": e[3] - c[3]}
-            s = min(gaps, key=gaps.get)
             side[ref] = s
             if gaps[s] > K["edge_gap_mm"]:
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.1fmm(가까운 변 %s), %.1fmm 안이어야 꽂거나 누를 수 있음" % (ref, gaps[s], s, K["edge_gap_mm"])))
             elif gaps[s] < K["edge_inset_mm"] - 1e-6 and inset_part(ref, f.GetFPIDAsString()):
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), 버튼과 핀 헤더는 %.1fmm 이상 안쪽이어야 기판 분리 때 손상되지 않음" % (ref, gaps[s], s, K["edge_inset_mm"])))
+        elif gaps[s] < K["edge_inset_mm"] - 1e-6 and not is_hole(f) and not any(z.GetIsRuleArea() for z in f.Zones()):  # 안테나 모듈은 일부러 변 밖으로 냄
+            bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), %.1fmm 이상 안쪽이어야 기판 분리 때 손상되지 않음(가장자리 부품이 아니면 3mm 안쪽)" % (ref, gaps[s], s, K["edge_inset_mm"])))
         if f.IsFlipped() and f.GetAttributes() & pcbnew.FP_SMD and not K["bottom_smd"]:
             bad.append(("배치 뒷면", "%s: 뒷면 SMD, 윗면이어야 JLC 단면 조립으로 주문됨(양면 조립이 꼭 필요하면 design-rules.json 에 bottom_smd: true 와 이유)" % ref))
         if f.GetOrientationDegrees() % 90:

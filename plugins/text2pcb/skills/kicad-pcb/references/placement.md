@@ -17,7 +17,7 @@ What `layout.py check` measures (key names in `design-defaults.json`; no need to
 - Decoupling capacitor within 3mm of its power pin (closer is better; a 0.4mm-pitch QFN with a dozen supply pins cannot fit them all within 2mm), same side, smaller values closest to the pin. A capacitor placed beside the regulator does not decouple the load.
 - Lay out small parts in the order of their pins (two pull-ups placed in reverse pin order make the lines cross).
 - Crystal within 5mm of the MCU pins, no signals underneath.
-- No parts within 3.5mm of a mounting hole center (M3 washer). Non-edge parts stay 3mm inside the edge.
+- No parts within 3.5mm of a mounting hole center (M3 washer). Non-edge parts stay 3mm inside the edge; `layout.py check` flags any part (except holes and antenna modules) closer than `edge_inset_mm`.
 - Parts on one side (top) (JLC low-cost assembly is single-sided). `layout.py check` flags every bottom SMD part; when top space runs out, enlarge the board first. Only when the design truly needs two-sided assembly, set `bottom_smd: true` in `design-rules.json` and report why. Same kind: same rotation, same row; polarized parts same orientation. Coordinates on a 0.25mm grid.
 - If part area exceeds 50% of the board, 2-layer routing channels run short. Enlarge the board (`layout.py check` computes it).
 - When parts or traces do not fit, enlarge the board or add layers. Never drop a part the circuit needs to make room: a decoupling capacitor per power pin, protection diodes, pull-ups, a header the design called for. If the user fixed the size and it cannot fit, keep the parts, use the smallest size that fits, and state the conflict in the report.
