@@ -69,6 +69,7 @@ RIPUP_SECONDS = 90           # 뜯어 다시 그리기에 쓰는 시간 상한 [
 MAZE_SOFT = 1.0              # 뜯을 연결을 고를 때 다른 넷 경로가 지나는 칸에 더하는 비용 [mm 길이 환산] (칸 0.1mm 의 10배, 트랙 하나 가로지르기 ≈ 6mm 우회, 임의 값)
 PH_CELL = 1.0                # plan_hit 칸 색인 한 칸 크기 [mm]
 PH_MIN = 64                  # plan_hit 이 칸 색인을 쓰는 최소 항목 수 (작은 목록은 그냥 훑는 게 빠름, 임의 값)
+EP_MIN = 1.0                 # 노출 패드/탭으로 보는 패드 짧은 변 최소 [mm] (QFN 핀 0.2~0.3, RP2040 노출 패드 3.2)
 _PH = {}                     # id(목록) → [목록, 색인한 항목 수, {(칸 x, 칸 y): [항목]}]
 
 
@@ -627,11 +628,11 @@ def fan_dirs(p, body):
     return sorted(DIRS8, key=lambda u: abs((math.atan2(u[1], u[0]) - a0 + math.pi) % (2 * math.pi) - math.pi))
 
 
-def fan_spots(p, half, body):
+def fan_spots(p, half, body, inward=False):
     # 2-12. 패드 중심 p 에서 45° 배수 방향으로 패드 가장자리 + FAN_LENS 만큼 나간 비아 후보 위치를 시도 순서대로 돌려주는 함수
-    #       바깥쪽 3방향(짧은 것부터) → 옆 2방향 → 안쪽 3방향. 가장자리 거리는 패드 외접 사각형(half) 기준
+    #       바깥쪽 3방향(짧은 것부터) → 옆 2방향 → 안쪽 3방향. inward 면 안쪽 3방향을 먼저. 가장자리 거리는 패드 외접 사각형(half) 기준
     dirs, out = fan_dirs(p, body), []
-    for grp in (dirs[:3], dirs[3:5], dirs[5:]):
+    for grp in ((dirs[5:], dirs[:3], dirs[3:5]) if inward else (dirs[:3], dirs[3:5], dirs[5:])):
         for L in FAN_LENS:
             for ux, uy in grp:
                 n = math.hypot(ux, uy)
@@ -657,7 +658,8 @@ def fan_all(fans, blocked_board, clr_of, via):
             if 2 * min(half) >= FAN_IN_PAD * d and via_ok(xy):
                 got = (None, xy, w)
                 break
-            for v in fan_spots(xy, half, body):
+            # 비아보다 좁은 패드(촘촘한 IC 핀)는 몸체 안쪽부터: 바깥쪽은 신호 핀이 빠져나갈 자리
+            for v in fan_spots(xy, half, body, 2 * min(half) < d):
                 if via_ok(v) and not blocked(lay, xy, v):
                     got = (lay, v, w)
                     break
@@ -779,6 +781,7 @@ def selftest():
     rs, vs, fl = fan_all([("+3V3", 0.4, [("U1.1", (1.0, 0.0), {"F.Cu"}, (0.4, 0.1), (0.0, 0.0), True)])],
                          lambda *a: False, lambda n: 0.15, vd)
     assert rs[0]["width"] == 0.2, rs                                                         # 좁은 QFN 핀은 넷 폭 대신 패드 폭
+    assert vs[0]["x"] < 1.0, vs                                                              # 비아보다 좁은 핀은 몸체 안쪽(-x)에 비아
     # 팬아웃 뒤 연결: pre 항목은 장애물이자 결과 앞부분
     rs2, vs2, fl = route_all([("A", 0.2, pad("U1.1", 1.9, -2), pad("U2.1", 1.9, 2))], lambda *a: False, lambda n: 0.15,
                              pre=fan_all(fan, lambda *a: False, lambda n: 0.15, vd)[:2])
@@ -989,7 +992,17 @@ def run(argv):
                 cand.append(info(p) + ((to(bb.GetWidth()) / 2, to(bb.GetHeight()) / 2), body[ref],
                                        p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD))
             cand = fan_pads(cand, zlay[n], reached)
-            if cand:
+            if not cand:
+                continue
+            # 같은 부품에 같은 넷 큰 패드(노출 패드, 탭)가 따로 있으면 비아 대신 그 패드로 잇는 연결 (QFN 안쪽 비아 사이에 갇힌 비아는 면에 안 닿음)
+            short = lambda p: min(to(p.GetBoundingBox().GetWidth()), to(p.GetBoundingBox().GetHeight()))
+            gid = {q.m_Uuid.AsString() for q in g}
+            big = [e for e in pads[n] if e.m_Uuid.AsString() not in gid and e.GetAttribute() == pcbnew.PAD_ATTRIB_SMD and short(e) >= EP_MIN]
+            pair = next(((q, e) for q in g for e in big if short(q) < EP_MIN
+                         and q.GetParentFootprint().GetReference() == e.GetParentFootprint().GetReference()), None)
+            if pair:
+                conns.append((n, round(min(w, short(pair[0])), 4), info(pair[0]), info(pair[1])))
+            else:
                 fans.append((n, w, cand))
 
     # 4-3. 장애물: 패드·트랙·비아(넷별), 트랙·비아 금지 룰 영역, 보드 외곽선, 구멍(관통 패드·비아)
