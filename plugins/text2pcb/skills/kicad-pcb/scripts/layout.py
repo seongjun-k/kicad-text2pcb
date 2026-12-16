@@ -17,8 +17,9 @@
 #          --name REF.핀=글자 는 그 핀 이름표를 넷 이름 대신 그 글자로. --back 은 뒷면 실크(앞면이 붐빌 때). 다시 실행하면 그 핀 근처의 같은 이름표를 지우고 새로 놓음
 #          자리 없는 핀은 놓지 않고 목록 출력. 참조 문자 silk 보다 먼저 실행(silk 가 이름표를 장애물로 봄)
 #          놓지 못한 핀이나 실크 위반이 있으면 종료 코드 1
+# silk, pins 는 저장할 때 바로 전 파일을 X.kicad_pcb.bak 으로 남긴다
 # 설계값은 design-defaults.json 에 있고, 보드 파일과 같은 폴더의 design-rules.json 이 있으면 최상위 키 단위로 덮어씀
-import sys, os, re, math, json
+import sys, os, re, math, json, shutil
 
 try:
     import pcbnew
@@ -558,6 +559,7 @@ if __name__ == "__main__":
         if set(refs) - {f.GetReference() for f in b.GetFootprints()}:
             die("보드에 없는 참조: %s" % ", ".join(sorted(set(refs) - {f.GetReference() for f in b.GetFootprints()})))
         fail, done = pins(b, refs, size, back_side, given)
+        shutil.copy2(a[1], a[1] + ".bak")
         pcbnew.SaveBoard(a[1], b)
         print("핀 이름표 배치 완료(%s). 자리 없어 못 놓은 핀: %s" % ("뒷면" if back_side else "부품 면", ", ".join(fail) or "없음"))
         if fail and not back_side:
@@ -570,6 +572,7 @@ if __name__ == "__main__":
     if keep - {f.GetReference() for f in b.GetFootprints()}:
         die("--keep 참조 문자가 보드에 없음: %s" % ", ".join(sorted(keep - {f.GetReference() for f in b.GetFootprints()})))
     fail = silk(b, size, roles, keep)
+    shutil.copy2(a[1], a[1] + ".bak")
     pcbnew.SaveBoard(a[1], b)
     print("실크 배치 완료. 자리 없어 숨김: %s" % (", ".join(fail) or "없음"))
     shown = {t.GetText().split()[-1] for t in silk_texts(b) if len(t.GetText().split()) > 1}  # "역할 REF" 글자로 보이는 부품
