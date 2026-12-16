@@ -43,10 +43,12 @@ def seg_seg(a, b, c, d):
 
 
 def pick_width(net, widths):
-    # 1-3. widths 에서 net 에 맞는 폭을 고르는 함수 (이름 일치 우선, 없으면 정규식 전체 일치, 없으면 None)
+    # 1-3. widths 에서 net 에 맞는 폭을 고르는 함수 (이름 일치 우선, 없으면 | 로 나눈 이름 일치, 정규식 전체 일치, 없으면 None)
     if net in widths:
         return float(widths[net])
     for k, w in widths.items():
+        if net in k.split("|"):  # "+5V|VCC" 처럼 정규식으로는 오류인 이름 목록
+            return float(w)
         try:
             if re.fullmatch(k, net):
                 return float(w)
@@ -168,6 +170,7 @@ def selftest():
     assert pick_width("VBAT", w) == 0.5 and pick_width("/SCL", w) == 0.2
     assert pick_width("Net-(U1A-K)", w) == 0.3 and pick_width("GND", w) is None
     assert pick_width("/SDAX", w) is None                                      # 전체 일치만
+    assert pick_width("+5V", {"VCC|+5V": 0.6}) == 0.6 and pick_width("+5", {"VCC|+5V": 0.6}) is None  # 정규식 오류 키도 이름 목록으로
     assert in_box([2, 2, 0, 0], (0, 0), (1, 2)) and not in_box([0, 0, 2, 2], (1, 1), (3, 1))  # 경계 포함, 한 끝이라도 밖이면 제외
     assert in_box(None, (99, 99))                                              # box 없으면 넷 전체
     clr = lambda n: 0.2
