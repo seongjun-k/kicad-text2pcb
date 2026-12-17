@@ -220,6 +220,10 @@ def check(b):
         last = t.GetText().split()[-1] if len(t.GetText().split()) > 1 else ""  # "역할 REF" 만 부품 이름표. 한 단어 글자(핀 이름표 D2 등)는 같은 이름 부품이 있어도 아님
         it = (last if last in C else t.GetText(), box(t.GetBoundingBox()), t.GetLayer() == pcbnew.B_SilkS)
         (labels if last in C else others).append(it)
+    shown = {o for o, _, _ in labels}
+    for f in fps:  # 누르는 부품(SW*)은 참조 문자나 "역할 REF" 글자가 보여야 함
+        if f.GetReference().startswith("SW") and f.GetReference() not in shown:
+            bad.append(("실크 버튼 표시 없음", "%s(%s): 참조 문자도 '역할 REF' 글자도 안 보임, 무엇을 누르는 버튼인지 보여야 함(layout.py silk --role %s=%s, 자리가 없으면 주변 글자나 부품을 옮김)" % (f.GetReference(), f.GetValue(), f.GetReference(), f.GetValue())))
     pads = [(f.GetReference(), box(p.GetBoundingBox()), p.IsOnLayer(pcbnew.F_Cu), p.IsOnLayer(pcbnew.B_Cu)) for f in fps for p in f.Pads()]
     B = {f.GetReference(): body(f) for f in fps if not is_hole(f)}
     O = {f.GetReference(): outline(f) for f in fps if not is_hole(f)}
