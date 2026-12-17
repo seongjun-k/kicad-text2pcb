@@ -21,6 +21,7 @@
 #   이미 이어진 패드 덩어리(같은 부품 GND 핀끼리 등)는 비아 하나. 비아·관통 패드가 붙었거나 존 층 패드가 있는 덩어리는 건너뜀
 #   큰 패드(노출 패드·탭, 짧은 변 ≥ 비아 지름 3배)는 패드 안 비아를 먼저 시도, 작은 패드에는 패드 안 비아를 두지 않음. 폭은 경로와 같은 규칙, 간격 검사도 경로와 같음
 #   팬아웃을 먼저 만들고 연결 경로는 그것을 비켜 감. 못 한 패드는 목록으로 출력 (손으로 비아를 둠)
+#   다 그린 뒤 존을 채워 보고, 나중 비아들에 둘러싸여 면에 안 닿는 팬아웃 비아는 빼고 못 한 패드 목록에 "면에 안 닿음"으로 넣음
 # 면 층: 구리 존(어느 넷이든, 같은 넷 존 포함)이 있는 안쪽 층(In*.Cu)은 경로 층·비아 가운데 구간 층에서 뺌
 #   안쪽 존은 GND·전원 면이라 트랙이 지나가면 면이 갈라짐. 바깥 층(F.Cu·B.Cu) 존은 트랙을 비켜 채우는 붓기라 그대로 씀
 #   --layer 로 직접 준 층은 면 층이어도 허용
@@ -1372,27 +1373,38 @@ def run(argv):
                 stitch.append({"net": gnd, "x": got[0], "y": got[1], "d": gd, "drill": gdrill})
                 placed.append(("via", gnd, None, got, None, gd))
                 gv.append(got)
-        if stitch:
-            for r in routes:
-                for s0, s1 in zip(r["pts"], r["pts"][1:]):
-                    t = pcbnew.PCB_TRACK(b)
-                    t.SetStart(mm(*s0)); t.SetEnd(mm(*s1)); t.SetWidth(nm(r["width"]))
-                    t.SetLayer(b.GetLayerID(r["layer"])); t.SetNet(b.FindNet(r["net"]))
-                    b.Add(t)
-            for v in vias + stitch:
-                o = pcbnew.PCB_VIA(b)
-                o.SetPosition(mm(v["x"], v["y"])); o.SetViaType(pcbnew.VIATYPE_THROUGH); o.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
-                o.SetWidth(nm(v["d"])); o.SetDrill(nm(v["drill"])); o.SetNet(b.FindNet(v["net"]))
-                b.Add(o)
-            pcbnew.ZONE_FILLER(b).Fill(b.Zones())
-            gz = [z for z in b.Zones() if not z.GetIsRuleArea() and z.GetNetname() == gnd]
+    # 4-4-2. plan 경로와 비아(이음 비아 후보 포함)를 메모리 보드에 넣고 존을 채움 (이음 비아/팬아웃 비아가 면에 닿는지 보려고. 보드 파일은 안 바뀜)
+    if stitch or fv:
+        for r in routes:
+            for s0, s1 in zip(r["pts"], r["pts"][1:]):
+                t = pcbnew.PCB_TRACK(b)
+                t.SetStart(mm(*s0)); t.SetEnd(mm(*s1)); t.SetWidth(nm(r["width"]))
+                t.SetLayer(b.GetLayerID(r["layer"])); t.SetNet(b.FindNet(r["net"]))
+                b.Add(t)
+        for v in vias + stitch:
+            o = pcbnew.PCB_VIA(b)
+            o.SetPosition(mm(v["x"], v["y"])); o.SetViaType(pcbnew.VIATYPE_THROUGH); o.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+            o.SetWidth(nm(v["d"])); o.SetDrill(nm(v["drill"])); o.SetNet(b.FindNet(v["net"]))
+            b.Add(o)
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
 
-            def zone_layers(v):  # 비아 바로 바깥 둘레 16점 중 하나라도 채운 GND 면 안인 층 수 (열 패턴 살도 셈)
-                r = v["d"] / 2 + 0.05
-                ring_pts = [mm(v["x"] + r * math.cos(k * math.pi / 8), v["y"] + r * math.sin(k * math.pi / 8)) for k in range(16)]
-                return sum(any(z.IsOnLayer(l) and z.HitTestFilledArea(l, q) for z in gz for q in ring_pts) for l in cu)
-            stitch = [v for v in stitch if zone_layers(v) >= 2]
-        vias = vias + stitch
+    def reach(v):  # 비아 바로 바깥 둘레 16점 중 하나라도 같은 넷의 채운 존 안인 층 수 (열 패턴 살도 셈)
+        zs = [z for z in b.Zones() if not z.GetIsRuleArea() and z.GetNetname() == v["net"]]
+        r = v["d"] / 2 + 0.05
+        ring_pts = [mm(v["x"] + r * math.cos(k * math.pi / 8), v["y"] + r * math.sin(k * math.pi / 8)) for k in range(16)]
+        return sum(any(z.IsOnLayer(l) and z.HitTestFilledArea(l, q) for z in zs for q in ring_pts) for l in cu)
+    stitch = [v for v in stitch if reach(v) >= 2]
+    # 4-4-3. 팬아웃 비아가 나중에 놓인 다른 넷 비아에 둘러싸여 면에 안 닿으면 그 비아와 짧은 선을 빼고 못 한 패드로 알림 (DRC 에서 떠 있는 비아)
+    lost = [v for v in vias[:len(fv)] if not reach(v)]
+    for v in lost:
+        vias.remove(v)
+        stub = next((r for r in routes[:nf] if tuple(r["pts"][-1]) == (v["x"], v["y"]) and r["net"] == v["net"]), None)
+        if stub:
+            routes.remove(stub)
+            nf -= 1
+        ffails.append((v["net"], "비아@%g,%g" % (v["x"], v["y"]), "면에 안 닿음, 둘레 다른 넷 비아에 막힘"))
+    fv = [v for v in fv if v not in lost]
+    vias = vias + stitch
     plan = {"routes": routes, "vias": vias}
     if widths:
         plan["widths"] = widths
