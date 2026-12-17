@@ -42,6 +42,8 @@
 # 클록/크리스털 넷(CLOCK_NETS)은 비아 없는 경로를 먼저 찾고, 없을 때만 비아를 씀
 # 이음 비아(기본 켬): GND 존이 2개 층 이상이면 신호 비아마다 STITCH_R 안에 GND 비아가 없을 때 하나를 둠 (plan 의 vias 에 GND 비아로 들어감)
 #   존을 채워 2개 층 이상의 GND 면에 닿는 자리만 남김. 자리가 없으면 그 비아는 건너뜀
+# 계단 정리: 다 그린 뒤 경로마다 나머지 plan 항목을 장애물로 두고, 앞에서부터 가장 멀리 닿는 점까지 직선 또는 한 번 꺾인 45° 경로로 바꿈
+#   (격자 탐색의 0.1mm 계단 모양을 줄임. 어느 연결을 그릴지와 양 끝점은 그대로)
 # 비아 크기: 보드 설정의 사용자 비아 크기 첫 항목, 없으면 넷클래스 비아 (보드 최소 비아 크기·드릴보다 작으면 최소값)
 # 충돌: 다른 넷의 패드·트랙·비아와 이번에 만든 경로(같은 층끼리, 관통 패드·비아는 모든 층), 트랙 금지 룰 영역, 보드 외곽 간격
 #   비아는 모든 층에서 같은 검사 + 비아 금지 룰 영역 + 구멍끼리 간격(보드 hole-to-hole 최소값)
@@ -76,6 +78,7 @@ RIPUP_SECONDS = 90           # 뜯어 다시 그리기에 쓰는 시간 상한 [
 MAZE_REF = 2.0               # 2층 보드 기준면(B.Cu) 칸에 길이 대비 더하는 비용 배수 (2 = B.Cu 길이를 3배로 침, 임의 값)
 STITCH_R = 0.95              # 이음 비아를 둘 신호 비아 중심 거리 상한 [mm] (kicad-happy RP-001 이 1.0mm 안 GND 비아를 봄)
 CLOCK_NETS = re.compile(r"XTAL|XIN|XOUT|OSC|CLK|SCK", re.I)  # 비아 없는 경로를 먼저 찾는 넷 이름
+SMOOTH_REACH = 60            # 계단 정리에서 한 번에 건너뛰어 보는 최대 점 수 (실행 시간 상한)
 MAZE_SOFT = 1.0              # 뜯을 연결을 고를 때 다른 넷 경로가 지나는 칸에 더하는 비용 [mm 길이 환산] (칸 0.1mm 의 10배, 트랙 하나 가로지르기 ≈ 6mm 우회, 임의 값)
 PH_CELL = 1.0                # plan_hit 칸 색인 한 칸 크기 [mm]
 PH_MIN = 64                  # plan_hit 이 칸 색인을 쓰는 최소 항목 수 (작은 목록은 그냥 훑는 게 빠름, 임의 값)
@@ -373,6 +376,40 @@ def build_maze(layers, last, goal, par, spath, pt):
     if any(len(p) < 2 for _, p in legs):
         return None
     return legs, vs
+
+
+def smooth(pts, hit, reach=SMOOTH_REACH):
+    # 1-12. 45° 꺾은선을 앞에서부터 가장 멀리 닿는 점까지 직선 또는 한 번 꺾은 경로로 바꿔 줄이는 함수 (격자 탐색의 계단 모양 정리)
+    #       hit(p, q) 가 True 면 그 선분은 막힘. 바꾼 구간 양 끝 꺾임도 45° 이하일 때만 바꿈. 끝점은 그대로
+    pts = clean(pts)
+    n = len(pts)
+    if n <= 3:
+        return pts
+    out, i = [pts[0]], 0
+    while i < n - 1:
+        best = None
+        for j in range(min(n - 1, i + reach), i + 1, -1):
+            for c in candidates(pts[i], pts[j])[:3]:
+                if len(c) > 3 or any(dir_of(p, q) == 8 for p, q in zip(c, c[1:])):
+                    continue
+                if len(out) > 1 and not turn_ok(dir_of(out[-2], out[-1]), dir_of(c[0], c[1])):
+                    continue
+                if j < n - 1 and not turn_ok(dir_of(c[-2], c[-1]), dir_of(pts[j], pts[j + 1])):
+                    continue
+                if len(c) == 3 and not turn_ok(dir_of(c[0], c[1]), dir_of(c[1], c[2])):
+                    continue
+                if not any(hit(p, q) for p, q in zip(c, c[1:])):
+                    best = (j, c)
+                    break
+            if best:
+                break
+        if best is None:
+            out.append(pts[i + 1])
+            i += 1
+        else:
+            out += best[1][1:]
+            i = best[0]
+    return clean(out)
 
 
 def legs_ok(legs, vs, a, b, blocked, via_ok, sep):
@@ -808,6 +845,13 @@ def selftest():
                          lambda *a: False, lambda n: 0.15, vd)
     assert rs[0]["width"] == 0.2, rs                                                         # 좁은 QFN 핀은 넷 폭 대신 패드 폭
     assert vs[0]["x"] < 1.0, vs                                                              # 비아보다 좁은 핀은 몸체 안쪽(-x)에 비아
+    # 계단 정리: 0.1mm 계단은 대각선 하나로, 가운데가 막히면 그 구간은 그대로, 양 끝점은 그대로
+    stair = [(0.0, 0.0)] + [(0.1 * k, 0.1 * (k + (k % 2))) for k in range(1, 20)] + [(2.0, 2.0)]
+    assert smooth(stair, lambda p, q: False) == [(0.0, 0.0), (2.0, 2.0)]
+    zz = [(0, 0), (1, 0), (2, 1), (3, 1), (4, 1)]
+    wall = lambda p, q: seg_seg(p, q, (2, -1), (2, 0.5)) < 0.1                         # (2, 0.5) 아래를 막음
+    sm = smooth(zz, wall)
+    assert sm[0] == (0, 0) and sm[-1] == (4, 1) and ok45(sm) and not any(wall(p, q) for p, q in zip(sm, sm[1:])), sm
     assert unmsys("C:/Program Files/Git/D10|/DTR") == "/D10|/DTR" and unmsys("E:/Git/D10") == "/D10" and unmsys("/D10") == "/D10" and unmsys("GND") == "GND"
     assert CLOCK_NETS.search("/XTAL1") and CLOCK_NETS.search("/SWCLK") and not CLOCK_NETS.search("/PA1")  # 비아 없는 경로를 먼저 찾는 넷
     # 팬아웃 뒤 연결: pre 항목은 장애물이자 결과 앞부분
@@ -1287,6 +1331,17 @@ def run(argv):
     stats = {}
     routes, vias, fails = route_all(conns, blocked_board, clr_of, force, via, planes, (fr, fv),
                                     None if "--no-maze" in argv else maze_fn, stats)
+    # 4-4-0. 계단 정리: 다 그린 뒤 경로마다 나머지 plan 항목을 장애물로 두고 직선/한 번 꺾임으로 줄임 (어느 연결을 그릴지는 그대로)
+    nf = len(fr)
+    for i in range(nf, len(routes)):
+        r = routes[i]
+        if len(r["pts"]) <= 3:
+            continue
+        others = plan_items(routes[:i] + routes[i + 1:], vias)
+        blocked, _ = checkers(r["net"], r["width"], blocked_board, clr_of, via, others, vias)
+        new = smooth([tuple(p) for p in r["pts"]], lambda p, q, lay=r["layer"]: blocked(lay, p, q))
+        if len(new) < len(r["pts"]) and not angle_check({"routes": [{"net": r["net"], "pts": [list(p) for p in new]}]}):
+            routes[i] = dict(r, pts=[list(p) for p in new])
     # 4-4-1. 이음 비아: 층을 바꾼 신호 비아 옆 STITCH_R 안에 GND 비아가 없으면 하나 둠 (바뀐 층의 기준면으로 귀환 전류가 건너갈 길)
     #        GND 존이 2개 층 이상일 때만. 존을 채워 2개 층 이상의 GND 면에 닿는 비아만 남김 (면에 안 닿는 비아는 DRC 에서 떠 있음)
     #        2층 보드에 B.Cu GND 존만 있으면 배선 뒤 넣을 F.Cu GND 붓기를 같은 모양으로 메모리에만 만들어 보고 판단 (보드 파일은 안 바뀜)
