@@ -1265,7 +1265,15 @@ def run(argv):
                                     None if "--no-maze" in argv else maze_fn, stats)
     # 4-4-1. 이음 비아: 층을 바꾼 신호 비아 옆 STITCH_R 안에 GND 비아가 없으면 하나 둠 (바뀐 층의 기준면으로 귀환 전류가 건너갈 길)
     #        GND 존이 2개 층 이상일 때만. 존을 채워 2개 층 이상의 GND 면에 닿는 비아만 남김 (면에 안 닿는 비아는 DRC 에서 떠 있음)
-    gnd = "GND" if via and "GND" in zlay and len(zlay["GND"]) >= 2 and "--no-stitch" not in argv else None
+    #        2층 보드에 B.Cu GND 존만 있으면 배선 뒤 넣을 F.Cu GND 붓기를 같은 모양으로 메모리에만 만들어 보고 판단 (보드 파일은 안 바뀜)
+    gz_b = [z for z in b.Zones() if not z.GetIsRuleArea() and z.GetNetname() == "GND"]
+    front = via and len(cu_names) == 2 and zlay.get("GND") == {"B.Cu"} and "--no-stitch" not in argv
+    if front:
+        for z in gz_b:
+            z2 = z.Duplicate().Cast()
+            z2.SetLayer(pcbnew.F_Cu)
+            b.Add(z2)
+    gnd = "GND" if via and "GND" in zlay and (len(zlay["GND"]) >= 2 or front) and "--no-stitch" not in argv else None
     stitch = []
     if gnd:
         gd, gdrill = via_size(gnd)
@@ -1329,7 +1337,8 @@ def run(argv):
           + ("" if "--no-maze" in argv else " (격자 탐색으로 만든 연결 %d개)" % stats.get("maze", 0)))
     show(["%s %s ↔ %s (%s)" % f for f in fails])
     if gnd:
-        print("이음 비아(신호 비아 옆 %gmm 안 GND 비아) %d개" % (STITCH_R, len(stitch)))
+        print("이음 비아(신호 비아 옆 %gmm 안 GND 비아) %d개" % (STITCH_R, len(stitch))
+              + (" (F.Cu GND 붓기가 있다고 보고 둠: 경로를 넣은 뒤 F.Cu 에도 GND 존을 넣어야 비아가 뜨지 않음)" if front and stitch else ""))
     print("저장 →", out)
     print("다음: route.py %s --check --board %s 로 검사 뒤 --check 없이 삽입" % (out, path))
     return 1 if fails or ffails else 0
