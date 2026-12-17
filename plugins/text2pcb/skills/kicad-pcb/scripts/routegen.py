@@ -1,6 +1,6 @@
 # 배치가 끝난 닫힌 보드에서 안 이어진 연결마다 45° 경로 후보를 만들어 plan.json(route.py 형식) 초안으로 저장
 # 사용: "$KPY" routegen.py <board.kicad_pcb> [--out plan.json] [--nets 정규식] [--skip 정규식] [--layer F.Cu] [--width 0.2]
-#                            [--widths widths.json] [--no-vias] [--no-fanout] [--no-maze]
+#                            [--widths widths.json] [--no-vias] [--no-fanout] [--no-maze] [--no-stitch]
 #       python routegen.py --selftest                                       (후보 생성·충돌 판정·비아·폭·차동쌍 판별·팬아웃 자체 점검, pcbnew 불필요)
 #   --out     저장할 plan 경로 (기본: 보드 폴더의 plan.json)
 #   --nets    이 정규식(전체 일치)에 맞는 넷만. 주면 기본 제외(존 넷·차동쌍)를 적용하지 않음
@@ -12,9 +12,11 @@
 #   --no-vias 비아를 쓰지 않음 (같은 층 경로만, 팬아웃도 안 함)
 #   --no-fanout 존 넷 팬아웃을 만들지 않음
 #   --no-maze 격자 탐색(아래 후보 목록 맨 끝 단계)을 쓰지 않음
+#   --no-stitch 신호 비아 옆 GND 이음 비아를 두지 않음
 # 기본 제외: 구리 존이 있는 넷(존으로 이어짐), 차동쌍(gate.py 4 의 이름 규칙으로 짝지어진 넷. 길이 맞춰 따로 그림)
 # 팬아웃(기본 켬): 존 넷의 SMD 패드 중 패드 층에 같은 넷 존이 없는 것(4층 안쪽 면, 2층 반대면 존)은 존에 안 닿으므로
-#   패드 중심에서 45° 배수 방향 짧은 선(패드 가장자리 밖 0.6~2mm) 끝에 비아 하나를 둠. 몸체 바깥쪽 방향 먼저, 막히면 옆·안쪽
+#   패드 중심에서 45° 배수 방향 짧은 선(패드 가장자리 밖 0.6~2mm) 끝에 비아 하나를 둠. 몸체 바깥쪽 방향 먼저, 막히면 옆, 안쪽
+#   (비아보다 좁은 패드는 안쪽 먼저). 같은 부품에 같은 넷 노출 패드/탭이 있는 핀은 비아 대신 그 패드로 잇는 연결을 만듦
 #   이미 이어진 패드 덩어리(같은 부품 GND 핀끼리 등)는 비아 하나. 비아·관통 패드가 붙었거나 존 층 패드가 있는 덩어리는 건너뜀
 #   큰 패드(노출 패드·탭, 짧은 변 ≥ 비아 지름 3배)는 패드 안 비아를 먼저 시도, 작은 패드에는 패드 안 비아를 두지 않음. 폭은 경로와 같은 규칙, 간격 검사도 경로와 같음
 #   팬아웃을 먼저 만들고 연결 경로는 그것을 비켜 감. 못 한 패드는 목록으로 출력 (손으로 비아를 둠)
@@ -35,6 +37,10 @@
 #   혼자 그린 경로는 보통 후보를 먼저 쓰고, 안 되면 다른 넷 경로가 지나는 칸에 비용을 더한 격자 탐색 경로로 다시 시도
 #   비아는 관통 비아만 씀. 블라인드·베리드 비아는 제조 비용이 커서 지원하지 않음 (관통 비아는 안쪽 면 존이 비켜 채워짐)
 #   모든 세그먼트는 45° 배수, 꺾임은 45° 이하(route.py 검사와 같은 규칙)
+# 2층 보드에서 B.Cu 에 존이 있으면 B.Cu 를 기준면으로 보고 격자 탐색에서 B.Cu 길이에 비용을 더함 (MAZE_REF)
+# 클록/크리스털 넷(CLOCK_NETS)은 비아 없는 경로를 먼저 찾고, 없을 때만 비아를 씀
+# 이음 비아(기본 켬): GND 존이 2개 층 이상이면 신호 비아마다 STITCH_R 안에 GND 비아가 없을 때 하나를 둠 (plan 의 vias 에 GND 비아로 들어감)
+#   존을 채워 2개 층 이상의 GND 면에 닿는 자리만 남김. 자리가 없으면 그 비아는 건너뜀
 # 비아 크기: 보드 설정의 사용자 비아 크기 첫 항목, 없으면 넷클래스 비아 (보드 최소 비아 크기·드릴보다 작으면 최소값)
 # 충돌: 다른 넷의 패드·트랙·비아와 이번에 만든 경로(같은 층끼리, 관통 패드·비아는 모든 층), 트랙 금지 룰 영역, 보드 외곽 간격
 #   비아는 모든 층에서 같은 검사 + 비아 금지 룰 영역 + 구멍끼리 간격(보드 hole-to-hole 최소값)
@@ -66,6 +72,9 @@ MAZE_SLACK = 0.02            # 격자 점유 판정에 더하는 여유 [mm] (�
 FAN_IN_PAD = 3.0             # 패드 짧은 변이 비아 지름의 이 배수 이상인 큰 패드(노출 패드, 탭)에만 패드 안 비아를 둠. 2.0 은 크리스털 패드 1.2mm 에도 0.5 비아가 들어감 (2026-12-10)
 RIPUP_CAPS = (2, 4, 6)      # 뜯어 다시 그리기 회차별 최대 연결 수 (() 이면 안 함). 예시 보드 4종 못 만든 연결 합계 끔 22개 → 켬 9개 (2026-12-17 측정)
 RIPUP_SECONDS = 90           # 뜯어 다시 그리기에 쓰는 시간 상한 [s] (4층 RP2040 보드에서 40 은 남는 연결 5개, 90 은 4개, 전체 실행 약 130s, 2026-12-17 측정)
+MAZE_REF = 2.0               # 2층 보드 기준면(B.Cu) 칸에 길이 대비 더하는 비용 배수 (2 = B.Cu 길이를 3배로 침, 임의 값)
+STITCH_R = 0.95              # 이음 비아를 둘 신호 비아 중심 거리 상한 [mm] (kicad-happy RP-001 이 1.0mm 안 GND 비아를 봄)
+CLOCK_NETS = re.compile(r"XTAL|XIN|XOUT|OSC|CLK|SCK", re.I)  # 비아 없는 경로를 먼저 찾는 넷 이름
 MAZE_SOFT = 1.0              # 뜯을 연결을 고를 때 다른 넷 경로가 지나는 칸에 더하는 비용 [mm 길이 환산] (칸 0.1mm 의 10배, 트랙 하나 가로지르기 ≈ 6mm 우회, 임의 값)
 PH_CELL = 1.0                # plan_hit 칸 색인 한 칸 크기 [mm]
 PH_MIN = 64                  # plan_hit 이 칸 색인을 쓰는 최소 항목 수 (작은 목록은 그냥 훑는 게 빠름, 임의 값)
@@ -534,6 +543,14 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
     pre_r, pre_v = (list(pre[0]), list(pre[1])) if pre else ([], [])
 
     def one(c, placed, vias, soft=None):
+        # 2-9-0. 클록/크리스털 넷은 비아 없이 먼저 그려 보고, 안 되면 비아를 씀 (층을 바꾸면 귀환 전류가 기준면을 갈아탐)
+        if via and CLOCK_NETS.search(c[0]):
+            got = one_v(c, placed, vias, soft, None)
+            if not isinstance(got, str):
+                return got
+        return one_v(c, placed, vias, soft, via)
+
+    def one_v(c, placed, vias, soft, via):
         # 2-9-1. 연결 c 하나를 placed·vias 를 피해 그려 (경로 dict 목록, 비아 dict 목록, 격자 탐색 여부) 또는 실패 이유를 돌려주는 함수
         #        soft 가 있으면 패턴 후보 없이 격자 탐색만, soft 항목(다른 넷)이 지나는 칸은 막지 않고 비용만 더함 (뜯을 연결을 적게 고르는 용도)
         net, w, pa, pb = c
@@ -782,6 +799,7 @@ def selftest():
                          lambda *a: False, lambda n: 0.15, vd)
     assert rs[0]["width"] == 0.2, rs                                                         # 좁은 QFN 핀은 넷 폭 대신 패드 폭
     assert vs[0]["x"] < 1.0, vs                                                              # 비아보다 좁은 핀은 몸체 안쪽(-x)에 비아
+    assert CLOCK_NETS.search("/XTAL1") and CLOCK_NETS.search("/SWCLK") and not CLOCK_NETS.search("/PA1")  # 비아 없는 경로를 먼저 찾는 넷
     # 팬아웃 뒤 연결: pre 항목은 장애물이자 결과 앞부분
     rs2, vs2, fl = route_all([("A", 0.2, pad("U1.1", 1.9, -2), pad("U2.1", 1.9, 2))], lambda *a: False, lambda n: 0.15,
                              pre=fan_all(fan, lambda *a: False, lambda n: 0.15, vd)[:2])
@@ -1163,8 +1181,8 @@ def run(argv):
             smaps[lay] = m["cells"]
 
         def soft_cost(lay, i, j):
-            s = smaps[lay].get((i, j))
-            return MAZE_SOFT if s and (len(s) > 1 or net not in s) else 0
+            s = smaps[lay].get((i, j)) if soft is not None else None
+            return (MAZE_SOFT if s and (len(s) > 1 or net not in s) else 0) + (MAZE_REF * pitch if lay == ref else 0)
         for lay in set(layers) | (set(cu_names) if via_ok else set()):
             for ww in ((wk,) if lay in layers else ()) + ((vd,) if via_ok else ()):
                 m = occ_map(lay, ww, ck)
@@ -1233,16 +1251,61 @@ def run(argv):
         if not (any(rays(l, a) for l in layers if l in la) and any(rays(l, b2) for l in layers if l in lb)):
             return None                     # 한쪽 끝점에서 0.1mm 도 곧게 못 나오면(패드 열 사이가 간격에 막힘) 격자까지 닿을 길이 없음
         return maze_route(a, la, b2, lb, layers, cell_free, vok if via_ok else None, stub, pitch,
-                          cell_cost=soft_cost if soft is not None else None)
+                          cell_cost=soft_cost if soft is not None or ref else None)
 
     via = None if "--no-vias" in argv else {
         "layers": layer_order(cu_names, cu_names, None), "size": via_size, "h2h": h2h, "blocked": blocked_via}
     planes = frozenset(b.GetLayerName(l) for z in b.Zones() if not z.GetIsRuleArea()
                        for l in z.GetLayerSet().CuStack() if l not in (pcbnew.F_Cu, pcbnew.B_Cu))
+    # 2층 보드에서 B.Cu 에 존이 있으면 B.Cu 를 기준면으로 보고 그 위 경로를 짧게 (긴 B.Cu 트랙은 면을 갈라 윗면 신호의 귀환 경로를 끊음)
+    ref = "B.Cu" if len(cu_names) == 2 and any(not z.GetIsRuleArea() and z.IsOnLayer(pcbnew.B_Cu) for z in b.Zones()) else None
     fr, fv, ffails = fan_all(fans, blocked_board, clr_of, via) if fans else ([], [], [])
     stats = {}
     routes, vias, fails = route_all(conns, blocked_board, clr_of, force, via, planes, (fr, fv),
                                     None if "--no-maze" in argv else maze_fn, stats)
+    # 4-4-1. 이음 비아: 층을 바꾼 신호 비아 옆 STITCH_R 안에 GND 비아가 없으면 하나 둠 (바뀐 층의 기준면으로 귀환 전류가 건너갈 길)
+    #        GND 존이 2개 층 이상일 때만. 존을 채워 2개 층 이상의 GND 면에 닿는 비아만 남김 (면에 안 닿는 비아는 DRC 에서 떠 있음)
+    gnd = "GND" if via and "GND" in zlay and len(zlay["GND"]) >= 2 and "--no-stitch" not in argv else None
+    stitch = []
+    if gnd:
+        gd, gdrill = via_size(gnd)
+        gv = [xy(t.GetPosition()) for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and t.GetNetname() == gnd]
+        gv += [(v["x"], v["y"]) for v in vias if v["net"] == gnd]
+        placed = plan_items(routes, vias)
+        for v in [v for v in vias if v["net"] not in zlay]:
+            p = (v["x"], v["y"])
+            if any(math.dist(p, g) <= STITCH_R for g in gv):
+                continue
+            _, ok = checkers(gnd, 0, blocked_board, clr_of, via, placed, vias + stitch)
+            r0 = (v["d"] + gd) / 2 + max(clr_of(gnd), clr_of(v["net"]))
+            got = next((c for r in [r0 + 0.02 + 0.05 * k for k in range(20)] if r <= STITCH_R
+                        for c in [(round(p[0] + r * math.cos(k * math.pi / 8), 4), round(p[1] + r * math.sin(k * math.pi / 8), 4))
+                                  for k in range(16)] if ok(c)), None)
+            if got:
+                stitch.append({"net": gnd, "x": got[0], "y": got[1], "d": gd, "drill": gdrill})
+                placed.append(("via", gnd, None, got, None, gd))
+                gv.append(got)
+        if stitch:
+            for r in routes:
+                for s0, s1 in zip(r["pts"], r["pts"][1:]):
+                    t = pcbnew.PCB_TRACK(b)
+                    t.SetStart(mm(*s0)); t.SetEnd(mm(*s1)); t.SetWidth(nm(r["width"]))
+                    t.SetLayer(b.GetLayerID(r["layer"])); t.SetNet(b.FindNet(r["net"]))
+                    b.Add(t)
+            for v in vias + stitch:
+                o = pcbnew.PCB_VIA(b)
+                o.SetPosition(mm(v["x"], v["y"])); o.SetViaType(pcbnew.VIATYPE_THROUGH); o.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+                o.SetWidth(nm(v["d"])); o.SetDrill(nm(v["drill"])); o.SetNet(b.FindNet(v["net"]))
+                b.Add(o)
+            pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+            gz = [z for z in b.Zones() if not z.GetIsRuleArea() and z.GetNetname() == gnd]
+
+            def zone_layers(v):  # 비아 바로 바깥 둘레 16점 중 하나라도 채운 GND 면 안인 층 수 (열 패턴 살도 셈)
+                r = v["d"] / 2 + 0.05
+                ring_pts = [mm(v["x"] + r * math.cos(k * math.pi / 8), v["y"] + r * math.sin(k * math.pi / 8)) for k in range(16)]
+                return sum(any(z.IsOnLayer(l) and z.HitTestFilledArea(l, q) for z in gz for q in ring_pts) for l in cu)
+            stitch = [v for v in stitch if zone_layers(v) >= 2]
+        vias = vias + stitch
     plan = {"routes": routes, "vias": vias}
     if widths:
         plan["widths"] = widths
@@ -1262,9 +1325,11 @@ def run(argv):
               % (len(fv), ", ".join("%s %d" % kv for kv in sorted(per.items())) or "-", len(ffails)))
         show(["%s %s (%s)" % f for f in ffails])
     print("연결 %d개 → 생성 %d개(경로 %d개·비아 %d개) / 못 만든 연결 %d개"
-          % (len(conns), len(conns) - len(fails), len(routes) - len(fr), len(vias) - len(fv), len(fails))
+          % (len(conns), len(conns) - len(fails), len(routes) - len(fr), len(vias) - len(fv) - len(stitch), len(fails))
           + ("" if "--no-maze" in argv else " (격자 탐색으로 만든 연결 %d개)" % stats.get("maze", 0)))
     show(["%s %s ↔ %s (%s)" % f for f in fails])
+    if gnd:
+        print("이음 비아(신호 비아 옆 %gmm 안 GND 비아) %d개" % (STITCH_R, len(stitch)))
     print("저장 →", out)
     print("다음: route.py %s --check --board %s 로 검사 뒤 --check 없이 삽입" % (out, path))
     return 1 if fails or ffails else 0
