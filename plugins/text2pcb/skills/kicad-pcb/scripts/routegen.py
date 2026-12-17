@@ -46,7 +46,7 @@
 # 충돌: 다른 넷의 패드·트랙·비아와 이번에 만든 경로(같은 층끼리, 관통 패드·비아는 모든 층), 트랙 금지 룰 영역, 보드 외곽 간격
 #   비아는 모든 층에서 같은 검사 + 비아 금지 룰 영역 + 구멍끼리 간격(보드 hole-to-hole 최소값)
 #   간격 = 보드 최소 간격과 넷클래스 간격 중 큰 값 (route.py 와 같음). 통과하는 첫 후보를 채택
-# 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림
+# 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림. 그 줄 끝 "막는 넷:" 은 다른 경로를 비용으로 피한 격자 탐색 경로가 지나는 다른 넷
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re, heapq, time
 from gate import diff_pair_nets
@@ -624,6 +624,14 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
                 break
     if stats is not None and maze:
         stats["maze"] = sum(g[2] for g in done.values())
+    # 남은 연결마다 다른 경로를 비용으로 피한 격자 탐색 경로가 지나는 다른 넷 = 막는 넷 (손으로 뜯을 후보)
+    for i in [i for i in order if why.get(i) == "후보 모두 충돌"] if maze else ():
+        alone = one(conns[i], plan_items(pre_r, pre_v), list(pre_v), plan_items(*flat(done)))
+        if not isinstance(alone, str):
+            mine = plan_items(alone[0], alone[1])
+            nets = sorted({conns[k][0] for k, g in done.items() if any(plan_hit(it, plan_items(g[0], g[1]), clr_of) for it in mine)})
+            if nets:
+                why[i] += ", 막는 넷: " + " ".join(nets)
     routes, vias = flat(done)
     return routes, vias, [(conns[i][0], conns[i][2][0], conns[i][3][0], why[i]) for i in order if i in why]
 
