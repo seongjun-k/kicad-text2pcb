@@ -28,8 +28,8 @@ One-line request
  └ Requirements (design-spec.md; the AI decides unknown items and writes the reason)
  └ Part selection: KiCad library → JLCPCB stock and Basic status → datasheet → part card (DB)
  └ Schematic: intent.json → kce sch apply → redraw block by block → ERC 0
- └ Placement: connectors and buttons on edges, decoupling within 2mm, mounting hole clearance → layout.py check
- └ Routing: 45° check, then batch insert (route.py) → GND zone
+ └ Placement: connectors and buttons on edges, decoupling within 3mm, mounting hole clearance → layout.py check
+ └ Routing: draft paths (routegen.py) → hand-route the leftovers → 45° and clearance check, then batch insert (route.py) → GND zone
  └ Silkscreen: automatic reference placement, button and connector labels
  └ Checks: DRC 0, unconnected 0, 3D models, pre-order electrical and fab review (review.py)
  └ Fab files (JLCPCB Gerber, BOM, CPL), Excel BOM and quote, pin map (pins.md) and report (verdict: ready to order / conditional / not yet)
@@ -116,6 +116,7 @@ Manufacturing: JLCPCB assembly, 0603, Basic parts first
 | `schstyle.py` | Redraw the schematic from intent.json, block by block |
 | `place.py` | Draft placement: outline, mounting holes, edge parts, antenna module and decoupling positions set by rule and applied |
 | `layout.py` | Placement and silkscreen rule check, automatic reference placement |
+| `routegen.py` | Draft 45° paths for every unrouted connection (plan.json): pattern candidates, vias, grid maze search (A*), rip-up and redraw of blocking connections, zone-net fanout, GND stitching vias next to signal vias. Lists the connections it could not make with the nets that block them |
 | `route.py` | Check a routing plan (JSON) for 45° and clearance, batch insert tracks and vias, then check unconnected items per net (open board or file) |
 | `review.py` | Pre-order electrical and fab review with the kicad-happy analyzers, release verdict summary |
 | `gate.py` | Release verdict in one command: ERC, DRC, unconnected, body overlap, outside outline, 3D models, placement, routing angle, diff-pair length difference, impedance, pin-pad numbers. Areas it could not check are marked "검사 없음" (not checked) |
