@@ -4,6 +4,7 @@
 #       python routegen.py --selftest                                       (후보 생성·충돌 판정·비아·폭·차동쌍 판별·팬아웃 자체 점검, pcbnew 불필요)
 #   --out     저장할 plan 경로 (기본: 보드 폴더의 plan.json)
 #   --nets    이 정규식(전체 일치)에 맞는 넷만. 주면 기본 제외(존 넷·차동쌍)를 적용하지 않음
+#             Git Bash 가 / 로 시작하는 값을 Windows 경로로 바꾼 것(E:/Git/D10)은 되돌리고 알림. 맞는 넷이 없으면 알림
 #   --skip    이 정규식(전체 일치)에 맞는 넷은 제외
 #   --layer   이 층에만 그림(비아 안 씀, 면 층이어도 허용). 없으면 두 끝에 공통인 구리 층을 F.Cu → B.Cu → 나머지 순으로 시도
 #   --width   모든 경로 폭 [mm]
@@ -799,6 +800,7 @@ def selftest():
                          lambda *a: False, lambda n: 0.15, vd)
     assert rs[0]["width"] == 0.2, rs                                                         # 좁은 QFN 핀은 넷 폭 대신 패드 폭
     assert vs[0]["x"] < 1.0, vs                                                              # 비아보다 좁은 핀은 몸체 안쪽(-x)에 비아
+    assert unmsys("C:/Program Files/Git/D10|/DTR") == "/D10|/DTR" and unmsys("E:/Git/D10") == "/D10" and unmsys("/D10") == "/D10" and unmsys("GND") == "GND"
     assert CLOCK_NETS.search("/XTAL1") and CLOCK_NETS.search("/SWCLK") and not CLOCK_NETS.search("/PA1")  # 비아 없는 경로를 먼저 찾는 넷
     # 팬아웃 뒤 연결: pre 항목은 장애물이자 결과 앞부분
     rs2, vs2, fl = route_all([("A", 0.2, pad("U1.1", 1.9, -2), pad("U2.1", 1.9, 2))], lambda *a: False, lambda n: 0.15,
@@ -887,12 +889,23 @@ def arg(argv, name, default=None):
     return argv[i + 1]
 
 
+def unmsys(s):
+    # 2-14. Git Bash 가 / 로 시작하는 인자를 Windows 경로로 바꾼 값(C:/Program Files/Git/D10|/DTR)을 원래 넷 이름 정규식으로 되돌리는 함수
+    return re.sub(r"^[A-Za-z]:/(?:[^|()]*?/)?Git(?=/)", "", s, flags=re.I)
+
+
 def run(argv):
     path = argv[1]
     out = arg(argv, "--out") or os.path.join(os.path.dirname(os.path.abspath(path)), "plan.json")
     try:
-        only = re.compile(arg(argv, "--nets")) if "--nets" in argv else None
-        skip = re.compile(arg(argv, "--skip")) if "--skip" in argv else None
+        regs = {}
+        for k in ("--nets", "--skip"):
+            if k in argv:
+                v = unmsys(arg(argv, k))
+                if v != arg(argv, k):
+                    print("%s 값이 Git Bash 경로로 바뀌어 있어 되돌림: %s → %s (MSYS_NO_PATHCONV=1 을 앞에 붙이면 안 바뀜)" % (k, arg(argv, k), v))
+                regs[k] = re.compile(v)
+        only, skip = regs.get("--nets"), regs.get("--skip")
         width = float(arg(argv, "--width")) if "--width" in argv else None
     except (re.error, ValueError) as e:
         die("인자 오류: %s" % e)
@@ -952,6 +965,9 @@ def run(argv):
             skipped.append("%s(차동쌍)" % n)
         else:
             nets.append(n)
+
+    if only and not nets:
+        print("--nets 정규식(전체 일치)에 맞는 넷 없음: %s (넷 이름은 보드와 같이, 예: /SDA)" % only.pattern)
 
     # 4-2. 연결: 이미 이어진 패드는 한 덩어리, 덩어리 사이 최소 신장 트리
     b.BuildConnectivity()
