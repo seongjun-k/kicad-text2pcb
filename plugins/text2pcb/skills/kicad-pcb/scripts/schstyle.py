@@ -490,6 +490,8 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     if style.get("title"):
         t = style["title"]
         steps.append(["sch", "title"] + sum([["--" + k, str(v)] for k, v in t.items()], []))
+    # 용지 테두리와 표제란에 걸친 몸체, 글자, 전원 심볼, 블록 제목 (자리 고를 때는 깃발만 피하므로 나머지는 알림만)
+    clash += ["%s ↔ %s" % (o[1], e[1]) for o in obst + titles for e in edge if hit(o[0], e[0])]
     if clash and not guard:
         print("겹침 %d곳 (style.json 의 place·stubs·fields·texts 로 직접 옮길 것):" % len(clash))
         for c in clash:
