@@ -235,6 +235,23 @@ def t_place():
     check(sum(1 for s in steps if s[1] == "move") >= n - 1, "이동 단계 %d개, 풋프린트 %d개" % (sum(1 for s in steps if s[1] == "move"), n))
 
 
+
+def t_zonestitch():
+    # 6-6) 데모 GND 존을 B.Cu 왼쪽, F.Cu 오른쪽으로 나눠(가운데 겹침, GND 패드는 겹침 밖) 섬을 만들고 비아 하나로 이음
+    pro = project()
+    pcb = str(pro.with_suffix(".kicad_pcb"))
+    rc, out, err = kpy(SCRIPTS / "zonestitch.py", pcb)
+    check(rc == 0 and "GND: 끊긴 곳 없음" in out, "원본 데모 종료 코드 %d, 'GND: 끊긴 곳 없음' 없음: %s" % (rc, tail(out, err)))
+    for args in (["delete", "--net", "GND"], ["add", "--net", "GND", "--layer", "B.Cu", "--rect", "110,85,25,50"],
+                 ["add", "--net", "GND", "--layer", "F.Cu", "--rect", "131,85,50,50"]):
+        rc, o, e = sh(["kce", "-p", pro, "pcb", "zone", *args])
+        check(rc == 0, "kce zone %s 실패: %s" % (args[0], tail(o, e)))
+    rc, out, err = kpy(SCRIPTS / "zonestitch.py", pcb)
+    check(rc == 0 and "GND: 덩어리 2 → 1 (비아 1개)" in out, "나눈 존 종료 코드 %d, 'GND: 덩어리 2 → 1' 없음: %s" % (rc, tail(out, err)))
+    rc, out, err = kpy(SCRIPTS / "route.py", pro.parent / "stitch.json", "--board", pcb)
+    check(rc == 0 and "GND: 미연결 0" in out, "stitch.json 삽입 종료 코드 %d, 'GND: 미연결 0' 없음: %s" % (rc, tail(out, err)))
+
+
 # 7. order.py 결과 폴더는 한 번만 만들어 bom_xlsx 항목이 씀. 만들지 못하면 order 항목이 실패로 잡히므로 bom_xlsx 는 건너뜀
 def order_dir():
     if "order" not in CACHE:
@@ -307,7 +324,7 @@ XL, REN = ("openpyxl",), ("pypdfium2", "PIL")
 CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN, t_doctor), ("통합 drc.py", KCE, t_drc),
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
          ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
-         ("통합 render.py", K + REN, t_render)]
+         ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch)]
 
 
 # 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수
