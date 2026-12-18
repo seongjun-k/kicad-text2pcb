@@ -8,17 +8,19 @@
 #                "pad_vertices":[[x,y],...],   # 패드 구리 안에 묻힌 꼭짓점은 꺾임 검사 제외 (--board 면 패드 안인지 확인)
 #                "rip":[{"net":"/GP20","box":[x0,y0,x1,y1],"layer":"B.Cu"}...]}  # 선택, 닫힌 파일만. 생성 전에 그 넷의 트랙(양 끝이 box 안)과 비아(중심이 box 안)를 지움. box, layer 생략 가능, layer 를 주면 그 층 트랙만(비아 유지)
 #   폭 우선순위: route 항목 width → widths → 그 넷의 넷클래스 폭 (닫힌 파일). 열린 보드(IPC)는 항목 width 필수
-#   --check        검사만 (생성 안 함). --board 없이는 각도만, --board 와 같이 주면 간격까지 검사
+#   --check        검사만 (생성 안 함). 닫힌 파일(--board)과 열린 보드 모두 간격까지 검사 (열린 보드는 먼저 저장함)
 #   --replace-nets plan 에 나온 넷의 기존 트랙·비아를 지우고 새로 (재배선)
 # 규칙: 세그먼트 각도는 45° 배수, 꺾임은 45° 이하(직각 금지).
 #       닫힌 파일은 다른 넷의 패드·트랙·비아와 간격도 본다(같은 층끼리, 비아·관통 패드는 모든 층. 존은 제외).
 #       보드 외곽 밖, 외곽선과 간격(보드 설정의 구리-외곽 간격), 트랙/비아 금지 룰 영역도 본다.
-#       위반이 하나라도 있으면 생성하지 않는다. 열린 보드(IPC)는 각도만 보므로 넣은 뒤 DRC 로 확인.
+#       위반이 하나라도 있으면 생성하지 않는다. 열린 보드(IPC)는 보드를 저장한 뒤 그 파일로 같은 간격 검사를 KiCad 내장 python 으로 돌림
+#       (KiCad 내장 python 을 못 찾으면 각도만 보므로 넣은 뒤 DRC 로 확인).
 # 닫힌 파일은 생성 뒤 저장 전에 plan 넷마다 "미연결 N"을 출력한다(존 있는 넷은 "존 채움 뒤 확인"으로 따로 적고 위반으로 세지 않음).
 #   존 없는 넷의 미연결이 생성 전보다 늘면(rip, --replace-nets 로 지운 연결을 plan 이 다시 잇지 못함) 저장하지 않는다.
 #   저장할 때 바로 전 파일을 X.kicad_pcb.bak 으로 남긴다.
 # 종료 코드: 0 통과 / 1 위반(각도·간격·미연결) / 2 실행 못 함(인자·plan 오류, 넷·층 없음, 보드·KiCad 못 엶)
-import sys, os, json, math, re, shutil
+import sys, os, json, math, re, shutil, subprocess
+import kpaths
 
 CLR_FALLBACK = 0.15  # 보드에 최소 간격이 없을 때 쓰는 값 [mm] (임의 값, 제조사 규격 확인 후 조정 필요)
 MAX_SHOW = 20        # 화면에 찍는 위반 줄 수 상한
@@ -405,7 +407,7 @@ def run_board(plan, path, check_only, replace):
 
 
 # 5. 열린 보드(IPC)
-def run_ipc(plan, replace):
+def run_ipc(plan, plan_path, replace, check_only):
     try:
         from kipy import KiCad
         from kipy.board_types import Track, Via
@@ -427,7 +429,22 @@ def run_ipc(plan, replace):
             die("넷 없음: %s (보드의 넷 이름은 /SDA 처럼 / 가 붙을 수 있음)" % n)
     if plan.get("rip"):
         die("rip 은 닫힌 파일(--board)만 지원")
-    print("간격 검사 없음(열린 보드 방식). 넣은 뒤 DRC 로 확인하거나, 저장하고 닫은 보드에 --board 로 넣으면 간격까지 검사함")
+    # 5-1. 간격 검사: 열린 보드를 저장하고 그 파일로 닫힌 파일 검사(--check --board)를 KiCad 내장 python 으로 돌림. 위반이면 넣지 않음
+    b.save()
+    path = os.path.join(b.get_project().path, b.name)
+    kpy, _ = kpaths.locate("python")
+    if not kpy or not os.path.isfile(path):
+        print("간격 검사 건너뜀(KiCad 내장 python 이나 보드 파일 %s 를 못 찾음). 넣은 뒤 DRC 로 확인" % path)
+    else:
+        r = subprocess.run([str(kpy), os.path.abspath(__file__), plan_path, "--check", "--board", path] + (["--replace-nets"] if replace else []),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        for ln in [ln for ln in r.stdout.splitlines() if ln.strip() and "swig/python" not in ln and "보드 파일 그대로" not in ln][1:]:  # 첫 줄(각도 검사)은 위에서 이미 출력
+            print(ln)
+        if r.returncode:
+            print("→ 간격 위반으로 생성 안 함 (열린 보드 그대로)" if r.returncode == 1 else "→ 간격 검사 실행 못 함: %s" % r.stderr.strip()[-300:])
+            sys.exit(r.returncode)
+    if check_only:
+        return
     if replace:
         old = [t for t in b.get_tracks() if t.net.name in names] + [v for v in b.get_vias() if v.net.name in names]
         b.remove_items(old)
@@ -477,11 +494,9 @@ def main(argv):
     show(bad)
     if bad:
         sys.exit(1)
-    if check and board is None:
-        sys.exit(0)
     if board is not None:
         sys.exit(1 if run_board(plan, board, check, replace) else 0)
-    run_ipc(plan, replace)
+    run_ipc(plan, argv[1], replace, check)
 
 
 if __name__ == "__main__":
