@@ -15,7 +15,8 @@
                                  예) parts.py card AP2112K-3.3    parts.py card SHT40 --sym Sensor_Humidity:SHT4x
   find  <검색어...>              부품 DB 검색 (카드 본문에 모든 단어가 든 것)
   pages <pdf> [키워드...]        데이터시트에서 핀·절대최대정격·레이아웃·전기적 특성 등이 있는 쪽 번호
-  text  <pdf> <쪽>               그 쪽의 글자만 출력 (예: 3,5-7). PDF를 직접 못 읽는 에이전트용, 표·그림은 render 필요
+  text  <pdf> <쪽>               그 쪽의 글자만 출력 (예: 3,5-7). PDF를 직접 못 읽는 에이전트용, 표·그림은 png 로 봄
+  png   <pdf> <쪽> [--out 폴더]   그 쪽을 그림(PNG)으로 저장하고 경로 출력 (기본 폴더: pdf 옆 pages/). 핀 배치 그림 읽기용
 Orca 는 선택 사항이다. 없으면 브라우저가 필요한 경로(ds 의 DigiKey·JLCPCB, price)는 "건너뜀(Orca 없음)"을 출력하고 계속한다.
 부품 DB 위치: 환경변수 KICAD_PARTS_DB → 위 폴더 중 kicad-parts/ 가 있는 곳 → text2pcb 플러그인이 설치된 프로젝트 루트(.claude/settings.json) → 현재 폴더
 """
@@ -411,7 +412,7 @@ if __name__ == "__main__":
     if a[:1] == ["--selftest"]:
         selftest()
         sys.exit(0)
-    need = {"lib": 1, "jlc": 1, "bomdata": 1, "ds": 1, "price": 1, "card": 1, "find": 1, "pages": 1, "text": 2}
+    need = {"lib": 1, "jlc": 1, "bomdata": 1, "ds": 1, "price": 1, "card": 1, "find": 1, "pages": 1, "text": 2, "png": 2}
     if not a or a[0] not in need or len(a) - 1 < need[a[0]]:
         sys.exit(__doc__)
     cmd, rest = a[0], a[1:]
@@ -445,6 +446,18 @@ if __name__ == "__main__":
         find(rest)
     elif cmd == "pages":
         pages(rest[0], rest[1:])
+    elif cmd == "png":
+        import pypdfium2
+        d = pypdfium2.PdfDocument(rest[0])
+        out = Path(rest[rest.index("--out") + 1]) if "--out" in rest else Path(rest[0]).parent / "pages"
+        out.mkdir(parents=True, exist_ok=True)
+        for part in rest[1].split(","):
+            lo, _, hi = part.partition("-")
+            for n in range(int(lo), int(hi or lo) + 1):
+                if 1 <= n <= len(d):
+                    f = out / ("%s-p%d.png" % (Path(rest[0]).stem, n))
+                    d[n - 1].render(scale=2).to_pil().save(f)  # 2배: 0.4mm 피치 핀 번호까지 읽히는 크기
+                    print(f)
     elif cmd == "text":
         import pypdfium2
         d = pypdfium2.PdfDocument(rest[0])
