@@ -386,7 +386,8 @@ def run_board(plan, path, check_only, replace):
     for name in sorted(watch):
         k = unrouted(name)
         if name in zone_nets:
-            print("%s: 미연결 %d (존 채움 뒤 확인)" % (name, k))
+            print("%s: 미연결 %d (존 채움 뒤 확인)" % (name, k)
+                  + ("  → 존을 다 넣고 채운 뒤에도 남으면 zonestitch.py 로 섬 잇는 비아 계획" if k else ""))
         else:
             print("%s: 미연결 %d" % (name, k))
             unconn += k
