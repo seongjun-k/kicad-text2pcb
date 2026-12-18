@@ -995,7 +995,7 @@ def unmsys(s):
 
 
 def placement_runs(path, fps):
-    # 2-15. 보드 폴더의 .routegen-runs.json 에 배치(부품 참조, 위치, 회전, 면)별 실행 횟수를 더하고 이번 횟수를 돌려주는 함수. 기록 못 하면 0
+    # 2-15. 보드 폴더의 .routegen-runs.json 에 보드 상태(배치, 트랙, 비아, 옵션)별 실행 횟수를 더하고 이번 횟수를 돌려주는 함수. 기록 못 하면 0
     key = hashlib.sha1(repr(fps).encode()).hexdigest()[:16]
     f = os.path.join(os.path.dirname(os.path.abspath(path)), ".routegen-runs.json")
     try:
@@ -1043,11 +1043,14 @@ def run(argv):
         die("보드를 열지 못함: %s" % path)
     if force and b.GetLayerID(force) < 0:
         die("층 없음: %s" % force)
-    runs = placement_runs(path, sorted((f.GetReference(), f.GetPosition().x, f.GetPosition().y, f.GetOrientationDegrees(), f.IsFlipped())
-                                       for f in b.GetFootprints()))
-    if runs >= 3:
-        print("같은 배치로 %d번째 실행: 다시 돌려도 남는 연결 수는 비슷함(자체 뜯어 다시 그리기를 이미 함). "
-              "남은 연결은 plan 의 rip 으로 하나씩 손으로 잇거나, 막는 부품을 옮긴 뒤 한 번만 다시 실행" % runs)
+    opts = [a for i, a in enumerate(argv[2:]) if a != "--out" and (i == 0 or argv[2:][i - 1] != "--out")]
+    runs = placement_runs(path, (sorted((f.GetReference(), f.GetPosition().x, f.GetPosition().y, f.GetOrientationDegrees(), f.IsFlipped())
+                                        for f in b.GetFootprints()),
+                                 sorted((t.GetNetname(), t.GetLayer(), t.GetStart().x, t.GetStart().y, t.GetEnd().x, t.GetEnd().y)
+                                        for t in b.GetTracks()), opts))
+    if runs >= 2:
+        print("같은 보드(배치, 트랙, 비아)와 같은 옵션으로 %d번째 실행: 결과가 앞과 같음(뜯어 다시 그리기 시간 상한에 걸린 경우만 다를 수 있음). "
+              "남은 연결은 plan 의 rip 으로 막는 선을 지우며 손으로 잇거나, 막는 부품을 옮긴 뒤 다시 실행" % runs)
     mm = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
     to = pcbnew.ToMM
     nm = pcbnew.FromMM
