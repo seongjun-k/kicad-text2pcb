@@ -156,9 +156,20 @@ def candidates(a, b):
     return res
 
 
+_ESC = {}  # (a, b) → escaped 결과 (뜯어 다시 그리기 회차마다 같은 끝점 쌍을 다시 계산하지 않게)
+
+
 def escaped(a, b):
     # 1-4. 끝점에 짧은 탈출 직선(8방향)을 붙인 뒤 candidates 로 이은 경로를 길이 짧은 순으로 돌려주는 함수
     #      패드 열 사이에 있는 패드에서 바깥으로 먼저 빠져나오는 경로. 꺾임 규칙에 안 맞는 조합은 버림
+    #      결과는 기억해 두고 매번 새 목록으로 복사해 돌려줌 (호출한 쪽이 고쳐도 기억한 값은 그대로)
+    k = (tuple(a), tuple(b))
+    if k not in _ESC:
+        _ESC[k] = [tuple(c) for c in _escaped(a, b)]
+    return [list(c) for c in _ESC[k]]
+
+
+def _escaped(a, b):
     def ends(p):
         out = [p]
         for ux, uy in DIRS8:
@@ -509,6 +520,24 @@ def bucket_hits(idx, l, t, r, bt, cell=PH_CELL):
         for j in range(math.floor(t / cell), math.floor(bt / cell) + 1):
             hit.update(idx.get((i, j), ()))
     return sorted(hit)
+
+
+class Overlay:
+    # 2-5-3. 기본 점유 격자(보드 항목) 위에 이번 plan 항목이 찍힌 칸만 따로 두는 격자 (회차마다 기본 격자 전체를 복사하지 않음)
+    __slots__ = ("base", "top")
+
+    def __init__(self, base):
+        self.base, self.top = base, {}
+
+    def get(self, k):
+        v = self.top.get(k)
+        return self.base.get(k) if v is None else v
+
+    def add(self, k, n):
+        v = self.top.get(k)
+        if v is None:
+            v = self.top[k] = set(self.base.get(k, ()))
+        v.add(n)
 
 
 def plan_hit(it, placed, clr_of):
@@ -1249,7 +1278,7 @@ def run(argv):
 
     def occ_sync(m, lay, w, ck, placed):  # 점유 격자 m 에 placed 의 새 항목(이번 plan 의 경로와 비아)을 덧찍는 함수
         if m["src"] is not placed or len(placed) < m["done"]:  # 다른 목록(뜯어 다시 그리기)이면 보드 항목만 찍힌 격자에서 다시 시작
-            m["cells"], m["src"], m["done"] = {c: set(v) for c, v in m["base"].items()}, placed, 0
+            m["cells"], m["src"], m["done"] = Overlay(m["base"]), placed, 0
         cells = m["cells"]
         for it in placed[m["done"]:]:
             kind, n2, ly, p, q, sw = it
@@ -1263,7 +1292,7 @@ def run(argv):
                                  for j in cell_range(min(p[1], q[1]) - R, max(p[1], q[1]) + R)
                                  if pt_seg((i * pitch, j * pitch), p, q) < R]
             for c in stamp_memo[k]:
-                cells.setdefault(c, set()).add(n2)
+                cells.add(c, n2)
         m["done"] = len(placed)
 
     def edge_blocked(w, i, j):  # 칸 중심이 외곽 밖이거나 외곽선과 (폭/2 + 외곽 간격) 안이면 True. 칸마다 한 번만 계산
