@@ -82,7 +82,7 @@ Show the user a summary (at most 5 lines of key decisions) once, then go straigh
 ## 4. Fix parts (parts DB)
 For each part that needs a datasheet: main IC, regulator, charger IC, connector (not generic parts like resistors, capacitors, LEDs):
 1. Get the card by the kicad-pcb `references/parts-db.md` procedure (`parts.py find` → if missing fill via `card`·`pages`, including the order for when the datasheet cannot be downloaded). Web search query: "<part number> datasheet pdf".
-2. For JLC assembly, check stock and basic status with `parts.py jlc <part number>`; if stock is 0 pick a substitute.
+2. For JLC assembly, check stock and basic status with `parts.py jlc <part number>`; if stock is 0 pick a substitute. For several parts (including the generic ones) use one call, `parts.py jlc --each "<query 1>" "<query 2>" ...`: it runs the queries at the same time instead of a shell loop.
 3. Selection criteria: `checklist.md` section 2 (10x stock, consolidate values, pins by name, DC bias).
 4. If the right footprint is not exactly in the library, do not substitute a similar one; stop and report.
 

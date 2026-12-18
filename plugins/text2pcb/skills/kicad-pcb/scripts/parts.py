@@ -5,6 +5,8 @@
                                  예) parts.py lib ldo 3.3v    parts.py lib esp32-c3
   jlc   <검색어...>              JLCPCB 재고·단가·Basic/Preferred/Extended (jlcsearch, 키 없음. 결과 없으면 Orca 브라우저). 참고값
                                  예) parts.py jlc AP2112K-3.3TRG1    parts.py jlc C51118
+  jlc --each <검색어> <검색어>...  인자 하나를 검색어 하나로 보고 동시에 조회(JLC_THREADS 개씩, Orca 탭도 따로), "== 검색어" 아래 입력 순서대로 출력
+                                 예) parts.py jlc --each "1N4007 DO-41" "16MHz HC-49US" L7805CV
   bomdata <bom.csv> -o <json>    BOM CSV(kce 형식, 열 "LCSC Part #")의 LCSC 번호별 품번·등급·재고·단가(USD)를 JSON 으로 저장
   ds    <품번> [--out DIR]       데이터시트 PDF 다운로드: 라이브러리 URL → DigiKey → JLCPCB (기본 저장: 부품 DB의 datasheets/)
                                  예) parts.py ds TPS62130
@@ -18,6 +20,7 @@ Orca 는 선택 사항이다. 없으면 브라우저가 필요한 경로(ds 의 
 부품 DB 위치: 환경변수 KICAD_PARTS_DB → 위 폴더 중 kicad-parts/ 가 있는 곳 → text2pcb 플러그인이 설치된 프로젝트 루트(.claude/settings.json) → 현재 폴더
 """
 import sys, os, re, csv, json, glob, tempfile, subprocess, urllib.request, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 import kpaths
@@ -25,6 +28,7 @@ import kpaths
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+JLC_THREADS = 6  # jlc --each 동시 조회 수 (Orca 대체 조회 4개 순차 32s → 동시 12s, 2026-12-18 측정. 6 은 임의 값)
 
 
 # 1. 부품 DB 위치
@@ -415,10 +419,15 @@ if __name__ == "__main__":
         for e in lib_search(rest):
             print("%s | %s | %s | %s" % (e["id"], e["fp"] or "-", e["desc"][:90], e["ds"] if e["ds"] not in ("", "~") else "-"))
     elif cmd == "jlc":
-        cs, src = jlc_search(" ".join(rest))
-        for c in cs:
-            print("C%s | %s | %s | %s | %s | %s" % (c["lcsc"], c["mfr"], c["class"], stock_text(c), price_text(c), c["description"][:110]))
-        print(JLC_NOTE % src if cs else "검색 결과 없음 (조회 경로: %s). 품번 일부로 다시 검색하거나 웹 검색 필요" % src)
+        qs = [q for q in rest if q != "--each"] if "--each" in rest else [" ".join(rest)]
+        with ThreadPoolExecutor(JLC_THREADS) as ex:
+            res = list(ex.map(jlc_search, qs))
+        for q, (cs, src) in zip(qs, res):
+            if len(qs) > 1:
+                print("== %s" % q)
+            for c in cs:
+                print("C%s | %s | %s | %s | %s | %s" % (c["lcsc"], c["mfr"], c["class"], stock_text(c), price_text(c), c["description"][:110]))
+            print(JLC_NOTE % src if cs else "검색 결과 없음 (조회 경로: %s). 품번 일부로 다시 검색하거나 웹 검색 필요" % src)
     elif cmd == "bomdata":
         if "-o" not in rest[1:] or rest.index("-o") + 1 >= len(rest):
             print("사용: parts.py bomdata <bom.csv> -o <parts.json>", file=sys.stderr)
