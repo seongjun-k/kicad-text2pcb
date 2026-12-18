@@ -492,6 +492,25 @@ def net_width(net, width, widths, netclass_w):
     return netclass_w if w is None else w
 
 
+def bucket(boxes, cell=PH_CELL):
+    # 2-5-1. 상자 목록 [(좌, 위, 우, 아래)] [mm] 을 칸 색인 {(칸 x, 칸 y): [번호]} 으로 만드는 함수 (보드 항목, 외곽 변처럼 바뀌지 않는 목록용)
+    idx = {}
+    for k, (l, t, r, bt) in enumerate(boxes):
+        for i in range(math.floor(l / cell), math.floor(r / cell) + 1):
+            for j in range(math.floor(t / cell), math.floor(bt / cell) + 1):
+                idx.setdefault((i, j), []).append(k)
+    return idx
+
+
+def bucket_hits(idx, l, t, r, bt, cell=PH_CELL):
+    # 2-5-2. 칸 색인에서 상자 (좌, 위, 우, 아래) 와 칸이 겹치는 항목 번호를 원래 순서로 돌려주는 함수 (상자 밖 항목은 반드시 빠짐)
+    hit = set()
+    for i in range(math.floor(l / cell), math.floor(r / cell) + 1):
+        for j in range(math.floor(t / cell), math.floor(bt / cell) + 1):
+            hit.update(idx.get((i, j), ()))
+    return sorted(hit)
+
+
 def plan_hit(it, placed, clr_of):
     # 2-6-1. 항목 it 가 placed 중 하나와 간격이 모자라는지 보는 함수 (plan_gaps 와 같은 판정. 외접 사각형이 간격보다 멀리 떨어진 항목은 건너뜀)
     def box(x):
@@ -1110,6 +1129,16 @@ def run(argv):
     outlines, edges = board_outline(b, pcbnew)
     edge_clr = to(ds.m_CopperEdgeClearance)
     shapes = {}
+    oidx = bucket([o[1:5] for o in obst])
+    eidx = bucket([(min(a[0], c[0]), min(a[1], c[1]), max(a[0], c[0]), max(a[1], c[1])) for a, c in edges])
+    obst_clr = max([clr_of(o[0]) for o in obst] or [0])
+
+    def near_obst(net, l, t, r, bt, half):  # 상자 둘레 (반폭 + 간격) 안에 들 수 있는 보드 항목 (아래 항목별 상자 거르기보다 여유가 같거나 넓음)
+        m = half + max(clr_of(net), obst_clr, hole_clr)
+        return [obst[k] for k in bucket_hits(oidx, l - m, t - m, r + m, bt + m)]
+
+    def near_edges(l, t, r, bt, m):  # 상자 둘레 m 안에 들 수 있는 외곽 변
+        return [edges[k] for k in bucket_hits(eidx, l - m, t - m, r + m, bt + m)]
 
     def shape(e, lid):  # 항목의 층별 구리 형상 (재사용)
         k = (id(e), lid)
@@ -1120,14 +1149,15 @@ def run(argv):
     def blocked_board(net, lay, w, p, q):
         if outlines and not (any(inside(p, o) for o in outlines) and any(inside(q, o) for o in outlines)):
             return True
-        if not edge_ok(p, q, w, edges, edge_clr):
+        x0, y0, x1, y1 = min(p[0], q[0]), min(p[1], q[1]), max(p[0], q[0]), max(p[1], q[1])
+        if not edge_ok(p, q, w, near_edges(x0, y0, x1, y1, w / 2 + edge_clr), edge_clr):
             return True
         lid = b.GetLayerID(lay)
         seg = pcbnew.SHAPE_SEGMENT(mm(*p), mm(*q), nm(w))
         for z in keepouts:
             if z.IsOnLayer(lid) and z.Outline().Collide(pcbnew.SEG(mm(*p), mm(*q)), nm(w / 2)):
                 return True
-        for n2, l, t, r, bt, e in obst:
+        for n2, l, t, r, bt, e in near_obst(net, x0, y0, x1, y1, w / 2):
             if n2 == net:
                 continue
             need = max(clr_of(net), clr_of(n2))
@@ -1152,14 +1182,14 @@ def run(argv):
     def blocked_via(net, v, d, drill):
         if outlines and not any(inside(v, o) for o in outlines):
             return True
-        if any(pt_seg(v, e1, e2) < d / 2 + edge_clr for e1, e2 in edges):
+        if any(pt_seg(v, e1, e2) < d / 2 + edge_clr for e1, e2 in near_edges(v[0], v[1], v[0], v[1], d / 2 + edge_clr)):
             return True
         if any(z.Outline().Collide(mm(*v), nm(d / 2)) for z in via_keep):
             return True
         if any(math.dist(v, (x, y)) < drill / 2 + r + h2h for x, y, r in holes):
             return True
         c = pcbnew.SHAPE_CIRCLE(mm(*v), nm(d / 2))
-        for n2, l, t, r, bt, e in obst:
+        for n2, l, t, r, bt, e in near_obst(net, v[0], v[1], v[0], v[1], d / 2):
             if n2 == net:
                 # 같은 넷 패드에 걸친 비아는 납이 구멍으로 빠져 막음. 큰 패드(노출 패드, 탭) 안에 다 들어가는 비아만 허용
                 if (e.Type() == pcbnew.PCB_PAD_T and not (min(r - l, bt - t) >= FAN_IN_PAD * d
@@ -1182,7 +1212,7 @@ def run(argv):
     # 4-3-1. 격자 탐색용 점유 격자: (층, 폭, 넷 간격)마다 칸 중심에 그 폭 트랙이 서면 간격이 모자라는 다른 넷 집합을 칸별로 둠
     #        보드 기존 항목은 처음 쓸 때 한 번 찍고, 이번 plan 항목(placed)은 같은 목록이 늘어난 만큼만 덧찍음. 외곽선 판정은 층과 무관해 따로 둠
     pitch = MAZE_PITCH
-    occ, edge_memo, soft_occ = {}, {}, {}
+    occ, edge_memo, soft_occ, stamp_memo = {}, {}, {}, {}
     mobst = []  # (넷, 좌, 위, 우, 아래 [mm], 항목, 직선 트랙이면 (시작, 끝, 폭))
     for n2, l, t, r, bt, e in obst:
         sg = (xy(e.GetStart()), xy(e.GetEnd()), to(e.GetWidth())) if e.Type() == pcbnew.PCB_TRACE_T else None
@@ -1221,15 +1251,19 @@ def run(argv):
         if m["src"] is not placed or len(placed) < m["done"]:  # 다른 목록(뜯어 다시 그리기)이면 보드 항목만 찍힌 격자에서 다시 시작
             m["cells"], m["src"], m["done"] = {c: set(v) for c, v in m["base"].items()}, placed, 0
         cells = m["cells"]
-        for kind, n2, ly, p, q, sw in placed[m["done"]:]:
+        for it in placed[m["done"]:]:
+            kind, n2, ly, p, q, sw = it
             if kind == "seg" and ly != lay:
                 continue
-            R = w / 2 + max(ck, clr_of(n2)) + MAZE_SLACK + sw / 2
-            q = p if kind == "via" else q
-            for i in cell_range(min(p[0], q[0]) - R, max(p[0], q[0]) + R):
-                for j in cell_range(min(p[1], q[1]) - R, max(p[1], q[1]) + R):
-                    if pt_seg((i * pitch, j * pitch), p, q) < R:
-                        cells.setdefault((i, j), set()).add(n2)
+            k = (w, ck, it)  # 뜯어 다시 그리기 회차마다 같은 항목을 다시 찍으므로 찍을 칸 목록을 기억
+            if k not in stamp_memo:
+                R = w / 2 + max(ck, clr_of(n2)) + MAZE_SLACK + sw / 2
+                q = p if kind == "via" else q
+                stamp_memo[k] = [(i, j) for i in cell_range(min(p[0], q[0]) - R, max(p[0], q[0]) + R)
+                                 for j in cell_range(min(p[1], q[1]) - R, max(p[1], q[1]) + R)
+                                 if pt_seg((i * pitch, j * pitch), p, q) < R]
+            for c in stamp_memo[k]:
+                cells.setdefault(c, set()).add(n2)
         m["done"] = len(placed)
 
     def edge_blocked(w, i, j):  # 칸 중심이 외곽 밖이거나 외곽선과 (폭/2 + 외곽 간격) 안이면 True. 칸마다 한 번만 계산
@@ -1237,7 +1271,8 @@ def run(argv):
         if k not in edge_memo:
             p = (i * pitch, j * pitch)
             edge_memo[k] = bool((outlines and not any(inside(p, o) for o in outlines))
-                                or any(pt_seg(p, e1, e2) < w / 2 + edge_clr + MAZE_SLACK for e1, e2 in edges))
+                                or any(pt_seg(p, e1, e2) < w / 2 + edge_clr + MAZE_SLACK
+                                       for e1, e2 in near_edges(p[0], p[1], p[0], p[1], w / 2 + edge_clr + MAZE_SLACK)))
         return edge_memo[k]
 
     def maze_fn(net, w, a, la, b2, lb, layers, via_ok, blocked, placed, soft=None):
