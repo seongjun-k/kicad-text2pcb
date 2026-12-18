@@ -696,14 +696,19 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
             hits = [k for k, g in done.items() if any(plan_hit(it, plan_items(g[0], g[1]), clr_of) for it in mine)]
             if not hits or len(hits) > cap:
                 continue
-            trial = {k: g for k, g in done.items() if k not in hits}
-            for k in [i] + hits:
-                rs, vs = flat(trial)
-                got = one(conns[k], plan_items(rs, vs), vs)
-                if isinstance(got, str):
+            ok = False  # 막던 연결을 다시 그리는 순서: 원래 순서가 실패하면 반대 순서 (시험 보드 5개 못 만든 연결 13 → 9, 2026-12-19 측정)
+            for seq in ([i] + hits, [i] + hits[::-1]) if len(hits) > 1 else ([i] + hits,):
+                trial = {k: g for k, g in done.items() if k not in hits}
+                for k in seq:
+                    rs, vs = flat(trial)
+                    got = one(conns[k], plan_items(rs, vs), vs)
+                    if isinstance(got, str):
+                        break
+                    trial[k] = got
+                else:
+                    ok = True
                     break
-                trial[k] = got
-            else:
+            if ok:
                 done = trial
                 del why[i]
                 break
