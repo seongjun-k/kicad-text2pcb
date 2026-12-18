@@ -50,7 +50,7 @@
 #   간격 = 보드 최소 간격과 넷클래스 간격 중 큰 값 (route.py 와 같음). 통과하는 첫 후보를 채택
 # 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림. 그 줄 끝 "막는 넷:" 은 다른 경로를 비용으로 피한 격자 탐색 경로가 지나는 다른 넷
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
-import sys, os, json, math, re, heapq, time
+import sys, os, json, math, re, heapq, time, hashlib
 from gate import diff_pair_nets
 from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of
 
@@ -994,6 +994,19 @@ def unmsys(s):
     return re.sub(r"^[A-Za-z]:/(?:[^|()]*?/)?Git(?=/)", "", s, flags=re.I)
 
 
+def placement_runs(path, fps):
+    # 2-15. 보드 폴더의 .routegen-runs.json 에 배치(부품 참조, 위치, 회전, 면)별 실행 횟수를 더하고 이번 횟수를 돌려주는 함수. 기록 못 하면 0
+    key = hashlib.sha1(repr(fps).encode()).hexdigest()[:16]
+    f = os.path.join(os.path.dirname(os.path.abspath(path)), ".routegen-runs.json")
+    try:
+        d = json.load(open(f, encoding="utf-8")) if os.path.exists(f) else {}
+        d[key] = d.get(key, 0) + 1
+        json.dump(d, open(f, "w", encoding="utf-8"))
+        return d[key]
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
 def run(argv):
     path = argv[1]
     out = arg(argv, "--out") or os.path.join(os.path.dirname(os.path.abspath(path)), "plan.json")
@@ -1030,6 +1043,11 @@ def run(argv):
         die("보드를 열지 못함: %s" % path)
     if force and b.GetLayerID(force) < 0:
         die("층 없음: %s" % force)
+    runs = placement_runs(path, sorted((f.GetReference(), f.GetPosition().x, f.GetPosition().y, f.GetOrientationDegrees(), f.IsFlipped())
+                                       for f in b.GetFootprints()))
+    if runs >= 3:
+        print("같은 배치로 %d번째 실행: 다시 돌려도 남는 연결 수는 비슷함(자체 뜯어 다시 그리기를 이미 함). "
+              "남은 연결은 plan 의 rip 으로 하나씩 손으로 잇거나, 막는 부품을 옮긴 뒤 한 번만 다시 실행" % runs)
     mm = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
     to = pcbnew.ToMM
     nm = pcbnew.FromMM
