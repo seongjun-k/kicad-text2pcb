@@ -4,6 +4,7 @@
 # 종료 코드: 0 통과 / 1 DRC 오류·미완성·파일 누락 / 2 실행 못 함(kce 없음·입력 오류)
 # 업로드·견적 확인·결제는 사용자가 JLCPCB 사이트에서 직접 한다. 한 zip 으로 다시 묶지 않는다.
 import sys, os, json, glob, shutil, subprocess, tempfile, argparse
+import kpaths
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -63,10 +64,9 @@ def main():
         # DRC 오류도 JSON 에 개수를 남기게 허용하고 판정은 여기서 한다
         r = subprocess.run(["kce", "--json", "-p", proj, "fab", "package", "--preset", "jlcpcb", "--allow-drc-errors", "-o", pkg],
                            capture_output=True, text=True, encoding="utf-8")
-        try:
-            res = json.loads(r.stdout)
-        except ValueError:
-            print("kce 출력을 읽지 못함:\n%s%s" % (r.stdout[-600:], r.stderr[-600:]), file=sys.stderr)
+        res = kpaths.kce_json(r.stdout, r.stderr)
+        if not isinstance(res, dict):
+            print("kce 출력을 읽지 못함:\n%s\n%s" % (r.stdout[:600], r.stderr[:600]), file=sys.stderr)
             sys.exit(2)
         if "error" in res:
             print("kce 실패: %s" % res["error"], file=sys.stderr)

@@ -3,7 +3,7 @@
 # 다른 스크립트에서: import kpaths; kpaths.cli()  (못 찾으면 안내 한 줄을 출력하고 종료 코드 2)
 #   탐색 순서: 환경 변수 → PATH → OS별 기본 설치 위치(설치된 버전 폴더 중 가장 높은 것)
 #   환경 변수: KICAD10_BIN(실행 파일 폴더), KICAD10_PYTHON, KICAD10_SHARE(share/kicad 폴더), KICAD10_SYMBOL_DIR
-import sys, os, shutil, tempfile
+import sys, os, json, shutil, tempfile
 from pathlib import Path
 
 MIN_MAJOR = 10  # 플러그인은 KiCad 10 이상 기준, 그보다 낮은 버전 폴더는 건너뜀
@@ -103,8 +103,34 @@ def symbols():  return Path(need("symbols", "KiCad 심볼 폴더"))
 def demos():    return Path(need("demos", "KiCad 데모 폴더"))
 
 
+# 4-1. kce --json 출력에서 JSON 을 꺼내는 함수(못 읽으면 None). 실패하면 kce 는 오류 JSON 을 표준오류로 내고 뒤에 다른 줄이 붙기도 함
+#      (표준출력만 읽거나 마지막 줄만 보이면 오류 문장 대신 "}" 가 보임)
+def kce_json(out, err=""):
+    for t in (out or "", err or ""):
+        try:
+            return json.loads(t)
+        except ValueError:
+            pass
+        try:
+            return json.JSONDecoder().raw_decode(t[t.index("{"):])[0]
+        except ValueError:
+            pass
+    return None
+
+
+def kce_error(out, err, rc=None):  # 실패한 kce 호출의 이유 한 줄: 오류 JSON 의 error(+ 실패 단계), 없으면 출력 마지막 줄
+    js = kce_json(out, err)
+    if isinstance(js, dict) and js.get("error"):
+        d = js.get("details") or {}
+        return str(js["error"]) + (" (단계 %s: %s)" % (d.get("step"), " ".join(d.get("args") or [])) if d.get("step") else "")
+    return (((err or out) or "").strip().splitlines() or ["출력 없음%s" % ("" if rc is None else "(종료 코드 %s)" % rc)])[-1]
+
+
 # 5. 자체 점검 — 임시 폴더로 버전 선택과 환경 변수 우선순위 확인
 def selftest():
+    err = '{\n "error": "막힘", "details": {"step": 3, "args": ["sch", "connect", "A:1", "B:1"]}\n}\n' + "x" * 2000
+    assert kce_json("", err)["error"] == "막힘" and kce_json('[1, 2]') == [1, 2] and kce_json('{"a": 1}\nSaved') == {"a": 1} and kce_json("", "") is None
+    assert kce_error("", err) == "막힘 (단계 3: sch connect A:1 B:1)" and kce_error("", "a\nb") == "b"
     with tempfile.TemporaryDirectory() as t:
         t = Path(t)
         for v in ("9.0", "10.0", "10.9", "10.10", "latest"):

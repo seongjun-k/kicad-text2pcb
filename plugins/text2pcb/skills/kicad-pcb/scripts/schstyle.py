@@ -24,6 +24,7 @@
 #   덮어쓰기 전 기존 회로도를 <이름>.kicad_sch.bak 으로 남긴다
 import sys, os, re, json, math, glob, shutil, subprocess, tempfile
 from concurrent.futures import ThreadPoolExecutor
+import kpaths
 from schplace import CHAR, BODY, POWER_HALF, POWER_LEN, LABEL_CHAR, BORDER, PAPER, TITLE, hit, slash_nets
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -328,16 +329,10 @@ def selftest():
 # 2. kce 호출
 def kce(proj, *args):
     r = subprocess.run(["kce", "--json", "-p", proj, *args], capture_output=True, text=True, encoding="utf-8")
-    try:
-        return json.loads(r.stdout)
-    except json.JSONDecodeError:
-        pass
-    for t in (r.stdout, r.stderr):  # 실패하면 kce 는 오류 JSON 을 표준오류로 냄. 뒤에 다른 줄이 붙어도 앞의 JSON(맨 앞 "error")을 읽음
-        try:
-            return json.JSONDecoder().raw_decode(t[t.index("{"):])[0]
-        except ValueError:
-            pass
-    sys.exit("kce %s 실패:\n%s\n%s" % (" ".join(args), r.stdout[:1500], r.stderr[:1500]))
+    js = kpaths.kce_json(r.stdout)
+    if js is not None:
+        return js
+    sys.exit("kce %s 실패: %s" % (" ".join(args), kpaths.kce_error(r.stdout, r.stderr, r.returncode)))  # 실패하면 오류 JSON 은 표준오류에 있음
 
 
 def blank_schematic(dst, name):

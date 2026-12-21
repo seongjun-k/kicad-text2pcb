@@ -84,11 +84,10 @@ def kce(pro, *args):
         rc, out, err = sh([KCE, "--json", "-p", str(pro), *args])
     except subprocess.TimeoutExpired:
         raise RuntimeError("kce %s 제한 시간(%ds) 초과" % (" ".join(args[:2]), RUN_TIMEOUT))
-    try:
-        return json.loads(out)
-    except ValueError:
-        raise RuntimeError("kce %s 실패(종료 코드 %d): %s" % (
-            " ".join(args[:2]), rc, ((err or out).strip().splitlines() or ["출력 없음"])[-1][:100]))
+    js = kpaths.kce_json(out, err)
+    if js is None or (rc and isinstance(js, dict) and js.get("error") and not out.strip()):
+        raise RuntimeError("kce %s 실패(종료 코드 %d): %s" % (" ".join(args[:2]), rc, kpaths.kce_error(out, err)[:200]))
+    return js
 
 
 # 7. 보드 파일에서 구리 층 수, 풋프린트 수, 넷 이름을 세는 함수 (kce 없이도 쓰려고 파일을 직접 읽음)

@@ -12,7 +12,7 @@
 #   종료 코드: 0 성공, 1 일부 못 놓음·겹침·용지 밖 남음(남은 일 참고), 2 실행 못 함(사용법 오류, kce 실패)
 import sys, os, re, json, math, shutil, subprocess, itertools
 from concurrent.futures import ThreadPoolExecutor
-import layout
+import layout, kpaths
 from place import rot_off, natkey, is_gnd, power_inputs, regulators, decap_refs, pick_pin
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -727,10 +727,9 @@ def die(msg):  # 실행 못 함: 종료 코드 2
 
 def sym_pins(lib_id):  # kce lib sym show 의 (핀 목록(모든 유닛, 기본 모양), 필드 자리 lib_fields). 실패는 RuntimeError
     r = subprocess.run(["kce", "--json", "lib", "sym", "show", lib_id], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=KCE_TIMEOUT)
-    try:
-        js = json.loads(r.stdout)
-    except ValueError:
-        raise RuntimeError("kce lib sym show %s 실패: %s" % (lib_id, ((r.stderr or r.stdout).strip().splitlines() or ["출력 없음"])[-1][:160]))
+    js = kpaths.kce_json(r.stdout, r.stderr)
+    if not isinstance(js, dict) or js.get("error"):
+        raise RuntimeError("kce lib sym show %s 실패: %s" % (lib_id, kpaths.kce_error(r.stdout, r.stderr, r.returncode)[:200]))
     return [p for p in js.get("pins", []) if p.get("body_style", 1) == 1], lib_fields(js.get("library_path"), lib_id.split(":")[-1])
 
 

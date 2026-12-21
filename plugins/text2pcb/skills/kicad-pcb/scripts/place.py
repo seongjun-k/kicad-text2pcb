@@ -9,7 +9,7 @@
 #   kce pcb place near 대신 직접 자리를 찾음: kce 는 안테나 금지영역까지 덮는 RF 모듈 코트야드를 장애물로 봐서 모듈 둘레 부품을 멀리 밀어냄
 #   종료 코드: 0 성공, 1 일부 부품을 못 놓음(남은 일 참고), 2 실행 못 함(사용법 오류, kce 실패)
 import sys, os, re, json, math, glob, shutil, tempfile, subprocess
-import layout
+import layout, kpaths
 from layout import hit, grow, inside, dist, mid
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -686,14 +686,10 @@ def die(msg):  # 실행 못 함: 종료 코드 2
 
 def kce(pro, *args):  # kce --json 호출: (종료 코드, JSON 또는 None, 마지막 줄 메시지)
     r = subprocess.run(["kce", "--json", "-p", pro, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=RUN_TIMEOUT)
-    try:
-        js = json.loads(r.stdout)
-    except ValueError:
-        js = None
+    js = kpaths.kce_json(r.stdout, r.stderr)
     if not r.returncode:
         return 0, js, ""
-    msg = js.get("error") if isinstance(js, dict) else None
-    return r.returncode, js, (msg or (r.stderr or r.stdout).strip().splitlines()[-1:] or ["출력 없음"])[0][:160]
+    return r.returncode, js, kpaths.kce_error(r.stdout, r.stderr, r.returncode)[:200]
 
 
 def parse(a):  # (프로젝트 경로, 옵션 dict). 사용법 오류는 ValueError
