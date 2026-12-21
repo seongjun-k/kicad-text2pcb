@@ -45,10 +45,10 @@ def verdict(checks, zones=()):
 
 
 # 4. 차동쌍 이름 판별 (gate, boardcheck, routegen 공용). 대소문자 무시, 앞의 / 무시.
-#    끝 글자가 P/N 또는 +/- 이고 그 앞이 D(맨 앞, _ 나 USB 뒤, 숫자 하나 붙어도 됨), TX, RX, CLK, _ 로 끝나는 이름만 봄:
-#    USB_DP/DN, D+/D-, ETH_TXP/TXN, RX+/RX-, CLK_P/CLK_N, MIPI_D0P/D0N.
+#    끝 글자가 P/N(M) 또는 +/- 이고 그 앞이 D(맨 앞, _ 나 USB 뒤, 숫자 하나 붙어도 됨), TX, RX, CLK, _ 로 끝나는 이름만 봄:
+#    USB_DP/DN(DM), D+/D-, ETH_TXP/TXN, RX+/RX-, CLK_P/CLK_N, MIPI_D0P/D0N.
 #    BAT+/BAT-, VIN+/VIN-, VREF+/-, IN+/IN-, VOUTP/VOUTN 같은 전원, 아날로그 넷은 차동쌍이 아님
-DIFF_RE = re.compile(r"^(.*(?:(?:^|_|USB)D\d?|TX\d?|RX\d?|CLK|_))([PN+-])$")
+DIFF_RE = re.compile(r"^(.*(?:(?:^|_|USB)D\d?|TX\d?|RX\d?|CLK|_))([PNM+-])$")
 
 
 def diff_pair_nets(names):
@@ -60,7 +60,7 @@ def diff_pair_nets(names):
     for u, n in sorted(up.items()):
         m = DIFF_RE.match(u)
         if m and m.group(2) in "P+":
-            mate = up.get(m.group(1) + {"P": "N", "+": "-"}[m.group(2)])
+            mate = up.get(m.group(1) + "-") if m.group(2) == "+" else up.get(m.group(1) + "N") or up.get(m.group(1) + "M")
             if mate:
                 out.append((n.lstrip("/")[:-1], n, mate))
     return out
@@ -393,6 +393,7 @@ def selftest():
     assert diff_pairs(["BAT+", "BAT-", "IN+", "IN-", "VOUTP", "VOUTN", "/LED_EN", "/LED_EP", "VREF+", "VREF-", "LED_RED+", "LED_RED-"]) == []
     assert diff_pairs(["SW_N", "SW_P", "MIPI_D0P", "MIPI_D0N", "/HDMI_CLK+", "/HDMI_CLK-", "CLK_P", "CLK_n"]) == ["CLK_", "HDMI_CLK", "MIPI_D0", "SW_"]
     assert diff_pair_nets(["/USB_DN", "/USB_DP", "GND"]) == [("USB_D", "/USB_DP", "/USB_DN")]
+    assert diff_pair_nets(["/USB_CONN_DP", "/USB_CONN_DM", "DM", "SW_M"]) == [("USB_CONN_D", "/USB_CONN_DP", "/USB_CONN_DM")]
     assert applied_packs(4, ["D+", "D-"], '(footprint "RF_Module:ESP32-S3-WROOM-1"') == ["4layer", "diffpair-usb", "rf-module"]
     assert applied_packs(2, ["SCL"], "") == [] and MAINS_OK.search("- 상용 교류: 허용 [사용자]") and not MAINS_OK.search("상용 교류 없음")
     c = [("U3", ["1", "2", "7", "10"], False), ("R1", ["1", "2"], False), ("H1", [], False), ("U9", ["1"], False), ("J1", ["1"], True), ("U4", ["1", "2"], False)]
