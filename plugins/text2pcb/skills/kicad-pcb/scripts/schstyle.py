@@ -331,7 +331,11 @@ def kce(proj, *args):
     try:
         return json.loads(r.stdout)
     except json.JSONDecodeError:
-        sys.exit("kce %s 실패:\n%s%s" % (" ".join(args), r.stdout[-800:], r.stderr[-800:]))
+        pass
+    try:  # JSON 뒤에 다른 줄이 붙어도 앞의 JSON(오류는 맨 앞 "error")을 읽음. 끝 800자만 보이면 오류 문장이 잘림
+        return json.JSONDecoder().raw_decode(r.stdout[r.stdout.index("{"):])[0]
+    except ValueError:
+        sys.exit("kce %s 실패:\n%s\n...\n%s%s" % (" ".join(args), r.stdout[:1500], r.stdout[-500:], r.stderr[-800:]))
 
 
 def blank_schematic(dst, name):
@@ -501,7 +505,8 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     res = kce(proj, "run", plan)
     os.remove(plan)
     if res.get("error"):
-        sys.exit("kce run 실패: %s" % res["error"])
+        d = res.get("details") or {}
+        sys.exit("kce run 실패: %s%s" % (res["error"], " (단계 %s: %s)" % (d.get("step"), " ".join(d.get("args") or [])) if d.get("step") else ""))
     return len(steps)
 
 
