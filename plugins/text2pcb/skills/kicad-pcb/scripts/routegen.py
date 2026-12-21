@@ -610,8 +610,8 @@ def plan_items(routes, vias):
     return out + [("via", v["net"], None, (v["x"], v["y"]), None, v["d"]) for v in vias]
 
 
-def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozenset(), pre=None, maze=None, stats=None, ripup=RIPUP_CAPS, longest=False):
-    # 2-9. 연결들을 짧은 것부터(longest 면 긴 것부터) 그려 (routes, vias, 실패 목록)을 돌려주는 함수
+def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozenset(), pre=None, maze=None, stats=None, ripup=RIPUP_CAPS, longest=False, first=frozenset()):
+    # 2-9. 연결들을 짧은 것부터(longest 면 긴 것부터) 그려 (routes, vias, 실패 목록)을 돌려주는 함수. first 에 든 (넷, 끝A 이름, 끝B 이름)은 맨 앞
     #      conns = [(넷, 폭, 끝A, 끝B)], 끝 = (이름, (x, y), 층 집합)
     #      blocked_board(net, layer, w, p1, p2) 는 보드 기존 항목·금지영역과 충돌하면 True, force 는 --layer 값
     #      via = None 이면 비아 안 씀. 있으면 {"layers": 구리 층 목록, "size": 넷 → (지름, 드릴), "h2h": 구멍끼리 최소 간격 [mm],
@@ -670,7 +670,8 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
     def flat(done):  # 그린 연결들 → (routes, vias), 팬아웃이 앞
         return (pre_r + [r for g in done.values() for r in g[0]], pre_v + [v for g in done.values() for v in g[1]])
 
-    order = sorted(range(len(conns)), key=lambda i: math.dist(conns[i][2][1], conns[i][3][1]), reverse=longest)
+    order = sorted(range(len(conns)), key=lambda i: ((conns[i][0], conns[i][2][0], conns[i][3][0]) not in first,
+                                                   -math.dist(conns[i][2][1], conns[i][3][1]) if longest else math.dist(conns[i][2][1], conns[i][3][1])))
     done, why = {}, {}
     placed, vias = plan_items(pre_r, pre_v), list(pre_v)
     for i in order:
@@ -1427,6 +1428,12 @@ def run(argv):
                         None if "--no-maze" in argv else maze_fn, st2, longest=True)
         if len(alt[2]) < len(fails):
             (routes, vias, fails), stats = alt, st2
+    if fails:  # 그래도 남으면 남은 연결을 맨 앞에 두고 한 번 더 (시험 보드 4개 못 만든 연결 14 → 12, 남는 보드만 시간 +20~130초, 2026-12-21 측정)
+        st3 = {}
+        alt = route_all(conns, blocked_board, clr_of, force, via, planes, (fr, fv),
+                        None if "--no-maze" in argv else maze_fn, st3, first=frozenset(f[:3] for f in fails))
+        if len(alt[2]) < len(fails):
+            (routes, vias, fails), stats = alt, st3
     # 4-4-0. 계단 정리: 다 그린 뒤 경로마다 나머지 plan 항목을 장애물로 두고 직선/한 번 꺾임으로 줄임 (어느 연결을 그릴지는 그대로)
     nf = len(fr)
     for i in range(nf, len(routes)):
