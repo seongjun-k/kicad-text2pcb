@@ -1,9 +1,11 @@
 # 자동 배치 초안 — 외곽·장착 구멍·가장자리 부품·RF 모듈·IC·수동 부품 좌표를 규칙으로 정해 place.json 으로 저장하고 kce 로 적용
-# 사용: python place.py <프로젝트 폴더 또는 .kicad_pro> --size W,H [--at X,Y] [--holes 0|2|4] [--edge REF=bottom|top|left|right ...] [--dry-run]
+# 사용: python place.py <프로젝트 폴더 또는 .kicad_pro> --size W,H [--at X,Y] [--holes 0|2|4] [--edge REF=bottom|top|left|right ...] [--keep REF,REF,...] [--keep-outline] [--dry-run]
 #       python place.py --selftest        (kce·KiCad 없이 도는 자체 점검)
 #   전제: kce pcb update 로 풋프린트가 보드에 들어와 있음(위치는 아무 데나). 규칙은 references/placement.md
 #   결과: 보드 폴더에 place.json(kce run 용, 재현용) 저장 + 적용. --dry-run 이면 파일만 저장하고 보드는 그대로
 #   --at 은 외곽 왼쪽 위(기본 100,100), --holes 는 장착 구멍 총 개수(회로도에서 온 H* 포함, 기본 4, 기존 H* 가 더 많으면 그 개수). 수치 기준은 design-defaults.json 과 design-rules.json (layout.load_cfg)
+#   --keep 은 지금 자리에 그대로 두고 장애물로만 쓰는 부품(표준 외곽 템플릿 좌표에 먼저 놓은 헤더·구멍·잭). 그대로 둔 H* 가 있으면 구멍을 새로 만들거나 옮기지 않음
+#   --keep-outline 은 이미 그린 외곽(템플릿 다각형)을 그대로 둠. --at·--size 는 그 외곽을 감싸는 사각형
 #   kce pcb place near 대신 직접 자리를 찾음: kce 는 안테나 금지영역까지 덮는 RF 모듈 코트야드를 장애물로 봐서 모듈 둘레 부품을 멀리 밀어냄
 #   종료 코드: 0 성공, 1 일부 부품을 못 놓음(남은 일 참고), 2 실행 못 함(사용법 오류, kce 실패)
 import sys, os, re, json, math, glob, shutil, tempfile, subprocess
@@ -371,11 +373,19 @@ def assign_sides(parts, edge, pin, has_rf, forced, B):
 
 
 # 9. 전체 계획: kce run 용 steps 와 화면용 요약·남은 일을 만드는 함수
-def make_plan(parts, B, n_holes, forced, K, edges_only=False):  # edges_only 면 가장자리 부품까지만 놓고 돌려줌(크기 찾기용)
+def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), keep_outline=False):
+    # edges_only 면 가장자리 부품까지만 놓고 돌려줌(크기 찾기용). keep 은 지금 자리에 두고 장애물로만 쓰는 부품(표준 외곽 템플릿 좌표의 헤더·구멍·잭)
     gap = K["place_gap_mm"]
-    steps = [["pcb", "outline", "rect", "--at", "%g,%g" % (B[0], B[1]), "--size", "%g,%g" % (B[2] - B[0], B[3] - B[1])]]
+    steps = [] if keep_outline else [["pcb", "outline", "rect", "--at", "%g,%g" % (B[0], B[1]), "--size", "%g,%g" % (B[2] - B[0], B[3] - B[1])]]
     todo, lines, placed, occ, fail = [], [], {}, [], []
     cls = classify(parts, K)
+    for r in sorted(keep & set(parts)):
+        placed[r] = at(parts[r], parts[r]["x"], parts[r]["y"], parts[r]["rot"])
+        occ.extend(grow(o, gap) for o in placed[r]["obst"])
+    for c in cls:
+        cls[c] = [r for r in cls[c] if r not in keep or c == "hole"]
+    if keep:
+        lines.append("0) 그대로 둔 부품 %d개: %s%s" % (len(keep & set(parts)), ", ".join(sorted(keep & set(parts), key=natkey)), ", 외곽 그대로" if keep_outline else ""))
     num = lambda v: "%g" % round(v, 3)
 
     def put(pz):
@@ -384,12 +394,14 @@ def make_plan(parts, B, n_holes, forced, K, edges_only=False):  # edges_only 면
         steps.append(["pcb", "move", pz["ref"], "--at", "%s,%s" % (num(pz["x"]), num(pz["y"])), "--rotation", num(pz["rot"])])
 
     # 1) 장착 구멍 좌표(이미 있는 H* 는 옮기고 모자라면 새로 만듦). RF 모듈의 안테나 금지영역은 2) 뒤에 피함
-    old = cls["hole"]
+    old = [r for r in cls["hole"] if r not in keep]
+    if any(r in keep for r in cls["hole"]):  # 구멍을 그대로 두면 그 자리가 구멍, 새로 만들거나 옮기지 않음
+        n_holes, old = 0, []
     if n_holes < len(old) in (2, 4):  # 회로도에서 온 H* 를 --holes 0 으로 두면 아무 데나 남음, 있는 개수만큼 모서리로
         lines.append("1-1) --holes %d 보다 기존 장착 구멍(%s)이 많아 %d개 모두 모서리로 옮김" % (n_holes, ", ".join(old), len(old)))
         n_holes = len(old)
     pts = hole_pts(B, n_holes, K["hole_keep_mm"])
-    holes = pts + [(parts[r]["x"], parts[r]["y"]) for r in old[len(pts):]]
+    holes = pts + [(parts[r]["x"], parts[r]["y"]) for r in old[len(pts):]] + [(parts[r]["x"], parts[r]["y"]) for r in cls["hole"] if r in keep]
     if old[len(pts):]:
         todo.append("기존 장착 구멍 %s 는 옮기지 않음(--holes %d 보다 많음), 필요 없으면 삭제" % (", ".join(old[len(pts):]), n_holes))
 
@@ -542,12 +554,12 @@ def make_plan(parts, B, n_holes, forced, K, edges_only=False):  # edges_only 면
 
 # 9-1. 가장자리 부품을 못 놓았을 때 보드를 1mm 씩 키워 모두 들어가는 가장 작은 (W, H)를 찾는 함수, 30mm 까지 안 되면 None
 #      사례 3 에서 헤더가 안 들어가자 에이전트가 보드를 오히려 줄여 손으로 배치하고 배선 시간 초과(2026-12-21)
-def fit_size(parts, B, n_holes, forced, K):
+def fit_size(parts, B, n_holes, forced, K, keep=frozenset()):
     edge = set(classify(parts, K)["edge"])
     W, H = B[2] - B[0], B[3] - B[1]
     for g in range(1, 31):
         for w, h in sorted(((W, H + g), (W + g, H), (W + g, H + g)), key=lambda c: c[0] * c[1]):
-            if not edge & set(make_plan(parts, (B[0], B[1], B[0] + w, B[1] + h), n_holes, forced, K, edges_only=True)["fail"]):
+            if not edge & set(make_plan(parts, (B[0], B[1], B[0] + w, B[1] + h), n_holes, forced, K, edges_only=True, keep=keep)["fail"]):
                 return w, h
     return None
 
@@ -653,6 +665,12 @@ def selftest():
     assert set(make_plan(parts, Bs, 0, {"J3": "left"}, K, edges_only=True)["fail"]) & {"J3", "SW1"}
     f = fit_size(parts, Bs, 0, {"J3": "left"}, K)
     assert f and f[1] > 10 and not make_plan(parts, (100, 100, 100 + f[0], 100 + f[1]), 0, {"J3": "left"}, K, edges_only=True)["fail"], f
+    # 9-3) --keep: 그대로 둔 부품은 옮기지 않고(이동 명령 없음) 다른 부품과 겹치지 않음, 그대로 둔 H1 이 있으면 구멍을 새로 만들지 않음
+    kp = make_plan(parts, B, 4, {}, K, keep=frozenset({"J1", "H1"}), keep_outline=True)
+    moved = {st[2] for st in kp["steps"] if st[1] in ("move", "add-footprint")} | {st[4] for st in kp["steps"] if st[1] == "add-footprint"}
+    assert not moved & {"J1", "H1"} and not any(st[1] in ("outline", "hole", "add-footprint") for st in kp["steps"]), kp["steps"]
+    assert not any(hit(o1, o2) for o1 in kp["placed"]["J1"]["obst"] for r in kp["placed"] if r not in ("J1", "H1") for o2 in kp["placed"][r]["obst"])
+    assert parse(["p", "--size", "50,40", "--keep", "J1,H1", "--keep-outline"])[1]["keep"] == {"J1", "H1"}
     # 10) 인자: --edge 를 여러 번 주든 한 번에 여러 값을 주든 같음
     e = {"J1": "bottom", "J2": "right", "SW1": "left"}
     assert parse(["p", "--size", "50,40", "--edge", "J1=bottom", "--edge", "J2=right", "--edge", "SW1=left", "--holes", "2"])[1]["edge"] == e
@@ -679,12 +697,17 @@ def kce(pro, *args):  # kce --json 호출: (종료 코드, JSON 또는 None, 마
 
 
 def parse(a):  # (프로젝트 경로, 옵션 dict). 사용법 오류는 ValueError
-    o = dict(size=None, at=(100.0, 100.0), holes=4, edge={}, dry=False)
+    o = dict(size=None, at=(100.0, 100.0), holes=4, edge={}, dry=False, keep=frozenset(), keep_outline=False)
     path, i = None, 0
     while i < len(a):
         t = a[i]
         if t == "--dry-run":
             o["dry"] = True
+        elif t == "--keep-outline":
+            o["keep_outline"] = True
+        elif t == "--keep" and i + 1 < len(a):
+            o["keep"] = frozenset(x for x in a[i + 1].split(",") if x)
+            i += 1
         elif t in ("--size", "--at", "--holes", "--edge") and i + 1 < len(a):
             v = a[i + 1]
             if t == "--edge":
@@ -764,12 +787,12 @@ def main(a):
     except (RuntimeError, subprocess.TimeoutExpired) as ex:
         die("실행 못 함: %s" % ex)
     B = (o["at"][0], o["at"][1], o["at"][0] + o["size"][0], o["at"][1] + o["size"][1])
-    bad = sorted(set(o["edge"]) - set(parts))
+    bad = sorted((set(o["edge"]) | o["keep"]) - set(parts))
     if bad:
-        die("실행 못 함: --edge 참조 문자가 보드에 없음: %s" % ", ".join(bad))
-    plan = make_plan(parts, B, o["holes"], o["edge"], K)
+        die("실행 못 함: --edge/--keep 참조 문자가 보드에 없음(잠긴 부품, 뒷면 부품은 못 씀): %s" % ", ".join(bad))
+    plan = make_plan(parts, B, o["holes"], o["edge"], K, keep=o["keep"], keep_outline=o["keep_outline"])
     lost = [r for r in plan["fail"] if r in classify(parts, K)["edge"]]
-    fits = [(n, fit_size(parts, B, n, o["edge"], K)) for n in sorted({o["holes"], 2, 0}, reverse=True) if n <= o["holes"]] if lost else []
+    fits = [(n, fit_size(parts, B, n, o["edge"], K, o["keep"])) for n in sorted({o["holes"], 2, 0}, reverse=True) if n <= o["holes"]] if lost and not o["keep_outline"] else []
     pj = os.path.join(os.path.dirname(pro), "place.json")
     save = lambda steps: open(pj, "w", encoding="utf-8").write(json.dumps({"version": 1, "steps": [{"args": s} for s in steps]}, indent=1))
     save(plan["steps"])
