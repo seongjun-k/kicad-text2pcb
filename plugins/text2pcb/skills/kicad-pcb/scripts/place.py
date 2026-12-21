@@ -195,10 +195,10 @@ def natkey(r):
     return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", r)]
 
 
-def power_inputs(parts, refs, K):  # 전원 입력 커넥터: VBUS 넷이 있는 가장자리 부품, 없으면 전원 넷이 있는 USB 커넥터
+def power_inputs(parts, refs, K):  # 전원 입력 커넥터: VBUS 넷이 있는 가장자리 부품(그중 USB 커넥터가 있으면 그것만, VBUS 핀을 내놓은 핀 헤더 제외), 없으면 전원 넷이 있는 USB 커넥터
     pw = re.compile(K["power_net"])
     a = [r for r in refs if any(re.search("VBUS", q["net"], re.I) for q in parts[r]["pads"])]
-    return a or [r for r in refs if "USB" in parts[r]["fpid"].upper() and any(pw.match(q["net"].lstrip("/").upper()) and not is_gnd(q["net"]) for q in parts[r]["pads"])]
+    return [r for r in a if "USB" in parts[r]["fpid"].upper()] or a or [r for r in refs if "USB" in parts[r]["fpid"].upper() and any(pw.match(q["net"].lstrip("/").upper()) and not is_gnd(q["net"]) for q in parts[r]["pads"])]
 
 
 def regulators(parts, refs, vin_nets, K):  # 입력(전원 입력 넷)과 다른 전원 넷이 모두 있는 IC
@@ -481,7 +481,8 @@ def make_plan(parts, B, n_holes, forced, K):
         return (sum(a for a, _ in pts) / len(pts), sum(b for _, b in pts) / len(pts)) if pts else None
 
     ics = [r for r in cls["ic"] if r not in placed]
-    vin = {q["net"] for r in pin for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"])}
+    pw = re.compile(K["power_net"])
+    vin = {q["net"] for r in pin for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"]) and pw.match(q["net"].lstrip("/").upper())}  # 신호 넷(D+, CC)은 빼야 MCU 가 레귤레이터로 안 잡힘
     regs = regulators(parts, ics, vin, K)
     big = sorted(ics, key=lambda r: (-parts[r]["npads"], natkey(r)))
     if big and not cls["rf"]:
@@ -494,7 +495,7 @@ def make_plan(parts, B, n_holes, forced, K):
             anchor = link_anchor(r) or (mid(placed[pin[0]]["court"]) if pin and pin[0] in placed else mid(B))
         else:
             nets = {q["net"] for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"])}
-            bestr = max((u for u in placed if u in cls["ic"] + cls["rf"]), key=lambda u: len(nets & {q[0] for q in placed[u]["pads"]}), default=None)
+            bestr = max((u for u in placed if u in cls["ic"] + cls["rf"] + cls["edge"]), key=lambda u: (len(nets & {q[0] for q in placed[u]["pads"]}), u not in cls["edge"]), default=None)  # ESD 칩처럼 커넥터와 넷을 더 많이 나누면 커넥터 옆
             sh = [(q[2], q[3]) for q in placed[bestr]["pads"] if q[0] in nets] if bestr else []
             anchor = (sum(a for a, _ in sh) / len(sh), sum(b for _, b in sh) / len(sh)) if sh else mid(B)
         if not place_near(r, anchor):
@@ -585,6 +586,9 @@ def selftest():
     cl = classify(parts, K)
     assert cl == {"hole": ["H1"], "rf": ["U1"], "edge": ["J1", "J3", "SW1"], "ic": ["U2", "U3"], "sat": ["C1", "C2", "C3", "R1", "R2"]}, cl
     assert power_inputs(parts, cl["edge"], K) == ["J1"] and regulators(parts, cl["ic"], {"+5V"}, K) == ["U2"]
+    hv = {"J1": parts["J1"], "J3": make_part(mk("J3", "Connector_PinHeader_2.54mm:PinHeader_1x04", 0, 0, 3.6, 11, [("1", "VBUS", 0, 0, 1, 1)]), K),
+          "J5": make_part(mk("J5", "Connector_USB:USB_C", 0, 0, 9, 8, [("A4", "VBUS", 0, 0, 1, 1)]), K)}
+    assert power_inputs(hv, ["J1", "J3", "J5"], K) == ["J5"]  # VBUS 핀을 내놓은 헤더는 전원 입력이 아님
     assert [(round(v * 1e9), r) for v, r, _ in decap_refs(parts, cl["sat"], K)] == [(10, "C2"), (100, "C1")]  # 10uF 는 디커플링이 아님, 값 오름차순
     load = {}
     assert pick_pin(parts, ["U1", "U2"], "+3V3", load) == ("U1", "1", "+3V3") and pick_pin(parts, ["U1", "U2"], "+3V3", load) == ("U2", "2", "+3V3")
