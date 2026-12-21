@@ -1125,6 +1125,22 @@ def run(argv):
             groups.append(grp)
         w = net_width(n, width, widths, to(ns.GetEffectiveNetClass(n).GetTrackWidth()))
         conns += [(n, round(w, 4), pa, pb) for pa, pb in mst(groups, "--no-vias" in argv or force)]
+    # 4-2-0. 차동쌍 넷은 빼지만, 칩(U, D) 안 같은 넷 패드끼리(USBLC6 1↔6, 3↔4)는 그림: 칩 안은 이어져 있지 않아 보드에서 이어야 하고,
+    #        비워 두면 다른 넷(VBUS)이 칩 밑을 먼저 지나가 에이전트가 지우고 다시 그렸음 (사례 3, 2026-12-21)
+    for n in ([] if only else sorted(diffs & set(pads))):
+        w = round(net_width(n, width, widths, to(ns.GetEffectiveNetClass(n).GetTrackWidth())), 4)
+        gid = {}
+        for p in pads[n]:
+            if p.m_Uuid.AsString() not in gid:
+                for x in [p] + list(conn.GetConnectedItems(p)):
+                    gid.setdefault(x.m_Uuid.AsString(), p.m_Uuid.AsString())
+        by_fp = {}
+        for p in pads[n]:
+            by_fp.setdefault(p.GetParentFootprint().GetReference(), []).append(p)
+        for ref, ps in sorted(by_fp.items()):
+            if re.match(r"^[UD]\d", ref) and len({gid[p.m_Uuid.AsString()] for p in ps}) > 1:
+                ps.sort(key=lambda p: p.GetNumber())
+                conns += [(n, w, info(ps[0]), info(q)) for q in ps[1:] if gid[q.m_Uuid.AsString()] != gid[ps[0].m_Uuid.AsString()]]
 
     # 4-2-1. 팬아웃 대상: 존 넷(--nets·--skip·차동쌍 규칙 적용)의 덩어리 중 아직 면에 안 닿은 SMD 패드
     zlay = {}
