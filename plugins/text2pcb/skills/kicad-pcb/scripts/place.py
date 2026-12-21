@@ -371,7 +371,7 @@ def assign_sides(parts, edge, pin, has_rf, forced, B):
 
 
 # 9. 전체 계획: kce run 용 steps 와 화면용 요약·남은 일을 만드는 함수
-def make_plan(parts, B, n_holes, forced, K):
+def make_plan(parts, B, n_holes, forced, K, edges_only=False):  # edges_only 면 가장자리 부품까지만 놓고 돌려줌(크기 찾기용)
     gap = K["place_gap_mm"]
     steps = [["pcb", "outline", "rect", "--at", "%g,%g" % (B[0], B[1]), "--size", "%g,%g" % (B[2] - B[0], B[3] - B[1])]]
     todo, lines, placed, occ, fail = [], [], {}, [], []
@@ -455,6 +455,8 @@ def make_plan(parts, B, n_holes, forced, K):
                   and not (r.startswith("SW") and not re.search(r"side|hori|right", parts[r]["fpid"], re.I))]  # 위에서 누르는 스위치·세로형 커넥터는 입구 방향 없음
         if unsure:
             todo.append("커넥터 입구 방향은 확인 못 함(회전은 풋프린트 기본값): %s" % ", ".join(unsure))
+    if edges_only:
+        return dict(fail=fail)
 
     # 4) IC: 가장 핀이 많은 IC 는 남은 공간 가운데, 레귤레이터(충전 IC 포함)는 넷을 공유하는 놓인 부품들 사이, 나머지는 공유 넷이 많은 IC 쪽
     def place_near(r, anchor, link=None):
@@ -536,6 +538,18 @@ def make_plan(parts, B, n_holes, forced, K):
     if fail:
         todo.append("자리를 못 찾은 부품(보드가 좁거나 앵커 주변이 꽉 참, 보드를 키우거나 손으로 배치): %s" % ", ".join(sorted(set(fail), key=natkey)))
     return dict(steps=steps, lines=sorted(lines), todo=todo, rest=[r for r in rest if r not in fail], fail=sorted(set(fail), key=natkey), placed=placed)
+
+
+# 9-1. 가장자리 부품을 못 놓았을 때 보드를 1mm 씩 키워 모두 들어가는 가장 작은 (W, H)를 찾는 함수, 30mm 까지 안 되면 None
+#      사례 3 에서 헤더가 안 들어가자 에이전트가 보드를 오히려 줄여 손으로 배치하고 배선 시간 초과(2026-12-21)
+def fit_size(parts, B, n_holes, forced, K):
+    edge = set(classify(parts, K)["edge"])
+    W, H = B[2] - B[0], B[3] - B[1]
+    for g in range(1, 31):
+        for w, h in sorted(((W, H + g), (W + g, H), (W + g, H + g)), key=lambda c: c[0] * c[1]):
+            if not edge & set(make_plan(parts, (B[0], B[1], B[0] + w, B[1] + h), n_holes, forced, K, edges_only=True)["fail"]):
+                return w, h
+    return None
 
 
 # 10. 자체 점검 (kce·KiCad 없이)
@@ -634,6 +648,11 @@ def selftest():
     p2 = dict(parts, H2=dict(parts["H1"], ref="H2"))
     st = make_plan(p2, B, 0, {}, K)["steps"]
     assert sorted(s[2] for s in st if s[1] == "move" and s[2].startswith("H")) == ["H1", "H2"] and not any(s[1] == "add-footprint" for s in st)
+    # 9-2) 변이 짧아 가장자리 부품을 못 놓으면 fit_size 가 모두 들어가는 크기를 찾음
+    Bs = (100, 100, 155, 110)
+    assert set(make_plan(parts, Bs, 0, {"J3": "left"}, K, edges_only=True)["fail"]) & {"J3", "SW1"}
+    f = fit_size(parts, Bs, 0, {"J3": "left"}, K)
+    assert f and f[1] > 10 and not make_plan(parts, (100, 100, 100 + f[0], 100 + f[1]), 0, {"J3": "left"}, K, edges_only=True)["fail"], f
     # 10) 인자: --edge 를 여러 번 주든 한 번에 여러 값을 주든 같음
     e = {"J1": "bottom", "J2": "right", "SW1": "left"}
     assert parse(["p", "--size", "50,40", "--edge", "J1=bottom", "--edge", "J2=right", "--edge", "SW1=left", "--holes", "2"])[1]["edge"] == e
@@ -749,11 +768,15 @@ def main(a):
     if bad:
         die("실행 못 함: --edge 참조 문자가 보드에 없음: %s" % ", ".join(bad))
     plan = make_plan(parts, B, o["holes"], o["edge"], K)
+    lost = [r for r in plan["fail"] if r in classify(parts, K)["edge"]]
+    fits = [(n, fit_size(parts, B, n, o["edge"], K)) for n in sorted({o["holes"], 2, 0}, reverse=True) if n <= o["holes"]] if lost else []
     pj = os.path.join(os.path.dirname(pro), "place.json")
     save = lambda steps: open(pj, "w", encoding="utf-8").write(json.dumps({"version": 1, "steps": [{"args": s} for s in steps]}, indent=1))
     save(plan["steps"])
     print("\n".join(plan["lines"]))
     todo, rc = list(plan["todo"]), 1 if plan["fail"] else 0
+    if lost:
+        todo.append("가장자리 부품 %s 를 못 놓음: %s (보드를 줄이면 더 안 들어감)" % (", ".join(lost), ", ".join("--size %g,%g --holes %d" % (f[0], f[1], n) for n, f in fits if f) + " 이면 모두 들어감" if any(f for _, f in fits) else "30mm 까지 키워도 안 들어감, --edge 로 변을 바꿈"))
     if o["dry"]:
         print("--dry-run: %s 만 저장, 보드는 그대로" % pj)
         if plan["rest"]:
