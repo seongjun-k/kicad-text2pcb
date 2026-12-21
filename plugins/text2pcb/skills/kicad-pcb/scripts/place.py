@@ -236,14 +236,15 @@ def pick_pin(parts, ics, net, load):  # 전원 넷 net 의 IC 핀 중 담당 커
     return ic, n, net
 
 
-def sat_anchors(parts, ref, K):  # 일반 부품의 앵커 후보 [(앵커 ref, 핀 번호, 넷)] 우선순위 순: 신호 넷을 공유하는 IC 핀, 그다음 넷을 가장 많이 공유하는 부품
+def sat_anchors(parts, ref, K):  # 일반 부품의 앵커 후보 [(앵커 ref, 핀 번호, 넷)] 우선순위 순: 신호 넷을 공유하는 크리스털(Y) 핀과 IC 핀, 그다음 넷을 가장 많이 공유하는 부품
+    # 크리스털 부하 C 가 MCU XIN 핀 자리를 먼저 차지하면 크리스털이 밀려나 손으로 다시 배치함(사례 3, 2026-12-22)
     pw = re.compile(K["power_net"])
     me = parts[ref]
     nets = {q["net"] for q in me["pads"] if q["net"] and not is_gnd(q["net"])}
     sig = sorted((n for n in nets if not pw.match(n.lstrip("/").upper())), key=lambda n: (sum(1 for p in parts.values() for q in p["pads"] if q["net"] == n), n))
     out = []
     for n in sig:
-        for r in sorted((r for r in parts if r != ref and (r.startswith("U") or parts[r]["rf"])), key=natkey):
+        for r in sorted((r for r in parts if r != ref and (re.match(r"^[UY]\d", r) or parts[r]["rf"])), key=lambda r: (r[0] != "Y", natkey(r))):
             pad = next((q for q in parts[r]["pads"] if q["net"] == n), None)
             if pad:
                 out.append((r, pad["n"], n))
@@ -529,7 +530,8 @@ def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), 
     others = [r for r in cls["sat"] if r not in anchors]
     for r in others:
         anchors[r] = sat_anchors(parts, r, K)
-    pending = [r for _, r, _ in dec if r in anchors] + others
+    # 크리스털은 디커플링보다 먼저 MCU 핀 옆에: 크리스털~MCU 핀 8~24mm → 2~5mm, 못 만든 연결 19/12/4 → 18/9/1 (사례 3, 4 보드 5개, 2026-12-22 측정)
+    pending = [r for r in others if r[0] == "Y"] +[r for _, r, _ in dec if r in anchors] + [r for r in others if r[0] != "Y"]
     dec_n = len([1 for _, r, _ in dec if r in anchors])
     progress = True
     while pending and progress:
@@ -619,6 +621,9 @@ def selftest():
     load = {}
     assert pick_pin(parts, ["U1", "U2"], "+3V3", load) == ("U1", "1", "+3V3") and pick_pin(parts, ["U1", "U2"], "+3V3", load) == ("U2", "2", "+3V3")
     assert sat_anchors(parts, "R1", K)[0] == ("U3", "3", "/S3") and sat_anchors(parts, "R2", K)[0] == ("R1", "2", "/RX")
+    xt = {**parts, "Y1": make_part(mk("Y1", "Crystal:Crystal_SMD_3225", 0, 0, 4, 3, [("1", "/S5", -1, 0, 1, 1), ("2", "GND", 1, 0, 1, 1)]), K),
+          "C9": make_part(mk("C9", "Capacitor_SMD:C_0603", 0, 0, 3, 1.5, [("1", "/S5", -0.75, 0, 0.8, 0.9), ("2", "GND", 0.75, 0, 0.8, 0.9)], val="22pF"), K)}
+    assert sat_anchors(xt, "Y1", K)[0] == ("U3", "5", "/S5") and sat_anchors(xt, "C9", K)[0] == ("Y1", "1", "/S5")  # 부하 C 는 MCU 핀 대신 크리스털 핀에
     # 7) 변 배정: 전원 입력은 아래, SW 는 왼쪽, RF 모듈이 위면 나머지는 위·왼쪽을 피함
     sd = assign_sides(parts, cl["edge"], ["J1"], True, {}, B)
     assert sd["J1"] == "bottom" and sd["SW1"] == "left" and sd["J3"] == "right" and assign_sides(parts, cl["edge"], ["J1"], True, {"J3": "top"}, B)["J3"] == "top"
