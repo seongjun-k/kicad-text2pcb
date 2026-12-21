@@ -288,7 +288,7 @@ JLC_HOLE_RULES = (("hole_to_hole", 0.45, "구멍 간 0.45mm"), ("hole_clearance"
 
 def jlc_rules_missing(dru_text):
     have = {}
-    for k, v in re.findall(r"\(constraint (hole_to_hole|hole_clearance) \(min ([\d.]+)mm\)\)", dru_text):
+    for k, v in re.findall(r"\(constraint\s+(hole_to_hole|hole_clearance)\s*\(min\s+([\d.]+)\s*mm\s*\)", dru_text):  # kce custom-remove 는 파일을 여러 줄 형식으로 다시 씀
         have[k] = max(have.get(k, 0.0), float(v))
     return [desc for k, mn, desc in JLC_HOLE_RULES if have.get(k, 0.0) < mn]
 
@@ -421,6 +421,7 @@ def selftest():
     dru = '(rule "a"\n\t(constraint hole_to_hole (min 0.45mm))\n\t(condition "A.Type == \'Pad\'"))\n(rule "b"\n\t(constraint hole_clearance (min 0.28mm)))'
     assert jlc_rules_missing(dru) == [] and len(jlc_rules_missing("")) == 2
     assert jlc_rules_missing("(constraint hole_to_hole (min 0.25mm))") == ["구멍 간 0.45mm", "PTH-구리 0.28mm"]
+    assert jlc_rules_missing('(rule "a"\n\t(constraint hole_to_hole\n\t\t(min 0.45mm)\n\t)\n)\n(rule "b"\n\t(constraint hole_clearance\n\t\t(min 0.28mm)\n\t)\n)') == []  # kce 가 다시 쓴 여러 줄 형식
     print("gate selftest 통과")
 
 
