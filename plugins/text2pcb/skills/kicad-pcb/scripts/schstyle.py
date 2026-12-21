@@ -332,10 +332,12 @@ def kce(proj, *args):
         return json.loads(r.stdout)
     except json.JSONDecodeError:
         pass
-    try:  # JSON 뒤에 다른 줄이 붙어도 앞의 JSON(오류는 맨 앞 "error")을 읽음. 끝 800자만 보이면 오류 문장이 잘림
-        return json.JSONDecoder().raw_decode(r.stdout[r.stdout.index("{"):])[0]
-    except ValueError:
-        sys.exit("kce %s 실패:\n%s\n...\n%s%s" % (" ".join(args), r.stdout[:1500], r.stdout[-500:], r.stderr[-800:]))
+    for t in (r.stdout, r.stderr):  # 실패하면 kce 는 오류 JSON 을 표준오류로 냄. 뒤에 다른 줄이 붙어도 앞의 JSON(맨 앞 "error")을 읽음
+        try:
+            return json.JSONDecoder().raw_decode(t[t.index("{"):])[0]
+        except ValueError:
+            pass
+    sys.exit("kce %s 실패:\n%s\n%s" % (" ".join(args), r.stdout[:1500], r.stderr[:1500]))
 
 
 def blank_schematic(dst, name):
