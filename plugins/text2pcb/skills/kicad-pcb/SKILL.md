@@ -76,4 +76,5 @@ If the design touches one of the areas below, read only that pack (a pack adds r
 | RF module with built-in antenna | `packs/rf-module.md` |
 | Differential pairs such as USB | `packs/diffpair-usb.md` |
 | 58 V-class high voltage, switching regulator, high current | `packs/power.md` |
+| Motor driver, external MOSFETs, any path above about 5 A (read before choosing parts) | `packs/power-stage.md` |
 | 4 or more layers | `packs/4layer.md` |

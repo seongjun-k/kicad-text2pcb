@@ -1,0 +1,47 @@
+# Rule pack: motor driver / high-current power stage
+
+When to read: before part selection on any board with external MOSFETs, a motor output, or a path above about 5 A. Read `packs/power.md` too.
+Sources: TI SLVA959B (motor driver layout: gate traces, vias, capacitors, shunt, loop), IPC-2221 outer-layer formula. The gate driver's own datasheet layout section wins over this file.
+
+## 1. Before choosing parts
+- Turn the requested current into three numbers and write them in design-spec: peak (A), how long, and continuous RMS. "50 A peak" of a sine phase current is 35 A RMS while it lasts. If the user gave only a peak, assume a continuous value, mark it `[AI: ...]`, and say it in the report.
+- MOSFET: V_DS at least 1.5x the full battery voltage (6S = 25.2 V, so 40 V or more). Loss per FET at the continuous current: conduction I_RMS² x R_DS(on) at 100 °C (about 1.5x the 25 °C value) plus switching loss; check the junction temperature with the board's thermal resistance, not with the "I_D at case 25 °C" headline.
+- Shunt: value so that peak current x R stays inside the amplifier's input range, power at least 2x of I_RMS² x R, 2512 or larger or a 4-terminal part. 50 A through 1 mΩ is 50 mV and 2.5 W; 0.5 mΩ halves both.
+- Gate driver: supply range above the full battery voltage plus ringing, gate current from Q_gd / wanted rise time. Input TVS above the full battery voltage and below the absolute maximum of driver and FETs (regeneration raises the bus).
+- Bus capacitors: electrolytic or polymer bulk for ripple current, plus ceramics (each below 10 µF, rated at least 2x) at every half bridge.
+- Stackup: 4 layers with 2 oz outer copper from about 20 A RMS. 2 oz raises the fab minimums (JLC multilayer 0.15/0.15 mm, plated hole ring 0.254 mm), so set the project rules for it and avoid 0.4 mm-pitch parts if possible.
+- Connectors and wire pads carry the same current: give the rating from their datasheet, or use bare solder pads with a via field.
+
+## 2. Copper for the current
+Outer-layer width in mm (IPC-2221, one layer, still air). Parallel layers add up; inner 0.5 oz layers count for little.
+
+| RMS current | 1 oz, +10 °C | 1 oz, +20 °C | 2 oz, +10 °C | 2 oz, +20 °C |
+|---|---|---|---|---|
+| 5 A | 2.8 | 1.8 | 1.4 | 0.9 |
+| 10 A | 7.2 | 4.7 | 3.6 | 2.4 |
+| 20 A | 18.7 | 12.3 | 9.4 | 6.1 |
+| 30 A | 32.7 | 21.5 | 16.4 | 10.7 |
+
+- Use the RMS current for width and the peak only for voltage drop and short bursts. Where the width does not fit, pour the same net on F.Cu and B.Cu, shorten the path, or accept a higher rise and report it.
+- Vias: about 0.8 A per 0.3 mm via (TI table, +10 °C). 30 A through a layer change is a field of about 40 vias, so keep the main current on one layer and spread vias right where the current enters and leaves the pad.
+- Draw these paths as zones, never as routed tracks: `kce -p $P pcb zone add --net VMOT --layer F.Cu --points '...' --clearance 0.25 --priority 2 --pad-connection solid`. Power pads and thermal vias connect solid, no thermal relief.
+
+## 3. Placement
+- Current flows in one direction: battery input → bulk capacitors → three identical half bridges side by side → shunts → motor pads on the opposite edge. Place one half bridge, then copy its offsets to the other two so the phases match.
+- One half bridge: high-side FET, low-side FET and its ceramic capacitor closed into the smallest loop (VMOT → high → low → shunt → GND → capacitor). The capacitor sits at the FETs, on the same layer, with no via between it and the FETs.
+- Switch node: short and wide, no larger than the current needs, no signals under or beside it.
+- Gate driver at the middle of the three bridges, its charge pump, bootstrap and regulator capacitors before anything else, directly at the pins.
+- MCU, encoder, CAN and crystal on the far side of the driver, away from switch nodes. Temperature sensor (NTC) next to the hottest FET.
+- `place.py` does not know current paths: use it for the outline, connectors and logic part, then set the power stage with a place.json.
+
+## 4. Routing order
+1. Power zones (VMOT, phases, GND) before `routegen.py`: nets with a zone are then left out of its paths.
+2. routegen treats outer-layer zones as pours that give way, so a signal could cut the current path. Lay a rule area over the core of each power zone (`kce -p $P pcb zone keepout --allow-fills --layer F.Cu --points '...'`: tracks and vias forbidden, the pour still fills) before running it, and leave it in place.
+3. Gate traces: 0.5 mm (20 mil) or wider, short. Run each high-side gate next to its switch-node sense trace, each low-side gate next to its source return.
+4. Shunt sense: two parallel traces from the inner edges of the shunt pads straight to the amplifier, nothing else on them, no via to the GND plane on the way. Filter parts at the amplifier. If both ends share a net name with power copper, use a net tie (`NetTie:NetTie-2_SMD_Pad0.5mm`) so that the sense line cannot merge into the pour.
+5. Then logic signals.
+- Ground: one unbroken inner GND plane. Separate power and logic by placement, not by a cut; shunt returns meet the plane at one area.
+- Exposed pads: 0.2 mm holes in 0.5 mm vias under the pad, solid to the GND plane and the back pour.
+
+## 5. Report
+Give a table: path, RMS and peak current, narrowest copper width and layer count, vias at each layer change, calculated rise. State what was assumed for continuous current and cooling, and that thermal and switching behaviour were not measured on hardware.

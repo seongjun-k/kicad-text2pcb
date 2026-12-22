@@ -71,6 +71,11 @@ Defaults for AI-decided items (user's words win). Circuit defaults: `checklist.m
 ## 제조
 - 수동 부품 크기, 조립 방식(JLC 등)
 ```
+**References first** when the main function is not a plain MCU board (motor drive, power conversion, battery, Ethernet, RF, audio, isolated IO and the like): before fixing the main IC, search the web for 2 or 3 designs that already do this job, in this order: the chip maker's evaluation board or reference design (schematic, BOM and layout PDF), the application note for that function, then open hardware. Take block structure, part classes and numbers (capacitor values, copper weight, shunt value, creepage), and check each against the datasheet. Do not copy schematic or board files; note the license, and use AGPL or unlicensed projects for ideas only. If a page does not open, say so instead of guessing what it holds. Write them in `design-spec.md`:
+```
+## 레퍼런스
+- <이름, 주소, 라이선스>: 가져온 것 <구조/수치>, 다르게 한 것 <이유>
+```
 Show the user a summary (at most 5 lines of key decisions) once, then go straight to section 3 **without waiting**.
 
 ## 3. Create the KiCad project
