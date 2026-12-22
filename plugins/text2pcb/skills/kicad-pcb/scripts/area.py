@@ -44,9 +44,9 @@ def main(argv):
 
     def pad_line(f, p):  # 패드 한 줄 (층이 셋 이상이면 관통으로 보고 *.Cu)
         ls = [b.GetLayerName(l) for l in p.GetLayerSet().CuStack()]
-        s = p.GetBoundingBox().GetSize()
+        bb = p.GetBoundingBox()  # 상자를 변수로 잡지 않으면 GetSize 가 해제된 메모리를 가리킴
         return "PAD %s.%s %s %s %s [%s,%s] %s" % (f.GetReference(), p.GetNumber(), p.GetNetname() or "-",
-               r2(p.GetPosition().x), r2(p.GetPosition().y), r2(s.x), r2(s.y), "*.Cu" if len(ls) > 2 else ",".join(ls))
+               r2(p.GetPosition().x), r2(p.GetPosition().y), r2(bb.GetWidth()), r2(bb.GetHeight()), "*.Cu" if len(ls) > 2 else ",".join(ls))
 
     # 1) 부품 모드: 참조마다 위치, 회전, 면, 코트야드 외곽과 패드
     if refs is not None:
