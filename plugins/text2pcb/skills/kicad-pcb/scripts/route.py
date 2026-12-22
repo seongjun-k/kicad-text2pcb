@@ -77,7 +77,7 @@ def plan_gaps(items, clr_of):
                 s, v = (A, B) if A[0] == "seg" else (B, A)
                 g = pt_seg(v[3], s[3], s[4]) - s[5] / 2 - v[5] / 2
             need = max(clr_of(A[1]), clr_of(B[1]))
-            if g < need:
+            if g < need - 1e-4:  # 딱 규칙만큼 떨어진 쌍은 통과 (0.5mm 간격 핀의 폭 0.3 선 둘이 간격 0.2 에서 소수점 오차로 걸림)
                 out.append((A, B, need))
     return out
 

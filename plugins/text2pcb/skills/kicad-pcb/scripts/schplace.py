@@ -730,7 +730,7 @@ def sym_pins(lib_id):  # kce lib sym show 의 (핀 목록(모든 유닛, 기본 
     js = kpaths.kce_json(r.stdout, r.stderr)
     if not isinstance(js, dict) or js.get("error"):
         raise RuntimeError("kce lib sym show %s 실패: %s" % (lib_id, kpaths.kce_error(r.stdout, r.stderr, r.returncode)[:200]))
-    return [p for p in js.get("pins", []) if p.get("body_style", 1) == 1], lib_fields(js.get("library_path"), lib_id.split(":")[-1])
+    return [p for p in js.get("pins", []) if p.get("body_style", 1) in (0, 1)], lib_fields(js.get("library_path"), lib_id.split(":")[-1])
 
 
 def lib_fields(path, name):

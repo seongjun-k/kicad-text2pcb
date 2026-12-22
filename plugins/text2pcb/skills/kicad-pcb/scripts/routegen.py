@@ -68,6 +68,7 @@ EPS = 1e-6                   # 길이 0 판정 [mm]
 VIA_RINGS = (1.0, 1.5, 2.0, 3.0, 4.0)  # 끝점 둘레 비아 후보 거리 [mm] (4층 면 층 제외 시험 보드에서 3·4mm 가 필요했음, 2026-12-07)
 VIA_PAIRS = 100              # 비아 2개 조합을 시도하는 최대 수 (실행 시간 상한, 같은 시험에서 60 은 부족)
 FAN_LENS = (0.6, 1.0, 1.5, 2.0)  # 팬아웃 비아 중심의 패드 가장자리 밖 거리 [mm] (임의 값, 시험 보드 보고 조정 필요)
+FAN_SIDE = 0.4               # 좁은 패드의 팬아웃 비아를 옆으로 비키는 거리 [mm] (0.5mm 간격 핀, 0.6 비아, 폭 0.3, 간격 0.15 에서 0.3 은 꺾기 전 선이 옆 비아에 걸림)
 MAZE_PITCH = 0.1             # 격자 탐색 격자 간격 [mm] (전역 격자, 원점 (0, 0). 임의 값, 시험 보드 보고 조정 필요)
 MAZE_MARGIN = 6.0            # 격자 탐색 창 = 두 끝 외접 사각형 + 이 여유 [mm] (3.0 은 2층 시험 보드에서 우회로가 창 밖이라 못 찾는 연결이 있었음, 2026-12-10)
 MAZE_VIA_COST = 3.0          # 격자 탐색에서 층을 바꾸는 비용 [mm 길이 환산] (임의 값, 시험 보드 보고 조정 필요)
@@ -90,11 +91,11 @@ FAN_SHARE = 3.0              # 비아 자리가 없는 팬아웃 패드를 이�
 FAN_SHARE_N = 4              # 그중 가까운 것부터 시도할 수 (임의 값)
 ALT_ENDS = 8                 # 못 만든 연결을 같은 넷의 다른 패드나 비아 쌍으로 시도할 최대 수 (임의 값)
 NEGO_ITERS = 60              # 겹침 조정 최대 회차 (임의 값)
-NEGO_SECONDS = 120           # 겹침 조정 시간 상한 [s] (임의 값)
+NEGO_SECONDS = 240           # 겹침 조정 시간 상한 [s] (임의 값)
 NEGO_PRES = (0.1, 1.4, 3.0)  # 겹친 칸 비용 [mm 길이 환산]: 첫 회차 값, 회차마다 곱하는 배수, 상한 (임의 값)
 NEGO_KICK = 4                # 겹친 쌍이 이 회차 동안 안 줄 때마다 모든 연결을 다시 그림 (임의 값)
-NEGO_STALL = 14              # 겹친 쌍이 이 회차 동안 안 줄면 멈춤 (임의 값)
-NEGO_HIST = 0.1              # 회차마다 아직 겹치는 칸에 쌓는 비용 [mm 길이 환산] (임의 값)
+NEGO_STALL = 20              # 겹친 쌍이 이 회차 동안 안 줄면 멈춤 (임의 값)
+NEGO_HIST = 1.0              # 회차마다 아직 겹치는 칸에 쌓는 비용 [mm 길이 환산] (임의 값)
 NEGO_VIA = 5.0               # 비아 자리가 겹칠 때 칸 비용 배수 (트랙 하나 가로지르기 ≈ 7칸, 임의 값)
 NEGO_HW = 2.0                # 겹침 조정 때 격자 탐색 휴리스틱 가중치 (임의 값)
 NEGO_SLACK = 0.3             # 겹침 조정 때 같은 칸에 이만큼 더 비싸게 온 상태를 버림 [mm 길이 환산] (임의 값)
@@ -130,8 +131,8 @@ def walk(a, moves):
     return pts
 
 
-def candidates(a, b):
-    # 1-3. a → b 45° 경로 후보를 단순한 것부터 돌려주는 함수 (끝점은 정확히 b)
+def candidates(a, b, most=None):
+    # 1-3. a → b 45° 경로 후보를 단순한 것부터 (most 개까지) 돌려주는 함수 (끝점은 정확히 b)
     dx, dy = b[0] - a[0], b[1] - a[1]
     ex, ey = abs(dx), abs(dy)
     sx, sy = math.copysign(1, dx), math.copysign(1, dy)
@@ -171,6 +172,8 @@ def candidates(a, b):
         if k not in seen:
             seen.add(k)
             res.append(c)
+            if len(res) == most:
+                break
     return res
 
 
@@ -436,7 +439,7 @@ def smooth(pts, hit, reach=SMOOTH_REACH):
     while i < n - 1:
         best = None
         for j in range(min(n - 1, i + reach), i + 1, -1):
-            for c in candidates(pts[i], pts[j])[:3]:
+            for c in candidates(pts[i], pts[j], 3):
                 if len(c) > 3 or any(dir_of(p, q) == 8 for p, q in zip(c, c[1:])):
                     continue
                 if len(out) > 1 and not turn_ok(dir_of(out[-2], out[-1]), dir_of(c[0], c[1])):
@@ -646,6 +649,18 @@ def plan_items(routes, vias):
     return out + [("via", v["net"], None, (v["x"], v["y"]), None, v["d"]) for v in vias]
 
 
+def cell_runs(p, q, R, a):
+    # 2-8-0. 선분 p-q 에서 R 안에 중심이 드는 칸(간격 a)을 줄별 구간 [(i, j 시작, j 끝)] 으로 돌려주는 함수
+    #        볼록한 모양이라 줄마다 한 구간. 칸마다 튜플로 두면 회차가 쌓일 때 수백 MB 가 됨 (이더넷 보드 583MB, 2026-12-22 측정)
+    out = []
+    js = range(math.ceil((min(p[1], q[1]) - R) / a), math.floor((max(p[1], q[1]) + R) / a) + 1)
+    for i in range(math.ceil((min(p[0], q[0]) - R) / a), math.floor((max(p[0], q[0]) + R) / a) + 1):
+        lo = next((j for j in js if pt_seg((i * a, j * a), p, q) < R), None)
+        if lo is not None:
+            out.append((i, lo, next(j for j in reversed(js) if pt_seg((i * a, j * a), p, q) < R)))
+    return out
+
+
 class Nego:
     # 2-8-1. 겹침 조정용 점유표: 연결마다 지금 경로가 막는 칸을 넷별 개수로 두고, 다른 넷과 겹치는 칸의 비용을 돌려줌
     def __init__(self, clr_of, cu, pitch=MAZE_PITCH):
@@ -653,15 +668,13 @@ class Nego:
         self.items, self.maps, self.stamp, self.hist, self.memo = {}, {}, {}, {}, {}
         self.pres = NEGO_PRES[0]
 
-    def cells(self, w, ck, it):  # 폭 w 트랙(또는 지름 w 비아)의 중심이 서면 항목 it 와 간격이 모자라는 칸 목록
+    def cells(self, w, ck, it):  # 폭 w 트랙(또는 지름 w 비아)의 중심이 서면 항목 it 와 간격이 모자라는 칸들
         k = (w, ck, it)
         if k not in self.stamp:
             kind, n2, _, p, q, sw = it
             q, R, a = p if kind == "via" else q, w / 2 + max(ck, self.clr_of(n2)) + sw / 2, self.pitch
-            self.stamp[k] = [(i, j) for i in range(math.ceil((min(p[0], q[0]) - R) / a), math.floor((max(p[0], q[0]) + R) / a) + 1)
-                             for j in range(math.ceil((min(p[1], q[1]) - R) / a), math.floor((max(p[1], q[1]) + R) / a) + 1)
-                             if pt_seg((i * a, j * a), p, q) < R]
-        return self.stamp[k]
+            self.stamp[k] = cell_runs(p, q, R, a)
+        return [(i, j) for i, j0, j1 in self.stamp[k] for j in range(j0, j1 + 1)]
 
     def mark(self, key, m, its, d):
         lay, w, ck = key
@@ -850,14 +863,14 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
         # 2-9-2. 겹침 조정으로 먼저 그리고, 정확한 검사를 통과한 것만 채택. 나머지는 아래에서 보통 방법과 뜯어 다시 그리기로
         #        fans(존 넷 팬아웃)도 함께 조정함: 먼저 고정하면 촘촘한 IC 핀 앞을 비아가 막음. 번호 -1-f 로 둠
         chk, hard, spots = {}, [], {}
-        for f, (net, w0, pads) in enumerate(fans):  # 보드 항목에 안 막힌 후보 (층, 패드 중심, 비아 위치, 폭, 시도 순서)
+        for f, (net, w0, pads) in enumerate(fans):  # 보드 항목에 안 막힌 후보 (층, 선 점들(끝이 비아), 폭)
             spots[f], d = [], via["size"](net)[0]
             for name, xy, lays, half, body, _ in pads:
                 lay, w = next(iter(lays)), round(min(w0, 2 * min(half)), 4)
                 blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, [], [])
                 if 2 * min(half) >= FAN_IN_PAD * d and via_ok(xy):
-                    spots[f].append((None, xy, xy, w))
-                spots[f] += [(lay, xy, v, w) for v in fan_spots(xy, half, body, 2 * min(half) < d) if via_ok(v) and not blocked(lay, xy, v)]
+                    spots[f].append((None, (xy,), w))
+                spots[f] += [(lay, leg, w) for leg in fan_legs(xy, half, body, 2 * min(half) < d) if via_ok(leg[-1]) and not any(blocked(lay, a, b) for a, b in zip(leg, leg[1:]))]
         for f, g in enumerate(fans):  # 비아 자리가 하나도 없는 핀은 처음부터 옆 패드까지의 연결로 조정에 넣음 (안 넣으면 이웃 신호가 그 길을 차지함)
             opts = [] if spots[f] else share(g, [p[:3] for h, g2 in enumerate(fans) if g2[0] == g[0] and spots[h] for p in g2[2]])
             if opts:
@@ -869,15 +882,16 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
             net = fans[f][0]
             d, drill = via["size"](net)
             best = None
-            for k, (lay, xy, v, w) in enumerate(spots[f]):
+            for k, (lay, pts, w) in enumerate(spots[f]):
                 _, leg, ve = nego.costs(net, w, clr_of(net), round(d, 4), [lay] if lay else [])
-                c = k * 0.02 + ve(round(v[0] / nego.pitch), round(v[1] / nego.pitch)) + (leg(lay, [xy, v]) if lay else 0)
+                c = k * 0.02 + ve(round(pts[-1][0] / nego.pitch), round(pts[-1][1] / nego.pitch)) + (leg(lay, pts) if lay else 0)
                 if best is None or c < best[0]:
-                    best = (c, lay, xy, v, w)
+                    best = (c, lay, pts, w)
             if best is None:
                 return None
-            _, lay, xy, v, w = best
-            return [{"net": net, "layer": lay, "width": w, "pts": [list(xy), list(v)]}] if lay else [], [{"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill}], False
+            _, lay, pts, w = best
+            v = pts[-1]
+            return [{"net": net, "layer": lay, "width": w, "pts": [list(p) for p in pts]}] if lay else [], [{"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill}], False
 
         def soft_route(i, n):
             if i < 0:
@@ -901,7 +915,7 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
         rank = {i: k for k, i in enumerate([-1 - f for f in range(len(fans)) if f not in tied] + order)}
         paths, bad = negotiate(list(rank), soft_route, nego, clr_of)
         pre_r, pre_v, placed, vias, late = [], [], [], [], []
-        for i in sorted(paths, key=lambda i: (len(bad.get(i, ())), rank[i])):
+        for i in sorted(paths, key=lambda i: (0 <= i < n0, len(bad.get(i, ())), rank[i])):  # 팬아웃 먼저: 놓을 자리가 몇 곳뿐이라 신호에 밀리면 못 놓음
             rs, vs, _ = paths[i]
             net = conns[i][0] if i >= 0 else fans[-1 - i][0]
             blocked, via_ok = checkers(net, rs[0]["width"] if rs else 0, blocked_board, clr_of, via, placed, vias)
@@ -916,11 +930,12 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
                 vias += vs
         for f in sorted(set(spots)):  # 자리를 못 얻은 팬아웃은 남은 자리에
             net, w0, pads = fans[f]
-            for lay, xy, v, w in spots[f]:
+            for lay, pts, w in spots[f]:
+                v = pts[-1]
                 blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
-                if via_ok(v) and not (lay and blocked(lay, xy, v)):
+                if via_ok(v) and not (lay and any(blocked(lay, a, b) for a, b in zip(pts, pts[1:]))):
                     d, drill = via["size"](net)
-                    rs, vs = [{"net": net, "layer": lay, "width": w, "pts": [list(xy), list(v)]}] if lay else [], [{"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill}]
+                    rs, vs = [{"net": net, "layer": lay, "width": w, "pts": [list(p) for p in pts]}] if lay else [], [{"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill}]
                     pre_r += rs
                     pre_v += vs
                     placed += plan_items(rs, vs)
@@ -1059,6 +1074,24 @@ def fan_spots(p, half, body, inward=False):
     return out
 
 
+def fan_legs(p, half, body, inward=False):
+    # 2-12-1. 비아까지 가는 선 후보 [(점, ...)] 를 시도 순서대로 돌려주는 함수: 곧은 선(fan_spots), 좁은 패드는 끝을 45° 꺾어 비아를 옆으로 비킨 선도
+    #         (0.5mm 간격으로 붙은 전원/GND 핀 쌍은 곧은 선만으로는 비아 두 개가 간격에 걸려 한쪽이 늘 실패함)
+    out = [(p, v) for v in fan_spots(p, half, body, inward)]
+    if not inward:
+        return out
+    ux, uy = next(d for d in fan_dirs(p, body) if not (d[0] and d[1]) and (d[0] if half[0] > half[1] else d[1]))
+    for sg in (-1, 1):  # 안쪽 먼저
+        for L in FAN_LENS:
+            k = max(half) + L - FAN_SIDE
+            if k < max(half):
+                continue
+            knee = (round(p[0] + sg * ux * k, 4), round(p[1] + sg * uy * k, 4))
+            for t in (1, -1):
+                out.append((p, knee, (round(knee[0] + FAN_SIDE * (sg * ux or t), 4), round(knee[1] + FAN_SIDE * (sg * uy or t), 4))))
+    return out
+
+
 def fan_all(fans, blocked_board, clr_of, via):
     # 2-13. 존 넷 SMD 패드마다 짧은 45° 선 끝에 비아 하나를 두어 면 층까지 잇는 (routes, vias, 실패 목록)을 돌려주는 함수
     #       fans = [(넷, 폭, [패드...])], 패드 = (이름, (x, y), 층 집합, (반폭, 반높이), 몸체 중심, SMD 여부), 덩어리마다 하나
@@ -1073,22 +1106,23 @@ def fan_all(fans, blocked_board, clr_of, via):
             w = round(min(w0, 2 * min(half)), 4)
             blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
             if 2 * min(half) >= FAN_IN_PAD * d and via_ok(xy):
-                got = (None, xy, w)
+                got = (None, (xy,), w)
                 break
             # 비아보다 좁은 패드(촘촘한 IC 핀)는 몸체 안쪽부터: 바깥쪽은 신호 핀이 빠져나갈 자리
-            for v in fan_spots(xy, half, body, 2 * min(half) < d):
-                if via_ok(v) and not blocked(lay, xy, v):
-                    got = (lay, v, w)
+            for leg in fan_legs(xy, half, body, 2 * min(half) < d):
+                if via_ok(leg[-1]) and not any(blocked(lay, a, b) for a, b in zip(leg, leg[1:])):
+                    got = (lay, leg, w)
                     break
             if got:
                 break
         if not got:
             fails.append((net, ",".join(p[0] for p in pads), "둘 곳 없음"))
             continue
-        lay, v, w = got
+        lay, leg, w = got
+        v = leg[-1]
         if lay:
-            routes.append({"net": net, "layer": lay, "width": w, "pts": [list(xy), list(v)]})
-            placed.append(("seg", net, lay, xy, v, w))
+            routes.append({"net": net, "layer": lay, "width": w, "pts": [list(p) for p in leg]})
+            placed += [("seg", net, lay, a, b, w) for a, b in zip(leg, leg[1:])]
         vias.append({"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill})
         placed.append(("via", net, None, v, None, d))
     return routes, vias, fails
@@ -1096,6 +1130,19 @@ def fan_all(fans, blocked_board, clr_of, via):
 
 # 3. 자체 점검
 def selftest():
+    # 0.5mm 간격으로 붙은 전원/GND 핀: 곧은 선만으로는 한쪽이 실패, 꺾은 후보가 있으면 둘 다 놓이고 각도 규칙도 지킴 (몸체 안쪽만 열려 있음)
+    pin = lambda n, y: (n, 0.3, [("U1." + n, (0.0, y), {"F.Cu"}, (0.8, 0.15), (5.0, 0.0), True)])
+    fr, fv, ff = fan_all([pin("VDD", 0.0), pin("GND", 0.5)], lambda net, lay, w, a, b: min(a[0], b[0]) < -0.01 or (a[0] < 0.8 and a[1] != b[1]), lambda n: 0.15,
+                         {"layers": ["F.Cu"], "size": lambda n: (0.6, 0.3), "h2h": 0.25, "blocked": lambda n, v, d, dr: v[0] < 0})
+    assert not ff and len(fv) == 2 and not angle_check({"routes": fr}) and math.dist(*[(v["x"], v["y"]) for v in fv]) >= 0.75, (fr, fv, ff)
+    side = lambda n, y: ("seg", n, "F.Cu", (152.32, y), (153.3, y), 0.3)
+    assert not plan_gaps([side("A", 134.5), side("B", 135.0)], lambda n: 0.2) and plan_gaps([side("A", 134.5), side("B", 134.99)], lambda n: 0.2)
+    dru = '(rule "a"\n\t(constraint hole_to_hole (min %smm))\n\t(condition "%s"))'
+    assert pad_hole_gap(dru % ("0.45", "A.Type == 'Pad' || B.Type == 'Pad'")) == 0.45 and pad_hole_gap(dru % ("0.6", "A.Type == 'Via'")) == 0
+    # 줄별 구간 = 칸마다 재어 본 것과 같음 (가로, 대각선, 점)
+    for p, q in (((0, 0), (1.03, 0)), ((0.21, 0.4), (-0.79, 1.4)), ((0.5, 0.5), (0.5, 0.5))):
+        full = {(i, j) for i in range(-30, 31) for j in range(-30, 31) if pt_seg((i * 0.1, j * 0.1), p, q) < 0.37}
+        assert {(i, j) for i, j0, j1 in cell_runs(p, q, 0.37, 0.1) for j in range(j0, j1 + 1)} == full
     def ok45(c):
         return angle_check({"routes": [{"net": "N", "pts": [list(p) for p in c]}]}) == []
     pairs = [((0, 0), (10, 3)), ((0, 0), (-3, 10)), ((5, 5), (5, -2)), ((0, 0), (4, 4)), ((1, 1), (-6, 1)), ((0, 0), (2.5, -7.25))]
@@ -1330,6 +1377,11 @@ def unmsys(s):
     return re.sub(r"^[A-Za-z]:/(?:[^|()]*?/)?Git(?=/)", "", s, flags=re.I)
 
 
+def pad_hole_gap(dru):
+    # 2-14-1. .kicad_dru 글에서 패드 구멍에 거는 구멍 간격 규칙(new-board.md 1단계의 JLC 규칙)의 최소값 [mm]. 없으면 0
+    return max([float(m) for m, cond in re.findall(r"\(constraint\s+hole_to_hole\s+\(min\s+([\d.]+)mm\)\)\s*\(condition\s+\"([^\"]*)\"", dru) if "'Pad'" in cond] or [0])
+
+
 def placement_runs(path, fps):
     # 2-15. 보드 폴더의 .routegen-runs.json 에 보드 상태(배치, 트랙, 비아, 옵션)별 실행 횟수를 더하고 이번 횟수를 돌려주는 함수. 기록 못 하면 0
     key = hashlib.sha1(repr(fps).encode()).hexdigest()[:16]
@@ -1514,17 +1566,18 @@ def run(argv):
 
     # 4-3. 장애물: 패드·트랙·비아(넷별), 트랙·비아 금지 룰 영역, 보드 외곽선, 구멍(관통 패드·비아)
     obst = []   # (넷, 좌, 위, 우, 아래 [mm], 항목)
-    holes = []  # (x, y, 구멍 반지름) [mm]
+    h2h, dru = to(ds.m_HoleToHoleMin), os.path.splitext(path)[0] + ".kicad_dru"
+    pad_gap = max(0, pad_hole_gap(open(dru, encoding="utf-8").read()) - h2h) if os.path.exists(dru) else 0
+    holes = []  # (x, y, 구멍 반지름(패드는 규칙이 더 요구하는 간격을 더함)) [mm]
     for e in list(b.GetPads()) + list(b.GetTracks()):
         bb = e.GetBoundingBox()
         obst.append((e.GetNetname(), to(bb.GetLeft()), to(bb.GetTop()), to(bb.GetRight()), to(bb.GetBottom()), e))
         if e.Type() == pcbnew.PCB_PAD_T and e.GetDrillSize().x > 0:
-            holes.append(xy(e.GetPosition()) + (to(max(e.GetDrillSize().x, e.GetDrillSize().y)) / 2,))
+            holes.append(xy(e.GetPosition()) + (to(max(e.GetDrillSize().x, e.GetDrillSize().y)) / 2 + pad_gap,))
         elif e.Type() == pcbnew.PCB_VIA_T:
             holes.append(xy(e.GetPosition()) + (to(e.Cast().GetDrillValue()) / 2,))
     keepouts = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
     via_keep = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowVias()]
-    h2h = to(ds.m_HoleToHoleMin)
     hole_clr = to(ds.m_HoleClearance)  # 다른 넷 구멍(NPTH 포함)과 구리 사이 [mm]
     hole_at = {id(e[5]): hole_of(e[5], pcbnew) for e in obst}
     vlist = list(ds.m_ViasDimensionsList)
@@ -1661,10 +1714,8 @@ def run(argv):
             if k not in stamp_memo:
                 R = w / 2 + max(ck, clr_of(n2)) + MAZE_SLACK + sw / 2
                 q = p if kind == "via" else q
-                stamp_memo[k] = [(i, j) for i in cell_range(min(p[0], q[0]) - R, max(p[0], q[0]) + R)
-                                 for j in cell_range(min(p[1], q[1]) - R, max(p[1], q[1]) + R)
-                                 if pt_seg((i * pitch, j * pitch), p, q) < R]
-            for c in stamp_memo[k]:
+                stamp_memo[k] = cell_runs(p, q, R, pitch)
+            for c in [(i, j) for i, j0, j1 in stamp_memo[k] for j in range(j0, j1 + 1)]:
                 cells.add(c, n2)
         m["done"] = len(placed)
 
@@ -1739,11 +1790,11 @@ def run(argv):
             if p == a:
                 for E in rays(lay, p):
                     if math.dist(E, q) <= MAZE_JOG:
-                        cs += [(clean([p] + c), c) for c in candidates(E, q)[:3]]
+                        cs += [(clean([p] + c), c) for c in candidates(E, q, 3)]
             if q == b2:
                 for E in rays(lay, q):
                     if math.dist(E, p) <= MAZE_JOG:
-                        cs += [(clean(c + [q]), c) for c in candidates(p, E)[:3]]
+                        cs += [(clean(c + [q]), c) for c in candidates(p, E, 3)]
             seen, ok = set(), []
             for full, tail in sorted(cs, key=lambda x: sum(math.dist(s, t) for s, t in zip(x[0], x[0][1:]))):
                 if tuple(full) in seen or len(full) < 2:
@@ -1775,20 +1826,15 @@ def run(argv):
     no_maze = "--no-maze" in argv
     mz, args = None if no_maze else maze_fn, (conns, blocked_board, clr_of, force, via, planes)
     nego_on = not no_maze and via and not force
-    # 4-3-2. 먼저 뜯지 않고 한 번 그려 다 되면 끝. 남으면 겹침 조정, 그래도 남으면 뜯어 다시 그리기 결과와 견주어 덜 남는 쪽
-    #        시험 보드 15개 못 만든 연결+팬아웃 53 → 30 (RP2040 8개 46 → 22, 우노 5개 7 → 8, 2026-12-22 측정)
-    lost0 = list(ffails)
+    # 4-3-2. 먼저 뜯지 않고 한 번 그려 다 되면 끝. 남으면 겹침 조정(남은 것은 뜯어 다시 그리기까지)과 견주어 덜 남는 쪽
+    #        조정 없이 뜯어 다시 그리기만 하는 판도 견주었으나 조정이 남은 보드 8개에서 한 번도 덜 남지 않아 뺌 (2026-12-22 측정)
     routes, vias, fails = route_all(*args, (fr, fv), mz, stats, ripup=() if nego_on else RIPUP_CAPS, fans=fans, ffails=ffails)
     if nego_on and (fails or ffails):
-        def left(r):
-            return len(r[0][2]) + len(r[2])
         ng, st2, lost = Nego(clr_of, cu_names), {}, []
         got = route_all(*args, None, mz, st2, nego=ng, fans=fans, ffails=lost)
-        cand = [(got, st2, lost, got[0][:ng.nfan[0]], got[1][:ng.nfan[1]])]
-        if left(cand[0]):
-            st3 = {}
-            cand.append((route_all(*args, (fr, fv), mz, st3, fans=fans, ffails=lost0), st3, lost0, fr, fv))
-        (routes, vias, fails), stats, ffails, fr, fv = min(cand, key=left)
+        if len(got[2]) + len(lost) <= len(fails) + len(ffails):
+            (routes, vias, fails), stats, ffails = got, st2, lost
+            fr, fv = routes[:ng.nfan[0]], vias[:ng.nfan[1]]
     # 4-4-0. 계단 정리: 다 그린 뒤 경로마다 나머지 plan 항목을 장애물로 두고 직선/한 번 꺾임으로 줄임 (어느 연결을 그릴지는 그대로)
     nf = len(fr)
     for i in range(nf, len(routes)):
