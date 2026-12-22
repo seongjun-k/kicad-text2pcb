@@ -16,6 +16,7 @@
 #   --no-stitch 신호 비아 옆 GND 이음 비아를 두지 않음
 # 기본 제외: 구리 존이 있는 넷(존으로 이어짐), 차동쌍(gate.py 4 의 이름 규칙으로 짝지어진 넷. 길이 맞춰 따로 그림)
 # 팬아웃(기본 켬): 존 넷의 SMD 패드 중 패드 층에 같은 넷 존이 없는 것(4층 안쪽 면, 2층 반대면 존)은 존에 안 닿으므로
+#   (안쪽 면이 있는 넷은 패드 층에 붓기가 있어도 대상: 붓기는 배선이 지나가면 조각나 핀이 고립됨)
 #   패드 중심에서 45° 배수 방향 짧은 선(패드 가장자리 밖 0.6~2mm) 끝에 비아 하나를 둠. 몸체 바깥쪽 방향 먼저, 막히면 옆, 안쪽
 #   (비아보다 좁은 패드는 안쪽 먼저). 같은 부품에 같은 넷 노출 패드/탭이 있는 핀은 비아 대신 그 패드로 잇는 연결을 만듦
 #   이미 이어진 패드 덩어리(같은 부품 GND 핀끼리 등)는 비아 하나. 비아·관통 패드가 붙었거나 존 층 패드가 있는 덩어리는 건너뜀
@@ -1031,6 +1032,11 @@ def fan_pads(pads, zlay, reached):
     return sorted(pads, key=lambda p: -p[3][0] * p[3][1])
 
 
+def plane_layers(lays):
+    # 2-10-1. 패드가 닿아 있으면 이어졌다고 볼 존 층을 돌려주는 함수. 안쪽 면이 있으면 안쪽 층만: 바깥층 붓기는 배선 뒤 조각나 핀이 고립됨
+    return {l for l in lays if l.startswith("In")} or lays
+
+
 def fan_dirs(p, body):
     # 2-11. 8방향을 몸체 바깥쪽(몸체 중심 → 패드)과의 각도 차가 작은 순으로 돌려주는 함수 (패드가 중심이면 DIRS8 순서)
     if math.dist(p, body) < EPS:
@@ -1199,6 +1205,7 @@ def selftest():
     rs, vs, fl = route_all(abc, noend, lambda n: 0.15, ripup=())
     assert not fl and [r["pts"][0] for r in rs] == [[0, 0], [0, 0]], (rs, fl)
     assert len(route_all(abc[1:], noend, lambda n: 0.15, ripup=())[2]) == 1
+    assert plane_layers({"F.Cu", "In1.Cu", "B.Cu"}) == {"In1.Cu"} and plane_layers({"F.Cu", "B.Cu"}) == {"F.Cu", "B.Cu"}
     # 비아 자리가 없는 팬아웃: 면에 닿은 옆 패드까지 트랙으로 잇고, 그 길도 막히면 실패 목록에 그대로
     two = fan + [("GND", 0.2, [("C2.2", (3.9, 0.0), {"F.Cu"}, (0.3, 0.3), (4.9, 0.0), True)])]
     novia = dict(vd, blocked=lambda n, p, d, h: p[0] > 1.1)
@@ -1491,7 +1498,7 @@ def run(argv):
                 ref = p.GetParentFootprint().GetReference()
                 cand.append(info(p) + ((to(bb.GetWidth()) / 2, to(bb.GetHeight()) / 2), body[ref],
                                        p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD))
-            cand = fan_pads(cand, zlay[n], reached)
+            cand = fan_pads(cand, plane_layers(zlay[n]), reached)
             if not cand:
                 continue
             # 같은 부품에 같은 넷 큰 패드(노출 패드, 탭)가 따로 있으면 비아 대신 그 패드로 잇는 연결 (QFN 안쪽 비아 사이에 갇힌 비아는 면에 안 닿음)
@@ -1861,7 +1868,7 @@ def run(argv):
             per[v["net"]] = per.get(v["net"], 0) + 1
         print("팬아웃 %d개(%s) / 못 한 패드 %d개"
               % (len(fv), ", ".join("%s %d" % kv for kv in sorted(per.items())) or "-", len(ffails)))
-        show(["%s %s (%s)" % f for f in ffails])
+        show(["%s %s (%s%s)" % (*f, ", 바깥층 붓기에 닿으면 이어질 수 있으니 존을 채운 뒤 확인" if zlay[f[0]] & {"F.Cu", "B.Cu"} else "") for f in ffails])
     print("연결 %d개 → 생성 %d개(경로 %d개·비아 %d개) / 못 만든 연결 %d개"
           % (len(conns), len(conns) - len(fails), len(routes) - len(fr), len(vias) - len(fv) - len(stitch), len(fails))
           + ("" if "--no-maze" in argv else " (격자 탐색으로 만든 연결 %d개)" % stats.get("maze", 0)))
