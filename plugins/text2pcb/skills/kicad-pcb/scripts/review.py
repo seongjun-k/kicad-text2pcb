@@ -7,6 +7,7 @@
 #   자체 점검: python review.py --selftest
 import sys, os, re, json, glob, zipfile, tempfile, subprocess, collections
 from pathlib import Path
+import drc
 from gate import REPORT_LANG
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -79,14 +80,24 @@ def board_only(sch, pcb):
     return sorted(f["reference"] for f in pcb.get("footprints", []) if f.get("reference") not in refs and not f.get("connected_nets"))
 
 
-# 5-2. 출고 판정의 FAIL 이 부품 수 불일치뿐이고 그 차이가 보드 전용 풋프린트 수와 같으면 True 를 돌려주는 함수
+# 5-2. 출고 판정의 FAIL 이 모두 오탐이면 True 를 돌려주는 함수
+#   부품 수 불일치: 차이가 보드 전용 풋프린트 수와 같음 / 미연결 넷: islands_ok(아래 5-3)
 COUNT_FAIL = re.compile(r"\[FAIL\] Component count mismatch: schematic (\d+) vs PCB (\d+)")
+ROUTE_FAIL = re.compile(r"\[FAIL\] \d+ unrouted net")
 
 
-def only_board_only_fail(text, n_board_only):
+def only_false_fails(text, n_board_only, islands_ok=False):
+    def false_alarm(line):
+        m = COUNT_FAIL.search(line)
+        return int(m.group(2)) - int(m.group(1)) == n_board_only if m else islands_ok and bool(ROUTE_FAIL.search(line))
     fails = [l for l in text.splitlines() if "[FAIL]" in l]
-    m = [COUNT_FAIL.search(l) for l in fails]
-    return len(fails) == 1 and m[0] is not None and int(m[0].group(2)) - int(m[0].group(1)) == n_board_only
+    return bool(fails) and all(map(false_alarm, fails))
+
+
+# 5-3. kicad-happy 가 미연결로 본 넷(RT-001) 이름을 돌려주는 함수
+#   패드 안쪽 점만 찍어 봐서, 패드 끝에 닿은 서멀 스포크 하나로 이어진 핀을 떨어진 섬으로 셈(LQFP-48 GND 핀, 2026-12-23 확인)
+def split_nets(pcb):
+    return sorted({n for f in pcb.get("findings", []) if f.get("rule_id") == "RT-001" for n in f.get("nets", [])})
 
 
 # 6. 자체 점검 함수
@@ -96,7 +107,11 @@ def selftest():
                           {"reference": "TP9", "connected_nets": ["X"]}]}
     assert board_only(sch, pcb) == ["H1"]
     t = "  [WARN] x\n  [FAIL] Component count mismatch: schematic 37 vs PCB 41 footprints (diff 4, 11%)"
-    assert only_board_only_fail(t, 4) and not only_board_only_fail(t, 3) and not only_board_only_fail(t + "\n  [FAIL] other", 4)
+    assert only_false_fails(t, 4) and not only_false_fails(t, 3) and not only_false_fails(t + "\n  [FAIL] other", 4)
+    u = "  [FAIL] 1 unrouted net(s) out of 100"
+    assert only_false_fails(u, 0, True) and not only_false_fails(u, 0) and only_false_fails(t + "\n" + u, 4, True)
+    assert not only_false_fails(t + "\n" + u, 3, True) and not only_false_fails("  [PASS] x", 0, True)
+    assert split_nets({"findings": [{"rule_id": "RT-001", "nets": ["GND"]}, {"rule_id": "X", "nets": ["A"]}]}) == ["GND"]
     two = '(kicad_pcb\n\t(footprint "A:B"\n\t\t(pad "1")\n\t)\n\t(footprint\n\t)\n\t(segment)\n)'
     assert count_footprints(two) == 2 and count_footprints("(kicad_pcb)") == 0
     assert fp_mismatch(15, 2) and not fp_mismatch(15, 15) and not fp_mismatch(1, 0) and fp_mismatch(2, 0)
@@ -153,8 +168,18 @@ if __name__ == "__main__":
     code = r.returncode
     load = lambda f: json.loads((OUT / f).read_text(encoding="utf-8"))
     bo = board_only(load("sch.json"), load("pcb.json"))
-    if code == 1 and only_board_only_fail(r.stdout, len(bo)):
-        print(f"판정 보정: 부품 수 차이 {len(bo)}개는 회로도에 없는 보드 전용 풋프린트({', '.join(bo)})라 FAIL 이 아님 → WARN")
+    split, islands_ok = split_nets(load("pcb.json")), False
+    if split:
+        try:
+            islands_ok = not drc.run(str(pcb))[1]
+        except (RuntimeError, SystemExit) as e:
+            print(f"KiCad 미연결 확인 못 함: {e}")
+        if islands_ok:
+            print(f"RT-001 오탐: {', '.join(split)} 은 KiCad DRC 미연결 0(kicad-happy 는 가는 서멀 스포크로 이어진 핀을 놓침)")
+    if code == 1 and only_false_fails(r.stdout, len(bo), islands_ok):
+        if COUNT_FAIL.search(r.stdout):
+            print(f"부품 수 차이 {len(bo)}개는 회로도에 없는 보드 전용 풋프린트({', '.join(bo)})")
+        print("판정 보정: 위 FAIL 은 모두 오탐 → WARN")
         code = 0
 
     for name, f in (("회로도", "sch.json"), ("PCB", "pcb.json"), ("교차", "cross.json"), ("거버", "gerbers.json"), ("발열", "thermal.json"), ("EMC", "emc.json")):

@@ -47,7 +47,7 @@ Outer-layer width in mm (IPC-2221, one layer, still air). Parallel layers add up
    - DRC and zonestitch.py accept any connection: in a showcase run one signal trace separated a high-side FET's drain copper from its via field, a single via was left to carry 24 A, and every check passed.
    - Compare the three phases with each other: the same path should have a similar resistance in all three. A phase several times higher has a cut pour; open the printed spot with `render.py --box` and move the trace that cuts it. Then run it again.
 - Ground: one unbroken inner GND plane. Separate power and logic by placement, not by a cut; shunt returns meet the plane at one area.
-- Exposed pads: 0.2 mm holes in 0.5 mm vias under the pad, solid to the GND plane and the back pour.
+- Exposed pads: 0.2 mm holes in 0.5 mm vias under the pad, solid to the GND plane and the back pour. Do the same under each MOSFET drain pad whose net also has copper on another layer (at least 9 per FET), together with the vias of step 1: once sense and gate traces run below the pad they no longer fit (one showcase board ended with none, another with 6 of 9 under one FET).
 
 ## 5. Report
 Give a table from `current.py`: path, RMS and peak current, resistance, loss, worst via, calculated rise. State what was assumed for continuous current and cooling, and that thermal and switching behaviour were not measured on hardware.
