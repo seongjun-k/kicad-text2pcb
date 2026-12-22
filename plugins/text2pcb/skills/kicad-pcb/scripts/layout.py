@@ -170,6 +170,9 @@ def check(b):
     ics = [p for f in fps if re.match(r"^U\d", f.GetReference()) for p in f.Pads()]
     # RJ45 센터탭 커패시터는 IC 핀 대신 잭 몸체까지의 거리로 봄 (핀이 몸체 안쪽이라 핀 기준 거리는 못 맞춤)
     jacks = [(outline(f), {p.GetNetname() for p in f.Pads()}) for f in fps if "RJ45" in f.GetFPIDAsString()]
+    # 그 밖의 커넥터(LCD, SD, 센서)는 전원 넷마다 옆에 둔 커패시터 하나를 그 커넥터 몫으로 봄 (여럿 허용하면 IC 커패시터가 커넥터 옆에 몰려도 통과함)
+    conns = [(f.GetReference(), outline(f), {p.GetNetname() for p in f.Pads()}) for f in fps if re.match(r"^J\d", f.GetReference())]
+    served = set()
     for f in fps:
         v = farad(f.GetValue()) if f.GetReference().startswith("C") and len(f.Pads()) == 2 else None
         if v is None or v > K["decap_c_max_f"]:
@@ -184,7 +187,11 @@ def check(b):
                 continue
             p = min(pins, key=lambda p: dist(box(p.GetBoundingBox()), x, y))
             d = dist(box(p.GetBoundingBox()), x, y)
-            if d > K["decap_max_mm"]:
+            own = next(((r, pw[0].GetNetname()) for r, o, nets in conns if pw[0].GetNetname() in nets and dist(o, x, y) <= K["decap_max_mm"]
+                        and (r, pw[0].GetNetname()) not in served), None)
+            if d > K["decap_max_mm"] and own:
+                served.add(own)
+            elif d > K["decap_max_mm"]:
                 bad.append(("배치 디커플링", "%s(%s): %s 전원 핀(%s)에서 %.1fmm, %.1fmm 안이어야 전원 잡음을 막음" % (f.GetReference(), f.GetValue(), p.GetParentFootprint().GetReference(), p.GetNumber(), d, K["decap_max_mm"])))
     # 레귤레이터: 패드 6개 이하 U 중 GND 와 전원 넷 둘 이상에 걸린 것, 전원 넷마다 값과 상관없이 가장 가까운 커패시터
     caps = [(c, q) for c in fps if c.GetReference().startswith("C") and len(c.Pads()) == 2 and any("GND" in q.GetNetname().upper() for q in c.Pads()) for q in c.Pads()]

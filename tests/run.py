@@ -295,6 +295,8 @@ def part(ref, value, lib, x, y, pads):
 part("U1", "PHY", ("Lib", "QFN"), 50, 30, [("VDDA", 0), ("GND", 2)])
 part("J1", "RJ45", ("Lib", "RJ45_X"), 10, 30, [("VDDA", 0), ("GND", 10)])
 part("C1", "100nF", ("Lib", "C"), float(sys.argv[2]), 30, [("VDDA", 0), ("GND", 1.6)])
+part("J2", "LCD", ("Lib", "FPC"), 10, 50, [("VDDA", 0), ("GND", 10)])
+for i in (2, 3): part("C%d" % i, "100nF", ("Lib", "C"), 22, 46 + 2 * i, [("VDDA", 0), ("GND", 1.6)])
 pcbnew.SaveBoard(sys.argv[1], b)
 sys.stdout.flush(); os._exit(0)
 """
@@ -310,6 +312,8 @@ def t_tap():
         check(pcb.is_file(), "시험 보드 생성 실패: %s" % tail(out, err))
         rc, out, err = kpy(SCRIPTS / "layout.py", "check", pcb)
         check(rc in (0, 1) and ("C1(100nF)" in out) == want, "C1 x=%d: 위반 %s 기대: %s" % (x, want, tail(out, err)))
+        # 다른 커넥터 옆은 하나까지만 커넥터 몫, 둘째는 위반
+        check(sum("C%d(100nF)" % i in out for i in (2, 3)) == 1, "J2 옆 커패시터 2개 중 1개만 위반 기대: %s" % tail(out, err))
 
 
 # 7. order.py 결과 폴더는 한 번만 만들어 bom_xlsx 항목이 씀. 만들지 못하면 order 항목이 실패로 잡히므로 bom_xlsx 는 건너뜀
