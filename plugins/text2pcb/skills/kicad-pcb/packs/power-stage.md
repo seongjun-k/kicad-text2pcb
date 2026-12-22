@@ -10,7 +10,7 @@ Sources: TI SLVA959B (motor driver layout: gate traces, vias, capacitors, shunt,
 - Gate driver: supply range above the full battery voltage plus ringing, gate current from Q_gd / wanted rise time. Input TVS above the full battery voltage and below the absolute maximum of driver and FETs (regeneration raises the bus).
 - Bus capacitors: electrolytic or polymer bulk for ripple current, plus ceramics (each below 10 µF, rated at least 2x) at every half bridge.
 - Stackup: 4 layers with 2 oz outer copper from about 20 A RMS. 2 oz raises the fab minimums (JLC multilayer: 0.15/0.15 mm track and gap, 0.254 mm ring on plated holes), so give component holes that ring and avoid 0.4 mm-pitch parts if possible.
-- **Keep signal vias at 0.6/0.3 mm and the via rules of new-board.md step 1.** JLC lists via limits (0.15 mm hole, 0.25 mm diameter) apart from the ring row, with no copper-weight condition, but does not say whether that row covers vias: write it in the report as a point to confirm with the fab. Enlarging every via to 0.8 mm for the ring cost a showcase board its routing: on the same placement 7 connections were left instead of 4, and no GND via fitted beside a signal via.
+- **Signal vias 0.45/0.2 mm and the via rules of new-board.md step 1, power nets 0.6/0.3 mm in their own net class.** The pins of a 0.5 mm-pitch gate driver need the small ones: on the same placement 0.6 mm vias left 9 connections open, 0.45 mm left 4. JLC lists via limits (0.15 mm hole, 0.25 mm diameter) apart from the ring row, with no copper-weight condition, but does not say whether that row covers vias: write it in the report as a point to confirm with the fab. Enlarging every via to 0.8 mm for the ring cost a showcase board its routing: on the same placement 7 connections were left instead of 4, and no GND via fitted beside a signal via.
 - Connectors and wire pads carry the same current: give the rating from their datasheet, or use bare solder pads with a via field.
 
 ## 2. Copper for the current
@@ -24,7 +24,7 @@ Outer-layer width in mm (IPC-2221, one layer, still air). Parallel layers add up
 | 30 A | 32.7 | 21.5 | 16.4 | 10.7 |
 
 - Use the RMS current for width and the peak only for voltage drop and short bursts. Where the width does not fit, pour the same net on F.Cu and B.Cu, shorten the path, or accept a higher rise and report it.
-- Vias: about 0.8 A per 0.3 mm via (TI table, +10 °C). 30 A through a layer change is a field of about 40 vias, so keep the main current on one layer and spread vias right where the current enters and leaves the pad.
+- Vias: about 0.8 A per 0.3 mm via (TI table, +10 °C), 0.5 A per 0.2 mm via. 30 A through a layer change is a field of about 40 vias, so keep the main current on one layer and spread vias right where the current enters and leaves the pad.
 - Draw these paths as zones, never as routed tracks: `kce -p $P pcb zone add --net VMOT --layer F.Cu --points '...' --clearance 0.25 --priority 2 --pad-connection solid`. Power pads and thermal vias connect solid, no thermal relief.
 
 ## 3. Placement

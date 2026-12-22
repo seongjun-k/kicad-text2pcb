@@ -43,7 +43,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 - Crystal per the placement rules (kicad-pcb `references/placement.md`), GND around it.
 - USB D+/D-: 90Ω differential, length difference within about 1mm, no stubs, continuous GND underneath.
 - Switching regulator: per `packs/power.md` placement rules (loop area), FB trace away from inductor·SW.
-- Current trace width (1oz outer layer, about 10°C rise): 0.3mm ≈ 1A, 0.5mm ≈ 1.5A, 0.8mm ≈ 2A; above about 5A see the table in kicad-pcb `packs/power-stage.md` and run its `current.py` check. Layer changes above 1A use 2 or more vias.
+- Current trace width (1oz outer layer, about 10°C rise): 0.3mm ≈ 1A, 0.5mm ≈ 1.5A, 0.8mm ≈ 2A; above about 5A see the table in kicad-pcb `packs/power-stage.md` and run its `current.py` check. Layer changes above 0.7A (0.3mm hole) or 0.5A (0.2mm hole) use 2 or more vias.
 - Via array on thermal pads. No isolated islands in GND fill.
 - Silk: rules in kicad-pcb `references/silk.md`. No text over pads, pin 1·polarity marks visible.
 - `silk_edge_clearance` on connector·antenna silk is intended (report it with the reason). For `lib_footprint_mismatch`, compare that part against the datasheet.
