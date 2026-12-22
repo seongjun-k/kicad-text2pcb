@@ -197,20 +197,39 @@ def natkey(r):
     return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", r)]
 
 
-def power_inputs(parts, refs, K):  # 전원 입력 커넥터: VBUS 넷이 있는 가장자리 부품(그중 USB 커넥터가 있으면 그것만, VBUS 핀을 내놓은 핀 헤더 제외), 없으면 전원 넷이 있는 USB 커넥터
+def power_nets(p, K):  # 부품에 물린 전원 넷(GND 제외). 배럴잭은 넷 이름과 상관없이 전원
     pw = re.compile(K["power_net"])
+    return {q["net"] for q in p["pads"] if q["net"] and not is_gnd(q["net"]) and ("BarrelJack" in p["fpid"] or pw.match(q["net"].lstrip("/").upper()))}
+
+
+def power_inputs(parts, refs, K):
+    # 전원 입력 커넥터: VBUS 넷이 있는 가장자리 부품(그중 USB 커넥터가 있으면 그것만, VBUS 핀을 내놓은 핀 헤더 제외), 없으면 전원 넷이 있는 USB 커넥터,
+    # 그것도 없으면 전원 넷 하나와 GND 말고는 물린 넷이 없는 커넥터(단자대, 배럴잭, 납땜 패드). 여럿이면 넷 이름이 입력을 뜻하는 것(VIN, BATT 등)만
     a = [r for r in refs if any(re.search("VBUS", q["net"], re.I) for q in parts[r]["pads"])]
-    return [r for r in a if "USB" in parts[r]["fpid"].upper()] or a or [r for r in refs if "USB" in parts[r]["fpid"].upper() and any(pw.match(q["net"].lstrip("/").upper()) and not is_gnd(q["net"]) for q in parts[r]["pads"])]
+    usb = [r for r in a if "USB" in parts[r]["fpid"].upper()] or a or [r for r in refs if "USB" in parts[r]["fpid"].upper() and power_nets(parts[r], K)]
+    if usb:
+        return usb
+    dc = [r for r in refs if r.startswith("J") and len(power_nets(parts[r], K)) == 1
+          and all(q["net"] in power_nets(parts[r], K) or is_gnd(q["net"]) for q in parts[r]["pads"] if q["net"])]
+    return [r for r in dc if re.search(r"VIN|BAT|RAW|VMOT|_IN\b|DC", " ".join(power_nets(parts[r], K)), re.I)] or dc
 
 
-def regulators(parts, refs, vin_nets, K):  # 입력(전원 입력 넷)과 다른 전원 넷이 모두 있는 IC
-    pw = re.compile(K["power_net"])
-    out = []
-    for r in refs:
-        nets = {q["net"] for q in parts[r]["pads"] if q["net"] and pw.match(q["net"].lstrip("/").upper()) and not is_gnd(q["net"])}
-        if nets & vin_nets and nets - vin_nets:
-            out.append(r)
-    return out
+def input_nets(parts, pin, K):  # 전원 입력 커넥터의 전원 넷과, 거기서 퓨즈, 다이오드, 비드(2핀 F, D, FB)를 지나 이어지는 넷
+    nets = set().union(*(power_nets(parts[r], K) for r in pin))
+    grew = True
+    while grew:
+        grew = False
+        for r, p in parts.items():
+            ends = {q["net"] for q in p["pads"] if q["net"]}
+            if re.match(r"^(FB?|D)\d", r) and len(ends) == 2 and ends & nets and not any(map(is_gnd, ends)) and ends - nets:
+                nets |= ends
+                grew = True
+    return nets
+
+
+def regulators(parts, refs, vin_nets, K):  # 입력(전원 입력 넷)이 물리고, 다른 전원 넷이나 인덕터로 이어지는 넷(스위칭 레귤레이터)도 물린 IC
+    coil = {q["net"] for r, p in parts.items() if re.match(r"^L\d", r) for q in p["pads"] if q["net"]} - vin_nets
+    return [r for r in refs if {q["net"] for q in parts[r]["pads"]} & vin_nets and (power_nets(parts[r], K) - vin_nets or {q["net"] for q in parts[r]["pads"]} & coil)]
 
 
 def decap_refs(parts, refs, K):  # 디커플링: decap_c_max_f 이하 2핀 C, 한 패드는 전원 넷 다른 패드는 GND. [(값, ref, 전원 넷)] 값 오름차순
@@ -279,19 +298,29 @@ def hole_clear(pt, B, inset, boxes, r):
 # 8. 가장자리 부품
 def entry_dir(p, need=1.0):
     # 커넥터 입구 쪽 방향 번호(SIDES 순서: 위, 왼쪽, 아래, 오른쪽), 판단 못 하면 None
-    # 1) USB: 코트야드가 패드 범위보다 가장 많이 나온 쪽(두 번째보다 need[mm] 이상 더 나와야 함)
-    # 2) 이름에 Horizontal 이 든 가로형: 몸체(F.Fab) 중심이 신호 핀 중심에서 핀 줄과 수직으로 need[mm] 이상 벗어난 쪽
-    #    (핀은 뒤, 몸체는 입구 쪽으로 뻗음. KiCad 10 라이브러리 JST PH·XH 75/75, SH 29/33, Phoenix MSTB 90/90 이 이 규칙, 나사 단자대는 핀이 몸체 가운데라 None)
+    # 1) USB 는 코트야드, 배럴잭은 몸체(F.Fab)가 패드 범위보다 가장 많이 나온 쪽(두 번째보다 need[mm] 이상 더 나와야 함)
+    # 2) 나사 단자대(가로형, 45도): 라이브러리 풋프린트의 아래쪽이 전선 입구 (Phoenix 는 3D 모델, 다른 회사 5곳은 1번 핀 표시 위치로 확인, 2026-12-22)
+    # 3) RJ 잭: 고정 구멍(번호 없는 패드)이 신호 핀보다 입구 쪽에 있음 (KiCad 10 Connector_RJ 가로형에서 4) 로 판단되는 18종과 모두 일치)
+    # 4) 이름에 Horizontal 이 든 가로형: 몸체(F.Fab) 중심이 신호 핀 중심에서 핀 줄과 수직으로 need[mm] 이상 벗어난 쪽
+    #    (핀은 뒤, 몸체는 입구 쪽으로 뻗음. KiCad 10 라이브러리 JST PH·XH 75/75, SH 29/33, Phoenix MSTB 90/90 이 이 규칙, 몸체가 핀 가운데면 None)
     if not p["pads"]:
         return None
-    if "USB" in p["fpid"].upper():
-        pb, c = pads_box(p["pads"]), p["court"]
+    f = p.get("fab")
+    barrel = "BarrelJack" in p["fpid"] and f
+    if "USB" in p["fpid"].upper() or barrel:
+        pb, c = pads_box(p["pads"]), f if barrel else p["court"]
         ext = [pb[1] - c[1], pb[0] - c[0], c[3] - pb[3], c[2] - pb[2]]
         d = max(range(4), key=lambda i: ext[i])
         if ext[d] - sorted(ext)[-2] >= need:
             return d
+    if re.search(r"TerminalBlock.*(Horizontal|45Degree)", p["fpid"]):
+        return (2 + round(p["rot"] / 90)) % 4
     sig = [q for q in p["pads"] if re.fullmatch(r"\d+", q["n"])]  # 고정용 MP 패드 제외
-    f = p.get("fab")
+    holes = [q for q in p["pads"] if not q["n"]]
+    if re.search(r":RJ\d", p["fpid"]) and not re.search("Vertical|Plug", p["fpid"]) and holes and sig:
+        dx, dy = (sum(q[k] for q in holes) / len(holes) - sum(q[k] for q in sig) / len(sig) for k in ("dx", "dy"))
+        if max(abs(dx), abs(dy)) >= need:
+            return (3 if dx > 0 else 1) if abs(dx) > abs(dy) else (2 if dy > 0 else 0)
     if "Horizontal" not in p["fpid"] or not f or not sig:
         return None
     xs, ys = [q["dx"] for q in sig], [q["dy"] for q in sig]
@@ -446,7 +475,7 @@ def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), 
     # 3) 가장자리 부품
     pin = power_inputs(parts, cls["edge"], K)
     if not pin and cls["edge"]:
-        todo.append("전원 입력 커넥터(VBUS 넷)를 찾지 못함, 레귤레이터를 board 중앙 기준으로 놓음")
+        todo.append("전원 입력 커넥터(VBUS 넷, USB, 전원과 GND 만 물린 커넥터)를 찾지 못함, 레귤레이터를 board 중앙 기준으로 놓음")
     side = assign_sides(parts, cls["edge"], pin, has_rf, forced, B)
     desc = []
     for s in SIDES:
@@ -464,10 +493,10 @@ def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), 
                 todo.append("%s: %s 변에 놓을 자리가 없음(변이 짧거나 다른 부품과 겹침), --edge 로 다른 변 지정" % (r, SIDE_KO[s]))
     if cls["edge"]:
         lines.append("3) 가장자리 부품 %d개: %s" % (len(cls["edge"]), ", ".join(desc)))
-        unsure = [r for r in cls["edge"] if r in placed and not re.search(r"PinHeader|PinSocket|Vertical", parts[r]["fpid"]) and entry_dir(parts[r]) is None
+        unsure = [r for r in cls["edge"] if r in placed and not re.search(r"PinHeader|PinSocket|Vertical|SolderWire", parts[r]["fpid"]) and entry_dir(parts[r]) is None
                   and not (r.startswith("SW") and not re.search(r"side|hori|right", parts[r]["fpid"], re.I))]  # 위에서 누르는 스위치·세로형 커넥터는 입구 방향 없음
         if unsure:
-            todo.append("커넥터 입구 방향은 확인 못 함(회전은 풋프린트 기본값): %s" % ", ".join(unsure))
+            todo.append("커넥터 입구 방향은 확인 못 함(회전은 풋프린트 기본값, 배선 전에 render.py --3d 로 확인): %s" % ", ".join(unsure))
     if edges_only:
         return dict(fail=fail)
 
@@ -496,8 +525,7 @@ def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), 
         return (sum(a for a, _ in pts) / len(pts), sum(b for _, b in pts) / len(pts)) if pts else None
 
     ics = [r for r in cls["ic"] if r not in placed]
-    pw = re.compile(K["power_net"])
-    vin = {q["net"] for r in pin for q in parts[r]["pads"] if q["net"] and not is_gnd(q["net"]) and pw.match(q["net"].lstrip("/").upper())}  # 신호 넷(D+, CC)은 빼야 MCU 가 레귤레이터로 안 잡힘
+    vin = input_nets(parts, pin, K)  # 신호 넷(D+, CC)은 빼야 MCU 가 레귤레이터로 안 잡힘
     regs = regulators(parts, ics, vin, K)
     big = sorted(ics, key=lambda r: (-parts[r]["npads"], natkey(r)))
     if big and not cls["rf"]:
@@ -617,6 +645,17 @@ def selftest():
     hv = {"J1": parts["J1"], "J3": make_part(mk("J3", "Connector_PinHeader_2.54mm:PinHeader_1x04", 0, 0, 3.6, 11, [("1", "VBUS", 0, 0, 1, 1)]), K),
           "J5": make_part(mk("J5", "Connector_USB:USB_C", 0, 0, 9, 8, [("A4", "VBUS", 0, 0, 1, 1)]), K)}
     assert power_inputs(hv, ["J1", "J3", "J5"], K) == ["J5"]  # VBUS 핀을 내놓은 헤더는 전원 입력이 아님
+    # 6-1) USB 없는 보드: 24V 단자대(J1) → 퓨즈 → 역접속 다이오드 → 벅(U1, 출력은 인덕터 L1 너머). 신호가 섞인 커넥터(J2)는 전원 입력이 아님
+    two = lambda ref, a, b: mk(ref, "X:X", 0, 0, 3, 2, [("1", a, -1, 0, 1, 1), ("2", b, 1, 0, 1, 1)])
+    dc = {f["reference"]: make_part(f, K) for f in (
+        two("J1", "/VIN_RAW", "GND"), two("J3", "+3V3", "GND"), mk("J2", "X:X", 0, 0, 5, 2, [("1", "+3V3", 0, 0, 1, 1), ("2", "GND", 1, 0, 1, 1), ("3", "/SDA", 2, 0, 1, 1)]),
+        two("F1", "/VIN_RAW", "Net-(D2-A)"), two("D2", "Net-(D2-A)", "+24V"), two("D1", "+24V", "GND"), two("L1", "Net-(U1-SW)", "+3V3"),
+        mk("U1", "X:X", 0, 0, 3, 3, [("1", "+24V", 0, 0, 1, 1), ("2", "Net-(U1-SW)", 1, 0, 1, 1), ("3", "GND", 2, 0, 1, 1)]),
+        mk("U2", "X:X", 0, 0, 3, 3, [("1", "+3V3", 0, 0, 1, 1), ("2", "/SDA", 1, 0, 1, 1)]))}
+    assert power_inputs(dc, ["J1", "J2", "J3"], K) == ["J1"] and input_nets(dc, ["J1"], K) == {"/VIN_RAW", "Net-(D2-A)", "+24V"}
+    dc["J4"] = make_part(mk("J4", "Connector_BarrelJack:BarrelJack_Horizontal", 0, 0, 9, 9, [("1", "Net-(D9-A)", 0, 0, 1, 1), ("2", "GND", 3, 0, 1, 1)]), K)
+    assert power_inputs(dc, ["J2", "J4"], K) == ["J4"]
+    assert regulators(dc, ["U1", "U2"], input_nets(dc, ["J1"], K), K) == ["U1"]
     assert [(round(v * 1e9), r) for v, r, _ in decap_refs(parts, cl["sat"], K)] == [(10, "C2"), (100, "C1")]  # 10uF 는 디커플링이 아님, 값 오름차순
     load = {}
     assert pick_pin(parts, ["U1", "U2"], "+3V3", load) == ("U1", "1", "+3V3") and pick_pin(parts, ["U1", "U2"], "+3V3", load) == ("U2", "2", "+3V3")
@@ -639,6 +678,13 @@ def selftest():
     assert entry_dir(make_part(j, K, fab=(-3, 0.5, 3, 6))) == 2 and make_part(j, K, fab=(-3, 0.5, 3, 6))["body"] is None
     assert entry_dir(make_part(j, K)) is None and entry_dir(make_part(j, K, fab=(-3, -3, 3, 3))) is None
     assert edge_rot(make_part(j, K, fab=(-3, 0.5, 3, 6)), "left") == 270
+    # 7-3) 단자대는 아래쪽(회전 반영), RJ45 는 고정 구멍 쪽, 배럴잭은 몸체가 패드보다 많이 나온 쪽
+    tb = [mk("J6", "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1,5-2_1x02_P5.00mm_Horizontal", 0, 0, 11, 11, [("1", "A", 0, 0, 2, 2), ("2", "B", 5, 0, 2, 2)], rot=r) for r in (0, 90)]
+    assert [entry_dir(make_part(t, K)) for t in tb] == [2, 3] and edge_rot(make_part(tb[0], K), "top") == 180 and edge_rot(make_part(tb[1], K), "top") == 180
+    rj = [(str(i), "X", i, 0, 1, 1) for i in range(1, 9)] + [("", "", 0, 3.5, 3, 3), ("", "", 9, 3.5, 3, 3), ("SH", "", -3, 2, 2, 2)]
+    assert edge_rot(make_part(mk("J5", "Connector_RJ:RJ45_Hanrun_HR911105A_Horizontal", 0, 0, 16, 20, rj), K), "left") == 270
+    bj = make_part(mk("J4", "Connector_BarrelJack:BarrelJack_Horizontal", 0, 0, 16, 12, [("1", "V", 0, 0, 3, 3), ("2", "GND", -6, 0, 3, 3), ("3", "GND", -3, 5, 3, 3)]), K, fab=(-14, -4.5, 1, 4.5))
+    assert entry_dir(bj) == 1
     assert edge_xy((-4, -2, 4, 2), "bottom", 120, B) == (120, 143.0) and edge_xy((-4, -2, 4, 2), "left", 120, B) == (104.0, 120)
     # 8) 자리 찾기: 장애물 옆 가장 가까운 합법 자리, 구멍·보드 변 피함
     anchor = (120, 120)
