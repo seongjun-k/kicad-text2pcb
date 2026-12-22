@@ -872,7 +872,7 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
                     spots[f].append((None, (xy,), w))
                 spots[f] += [(lay, leg, w) for leg in fan_legs(xy, half, body, 2 * min(half) < d) if via_ok(leg[-1]) and not any(blocked(lay, a, b) for a, b in zip(leg, leg[1:]))]
         for f, g in enumerate(fans):  # 비아 자리가 하나도 없는 핀은 처음부터 옆 패드까지의 연결로 조정에 넣음 (안 넣으면 이웃 신호가 그 길을 차지함)
-            opts = [] if spots[f] else share(g, [p[:3] for h, g2 in enumerate(fans) if g2[0] == g[0] and spots[h] for p in g2[2]])
+            opts = [] if spots[f] else share(g, [p[:3] for h, g2 in enumerate(fans) if g2[0] == g[0] and spots.get(h) for p in g2[2]])
             if opts:
                 add_share(g, opts[0])
                 del spots[f]
@@ -1261,6 +1261,10 @@ def selftest():
         assert len(vs) == 1 and [f[1] for f in fl] == ["C2.2"], (vs, fl)
         rs, vs, bad = route_all([], wall1, lambda n: 0.15, via=novia, pre=(rs, vs), fans=two, ffails=fl)
         assert not bad and len(fl) == want and len(vs) == 1 and len(rs) == 2 - want, (rs, fl)
+    # 비아 자리가 없는 같은 넷 팬아웃이 둘이어도 겹침 조정이 옆 패드로 이음
+    three = two + [("GND", 0.2, [("C3.2", (3.9, 0.8), {"F.Cu"}, (0.3, 0.3), (4.9, 0.8), True)])]
+    rs, vs, bad = route_all([], lambda *a: False, lambda n: 0.15, via=novia, maze=lambda *a, **k: None, stats={}, nego=Nego(lambda n: 0.15, ["F.Cu", "B.Cu"]), fans=three)
+    assert not bad and len(vs) == 1 and len(rs) == 3, (rs, vs, bad)
     # 계단 정리: 0.1mm 계단은 대각선 하나로, 가운데가 막히면 그 구간은 그대로, 양 끝점은 그대로
     stair = [(0.0, 0.0)] + [(0.1 * k, 0.1 * (k + (k % 2))) for k in range(1, 20)] + [(2.0, 2.0)]
     assert smooth(stair, lambda p, q: False) == [(0.0, 0.0), (2.0, 2.0)]

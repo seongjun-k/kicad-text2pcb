@@ -355,7 +355,12 @@ def run_board(plan, path, check_only, replace):
             if hit:
                 bad.append("금지 영역 %s (%s)" % (desc(it), z.GetZoneName() or "이름 없음"))
                 break
-    # 4-5. 보고
+    # 4-5. 보고. 배선 중에 부품을 옮기고 배치 검사를 잊으면 끝에 가서야 드러나므로 여기서 알림 (판정에는 넣지 않음)
+    import layout
+    layout.K.update(layout.load_cfg(os.path.dirname(os.path.abspath(path))))
+    moved = [x for x in layout.check(b) if x[0].startswith("배치")]
+    if moved:
+        print("\n".join(layout.report(moved, "배선 전에 고칠 배치 위반")))
     print("간격 검사: 계획 %d개 · 위반 %d" % (len(items), len(bad)))
     show(bad)
     if bad:
