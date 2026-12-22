@@ -12,6 +12,7 @@
 #            외층(F.Cu·B.Cu) 마이크로스트립만 계산하고, 스택업은 보드 파일의 stackup 절에서 읽음
 #   pad_numbers  풋프린트별 패드 번호 목록 (번호 없는 패드 제외, 핀-패드 번호 검사용)
 #   back     뒷면에 놓인 부품 참조 목록 (gate.py 겹침 검사에서 앞뒷면 쌍을 빼는 데 씀)
+#   gnd_plane  존이 GND 하나뿐인 내층(기준면) 목록과, 그 층에 놓인 다른 넷 트랙의 넷별 길이 [mm]
 # 종료 코드: 0 실행함(위반 여부는 JSON 으로 판단) / 2 실행 못 함
 import sys, os, re, math, json, heapq, collections
 
@@ -21,6 +22,7 @@ except ImportError:  # --selftest 는 pcbnew 없이 돎
     pcbnew = None
 import layout, impedance
 from gate import diff_pair_nets
+from place import is_gnd
 
 SNAP = 0.01  # [mm] 이 안에서 만나는 끝점은 같은 점으로 봄
 
@@ -257,7 +259,18 @@ def run(path):
                      if f.GetAttributes() & (pcbnew.FP_SMD | pcbnew.FP_THROUGH_HOLE) and len(f.Models()) == 0)
     # 풋프린트별 패드 번호 (번호 없는 기구·NPTH 패드는 뺌). gate.py 의 핀-패드 번호 검사가 씀
     pads_by_ref = {f.GetReference(): sorted({p.GetNumber() for p in f.Pads() if p.GetNumber()}) for f in b.GetFootprints()}
-    return dict(outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
+    # GND 기준면 내층: 존 넷이 GND 하나뿐인 내층. 그 층의 다른 넷 트랙은 기준면을 끊음
+    znets = collections.defaultdict(set)
+    for z in b.Zones():
+        for l in z.GetLayerSet().CuStack() if not z.GetIsRuleArea() else ():
+            znets[l].add(z.GetNetname())
+    planes = [l for l, n in znets.items() if l not in (pcbnew.F_Cu, pcbnew.B_Cu) and all(map(is_gnd, n))]
+    cut = collections.defaultdict(float)
+    for t in tr:
+        if t.GetLayer() in planes and not is_gnd(t.GetNetname()):
+            cut[(b.GetLayerName(t.GetLayer()), t.GetNetname())] += mm(t.GetLength())
+    gnd_plane = dict(layers=[b.GetLayerName(l) for l in planes], cross=["%s %s %.1fmm" % (*k, v) for k, v in sorted(cut.items())])
+    return dict(gnd_plane=gnd_plane, outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
                 pad_numbers=pads_by_ref, back=sorted(f.GetReference() for f in b.GetFootprints() if f.IsFlipped()))
 
 

@@ -219,6 +219,10 @@ def check_geom(g, why):
     if g is None:
         return [res("배선 각도", SKIP, reason=why)]
     out = [judge("배선 각도", g["segments"], g["segments"], len(g["angle_bad"]), "", g["angle_bad"])]
+    gp = g.get("gnd_plane")
+    if gp and gp["layers"]:
+        out.append(judge("GND 내층 신호선", len(gp["layers"]), len(gp["layers"]), len(gp["cross"]),
+                         "기준면이 끊김, 바깥층으로 옮길 것 (packs/4layer.md)" if gp["cross"] else "", gp["cross"]))
     ps = g["pairs"]
     if ps:
         done = [p for p in ps if p["measured"]]
@@ -247,7 +251,7 @@ MAINS_OK = re.compile(r"상용 교류\s*[:：]\s*허용")  # design-spec.md 에 
 
 def applied_packs(layers, names, text):
     return [p for p, on in (("4layer", layers > 2), ("diffpair-usb", bool(diff_pairs(names))),
-                            ("rf-module", bool(re.search(r'\(footprint "RF_Module:', text)))) if on]
+                            ("rf-module", bool(re.search(r'\(footprint "RF_Module:', text))), ("ethernet", bool(re.search(r'\(footprint "[^"]*RJ45', text)))) if on]
 
 
 # 15-2. 핀-패드 번호 대조: comps = [(참조, 핀 번호 목록, 보드 제외 여부)], pads = {참조: 패드 번호 목록}
@@ -394,6 +398,9 @@ def selftest():
     assert diff_pair_nets(["/USB_DN", "/USB_DP", "GND"]) == [("USB_D", "/USB_DP", "/USB_DN")]
     assert diff_pair_nets(["/USB_CONN_DP", "/USB_CONN_DM", "DM", "SW_M"]) == [("USB_CONN_D", "/USB_CONN_DP", "/USB_CONN_DM")]
     assert applied_packs(4, ["D+", "D-"], '(footprint "RF_Module:ESP32-S3-WROOM-1"') == ["4layer", "diffpair-usb", "rf-module"]
+    assert applied_packs(2, [], '(footprint "Connector_RJ:RJ45_Hanrun_HR911105A_Horizontal"') == ["ethernet"]
+    gp = dict(segments=1, angle_bad=[], pairs=[], gnd_plane=dict(layers=["In1.Cu"], cross=["In1.Cu /MDC 14.4mm"]))
+    assert [c["status"] for c in check_geom(gp, "")] == [PASS, FAIL] and len(check_geom({**gp, "gnd_plane": dict(layers=[], cross=[])}, "")) == 1
     assert applied_packs(2, ["SCL"], "") == [] and MAINS_OK.search("- 상용 교류: 허용 [사용자]") and not MAINS_OK.search("상용 교류 없음")
     c = [("U3", ["1", "2", "7", "10"], False), ("R1", ["1", "2"], False), ("H1", [], False), ("U9", ["1"], False), ("J1", ["1"], True), ("U4", ["1", "2"], False)]
     p = {"U3": ["1", "2", "3", "7"], "R1": ["1", "2", "3"], "H1": [""], "J1": [], "U4": ["2", "1", "EP"]}

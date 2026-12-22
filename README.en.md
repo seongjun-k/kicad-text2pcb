@@ -121,7 +121,7 @@ Manufacturing: JLCPCB assembly, 0603, Basic parts first
 | `zonestitch.py` | After a zone fill, plan vias (stitch.json) that join cut-off pieces (islands) of a zone net to the main pour on another layer where they overlap, and list the pads it could not join |
 | `current.py` | For a high-current path (net:from:to:amps): resistance, where the current crowds, current per via, estimated heating. Fails when it gets too hot or is not connected |
 | `review.py` | Pre-order electrical and fab review with the kicad-happy analyzers, release verdict summary |
-| `gate.py` | Release verdict in one command: ERC, DRC, unconnected, body overlap, outside outline, 3D models, placement, routing angle, diff-pair length difference, impedance, pin-pad numbers. Areas it could not check are marked "검사 없음" (not checked) |
+| `gate.py` | Release verdict in one command: ERC, DRC, unconnected, body overlap, outside outline, 3D models, placement, routing angle, diff-pair length difference, impedance, pin-pad numbers, signals that cut an inner GND plane. Areas it could not check are marked "검사 없음" (not checked) |
 | `impedance.py`, `boardcheck.py` | Diff-pair width and gap calculation; routing angle, diff-pair length difference and impedance measured on the finished board |
 | `stackup.py` | Write the stackup (thickness, permittivity) into a 4-layer board file |
 | `order.py`, `bom_xlsx.py`, `pins.py` | JLCPCB order folder (Gerber zip, BOM, CPL), Excel BOM and quote, pin map for firmware |

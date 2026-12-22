@@ -261,6 +261,25 @@ def t_current():
         check(rc == want and text in out, "%s A 종료 코드 %d (%d 기대), '%s' 없음: %s" % (amps, rc, want, text, tail(out, err)))
 
 
+def t_gnd_plane():
+    # 6-8) 4층으로 늘리고 In1.Cu 를 GND 존으로 채운 보드: 신호 트랙이 없으면 통과, In1.Cu 에 트랙을 놓으면 넷 이름이 잡힘
+    net, pads, _ = target()
+    pro = project()
+    pcb = pro.with_suffix(".kicad_pcb")
+    for args in (["set-layers", "4"], ["zone", "add", "--net", "GND", "--layer", "In1.Cu"]):
+        rc, o, e = sh(["kce", "-p", pro, "pcb", *args])
+        check(rc == 0, "kce pcb %s 실패: %s" % (args[0], tail(o, e)))
+    a = pad(pro, pads[0])["xy"]
+    for want in ([], ["In1.Cu %s" % net]):
+        rc, out, err = kpy(SCRIPTS / "boardcheck.py", pcb)
+        check(rc == 0, "boardcheck 종료 코드 %d: %s" % (rc, tail(out, err)))
+        gp = json.loads(out)["gnd_plane"]
+        check(gp["layers"] == ["In1.Cu"] and [c.rsplit(" ", 1)[0] for c in gp["cross"]] == want, "gnd_plane %s (%s 기대)" % (gp, want))
+        if not want:
+            rc, o, e = kpy(SCRIPTS / "route.py", plan_file(net, "In1.Cu", a, (a[0] + 1, a[1])), "--board", pcb)
+            check(rc == 0, "route.py 삽입 실패: %s" % tail(o, e))
+
+
 # 7. order.py 결과 폴더는 한 번만 만들어 bom_xlsx 항목이 씀. 만들지 못하면 order 항목이 실패로 잡히므로 bom_xlsx 는 건너뜀
 def order_dir():
     if "order" not in CACHE:
@@ -334,7 +353,7 @@ CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN,
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
          ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
          ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch),
-         ("통합 current.py", KCE, t_current)]
+         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane)]
 
 
 # 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수
