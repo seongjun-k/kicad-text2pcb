@@ -10,7 +10,8 @@
 #       FR4 위 1oz 트랙에서 IPC-2221 식보다 폭 0.5~3mm 에 약 1~2배 높게(안전 쪽으로) 나옴
 # 비아: 홀로 선 비아 기준 허용 전류(도금 단면을 IPC-2221 안쪽 도체 식에 넣음)와 비교해 참고로 알림. 넓은 동박 사이 비아는 더 견디므로 판정에는 쓰지 않음
 # 종료 코드: 0 허용 안 / 1 온도 상승 초과나 이어지지 않은 경로 / 2 실행 못 함 (numpy나 pcbnew 없음, 인자 오류)
-import sys, re, math, argparse
+# 실행한 인자는 보드 폴더의 current.json 에 적어 두고, gate.py 가 같은 경로로 다시 돌림
+import sys, os, re, json, math, argparse
 
 try:
     import numpy as np
@@ -391,6 +392,8 @@ def main(argv):
         print("%s 경로 %d개가 함께 흐를 때 최고 +%.0f°C (%.1f, %.1f), 허용 +%g°C (어림값, 부품 발열과 방열판 제외)" % (
             "FAIL" if hot else "PASS", len(a.path), total[iy, ix], x0 + (ix + 0.5) * c * h, y0 + (iy + 0.5) * c * h, a.rise))
         ok = ok and not hot
+    with open(os.path.join(os.path.dirname(os.path.abspath(a.board)), "current.json"), "w", encoding="utf-8") as f:
+        json.dump({"path": a.path, "oz": a.oz, "rise": a.rise, "grid": a.grid}, f, ensure_ascii=False, indent=1)
     return 0 if ok else 1
 
 

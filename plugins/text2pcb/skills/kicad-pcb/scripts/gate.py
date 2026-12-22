@@ -245,12 +245,12 @@ def check_geom(g, why):
     return out
 
 
-# 15-1. 보드 내용으로 적용 규칙 팩(packs/ 파일 이름)을 판별하는 함수. 전력 팩은 보드만으로 알 수 없어 넣지 않음
+# 15-1. 보드 내용으로 적용 규칙 팩(packs/ 파일 이름)을 판별하는 함수. 전력 팩은 전력 MOSFET 이 있을 때
 MAINS_OK = re.compile(r"상용 교류\s*[:：]\s*허용")  # design-spec.md 에 사용자가 연 사실을 적는 줄
 
 
 def applied_packs(layers, names, text):
-    return [p for p, on in (("4layer", layers > 2), ("diffpair-usb", bool(diff_pairs(names))),
+    return [p for p, on in (("power-stage", bool(power_fets(text))), ("4layer", layers > 2), ("diffpair-usb", bool(diff_pairs(names))),
                             ("rf-module", bool(re.search(r'\(footprint "RF_Module:', text))), ("ethernet", bool(re.search(r'\(footprint "[^"]*RJ45', text)))) if on]
 
 
@@ -316,6 +316,51 @@ def rule_changes(pro):
     return out
 
 
+# 15-6. 전력 MOSFET (참조 Q 로 시작, 방열 탭이 있는 패키지) 참조 목록을 보드 파일 글에서 찾는 함수
+POWER_FET = re.compile(r"TDSON|TSDSON|PowerPAK|LFPAK|PQFN|PowerDI|VSONP|D2PAK|TO-(?:220|247|25[12]|263)")
+
+
+def power_fets(text):
+    out = []
+    for b in re.split(r'\n\s*(?=\(footprint ")', text)[1:]:
+        ref = re.search(r'\(property "Reference" "(Q[^"]*)"', b)
+        if ref and POWER_FET.search(b.split('"', 2)[1]):
+            out.append(ref.group(1))
+    return sorted(out)
+
+
+# 15-7. 전류 경로: 전력 MOSFET 이 있으면 current.json 의 경로로 current.py 를 다시 돌림. 경로에 안 든 MOSFET 도 위반
+#       (선 하나가 전력 존을 잘라 비아 하나에 24A 가 몰린 보드를 다른 검사가 모두 통과시킴)
+def fets_left(fets, paths):
+    used = {r.strip().partition(".")[0] for p in paths for side in p.rsplit(":", 3)[1:3] for r in side.split(",")}
+    return [r for r in fets if r not in used]
+
+
+def check_current(pcb, text):
+    fets, name = power_fets(text), "전류 경로"
+    if not fets:
+        return []
+    try:
+        a = json.loads((pcb.parent / "current.json").read_text(encoding="utf-8"))
+        left = fets_left(fets, a["path"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return [judge(name, len(fets), len(fets), len(fets), "", ["current.py 를 돌린 기록 없음 (packs/power-stage.md 4절 6번)"])]
+    py, _ = kpaths.locate("python")
+    if not py:
+        return [res(name, SKIP, reason="KiCad 내장 Python 을 찾지 못함")]
+    cmd = [str(py), str(Path(__file__).with_name("current.py")), str(pcb)] + [x for p in a["path"] for x in ("--path", p)]
+    cmd += [x for k in ("oz", "rise", "grid") if a.get(k) is not None for x in ("--" + k, str(a[k]))]
+    try:
+        rc, out, err = sh(cmd)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [res(name, SKIP, reason="current.py 실패: %s" % str(e)[:80])]
+    if rc not in (0, 1):
+        return [res(name, SKIP, reason="current.py 실패: %s" % ((err or out).strip().splitlines() or ["출력 없음"])[-1][:80])]
+    last = [x.strip() for x in out.splitlines() if "FAIL" in x or x.startswith("PASS")]
+    items = (["경로에 없는 MOSFET: " + ", ".join(left)] if left else []) + (last if rc else [])
+    return [judge(name, len(fets), len(fets) - len(left), len(left) + rc, last[-1] if last and not rc else "", items)]
+
+
 # 16. 전체 실행: 검사 목록, 검사 없음 구간, 지표를 (checks, zones, values) 로 돌려주는 함수
 def run_all(pro):
     pcb, sch = pro.with_suffix(".kicad_pcb"), pro.with_suffix(".kicad_sch")
@@ -338,6 +383,8 @@ def run_all(pro):
     checks.append(check_layout(pcb, nfp))
     checks += check_geom(g, why)
     checks.append(check_pinpad(pro, g, why))
+    text = pcb.read_text(encoding="utf-8", errors="replace")
+    checks += check_current(pcb, text)
     zones = []
     if layers > 2:
         zones.append("내층·스택업 검사 없음 (구리 %d층)" % layers)
@@ -345,7 +392,7 @@ def run_all(pro):
         zones.append("차동쌍 길이·임피던스 검사 없음 (%s)" % ", ".join(diff_pairs(names)[:3]))
     values["copper_layers"] = layers
     spec = pro.parent / "design-spec.md"
-    values["packs"] = applied_packs(layers, names, pcb.read_text(encoding="utf-8", errors="replace"))
+    values["packs"] = applied_packs(layers, names, text)
     if spec.is_file() and MAINS_OK.search(spec.read_text(encoding="utf-8", errors="replace")):
         zones.append("고전압 구간 검사 없음 (상용 교류 허용, 연면 거리·퓨즈는 사람이 확인)")
     dru = pro.with_suffix(".kicad_dru")
@@ -407,6 +454,12 @@ def selftest():
     assert pinpad_mismatch(c, p) == (3, 1, ["U3 핀 10 → 패드 없음"])           # U9 는 보드에 없음, H1 핀 없음, J1 보드 제외, R1 의 여분 패드 3 은 허용
     assert pinpad_mismatch([("U1", ["9", "10", "2"], False)], {"U1": ["1"]})[2] == ["U1 핀 2, 9, 10 → 패드 없음"]
     assert pinpad_mismatch([], {}) == (0, 0, [])
+    fp = '\n\t(footprint "%s"\n\t\t(property "Reference" "%s"'
+    t = fp % ("Package_TO_SOT_SMD:TDSON-8-1", "Q2") + fp % ("Package_TO_SOT_SMD:SOT-23", "Q9") + fp % ("Package_TO_SOT_THT:TO-220-3_Vertical", "U1")
+    assert power_fets(t) == ["Q2"] and applied_packs(2, [], t) == ["power-stage"]
+    assert fets_left(["Q1", "Q2", "Q3"], ["/PH_A:Q1,Q2.5:J3:35"]) == ["Q3"]
+    with tempfile.TemporaryDirectory() as d:
+        assert check_current(Path(d) / "b.kicad_pcb", t)[0]["status"] == FAIL and check_current(Path(d) / "b.kicad_pcb", "") == []
     assert "적용 규칙 팩: 4layer" in render("x", [], [], "통과", ["4layer"])
     assert render("x", [res("c", FAIL, items=["i"] * 3)] * 20, [], "실패")[-1] == REPORT_LANG
     assert render("x", [], [], "통과")[1] == REPORT_LANG
