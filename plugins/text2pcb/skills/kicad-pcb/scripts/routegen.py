@@ -33,6 +33,9 @@
 #   → 위가 모두 실패한 연결은 격자 탐색: 0.1mm 전역 격자 위 가중 A*(8방향, 꺾임 45° 이하, 층 바꿈은 비아 비용. 최단 경로는 아님)
 #     양 끝은 끝점에서 곧게 나온 뒤 짧게 꺾어 격자에 잇고, 정확한 충돌 검사를 다시 통과한 경로만 채택. 못 찾으면 실패로 남김 (--no-maze 로 끔)
 #     끝점에서 0.1mm 도 곧게 못 나오는 패드(좁은 패드 열 사이가 간격에 막힘)는 격자 탐색도 못 함
+# 겹침 조정: 한 번 그려서 남는 연결이나 팬아웃이 있으면, 겹침을 허용하고 모두 그린 뒤 겹친 칸의 비용을 회차마다 올려 서로 비키게 함
+#   (먼저 그린 이웃 핀이 통로를 차지해 가운데 핀이 갇히는 것을 풂). 존 넷 팬아웃 비아 자리도 함께 정함 (최대 약 120초: NEGO_SECONDS)
+#   비아 자리가 없는 팬아웃 패드는 가까운 같은 넷 비아에 트랙으로 이음. 그래도 남으면 아래 방법으로도 그려 보고 덜 남는 쪽을 씀
 # 뜯어 다시 그리기: 못 만든 연결이 팬아웃만 있는 판에서는 그려지면, 그 경로와 부딪히는 먼저 그린 연결(2개 → 4개 → 6개 이하 순)을 지우고
 #   못 만든 연결을 먼저 그린 뒤 지운 연결을 다시 그림. 모두 다시 그려질 때만 채택하고, 아니면 되돌림 (최대 약 90초 더 걸림: RIPUP_SECONDS)
 #   혼자 그린 경로는 보통 후보를 먼저 쓰고, 안 되면 다른 넷 경로가 지나는 칸에 비용을 더한 격자 탐색 경로로 다시 시도
@@ -80,6 +83,16 @@ STITCH_R = 0.95              # 이음 비아를 둘 신호 비아 중심 거리 
 CLOCK_NETS = re.compile(r"XTAL|XIN|XOUT|OSC|CLK|SCK", re.I)  # 비아 없는 경로를 먼저 찾는 넷 이름
 SMOOTH_REACH = 60            # 계단 정리에서 한 번에 건너뛰어 보는 최대 점 수 (실행 시간 상한)
 MAZE_SOFT = 1.0              # 뜯을 연결을 고를 때 다른 넷 경로가 지나는 칸에 더하는 비용 [mm 길이 환산] (칸 0.1mm 의 10배, 트랙 하나 가로지르기 ≈ 6mm 우회, 임의 값)
+FAN_SHARE = 3.0              # 비아 자리가 없는 팬아웃 패드를 이을 같은 넷 비아까지의 최대 거리 [mm] (임의 값)
+NEGO_ITERS = 60              # 겹침 조정 최대 회차 (임의 값)
+NEGO_SECONDS = 120           # 겹침 조정 시간 상한 [s] (임의 값)
+NEGO_PRES = (0.1, 1.4, 3.0)  # 겹친 칸 비용 [mm 길이 환산]: 첫 회차 값, 회차마다 곱하는 배수, 상한 (임의 값)
+NEGO_KICK = 4                # 겹친 쌍이 이 회차 동안 안 줄 때마다 모든 연결을 다시 그림 (임의 값)
+NEGO_STALL = 14              # 겹친 쌍이 이 회차 동안 안 줄면 멈춤 (임의 값)
+NEGO_HIST = 0.1              # 회차마다 아직 겹치는 칸에 쌓는 비용 [mm 길이 환산] (임의 값)
+NEGO_VIA = 5.0               # 비아 자리가 겹칠 때 칸 비용 배수 (트랙 하나 가로지르기 ≈ 7칸, 임의 값)
+NEGO_HW = 2.0                # 겹침 조정 때 격자 탐색 휴리스틱 가중치 (임의 값)
+NEGO_SLACK = 0.3             # 겹침 조정 때 같은 칸에 이만큼 더 비싸게 온 상태를 버림 [mm 길이 환산] (임의 값)
 PH_CELL = 1.0                # plan_hit 칸 색인 한 칸 크기 [mm]
 PH_MIN = 64                  # plan_hit 이 칸 색인을 쓰는 최소 항목 수 (작은 목록은 그냥 훑는 게 빠름, 임의 값)
 EP_MIN = 1.0                 # 노출 패드/탭으로 보는 패드 짧은 변 최소 [mm] (QFN 핀 0.2~0.3, RP2040 노출 패드 3.2)
@@ -275,7 +288,8 @@ def turn_ok(d1, d2):
 
 
 def maze_route(a, la, b, lb, layers, cell_free, via_ok, stub, pitch=MAZE_PITCH, margin=MAZE_MARGIN, via_cost=MAZE_VIA_COST,
-               max_expand=MAZE_EXPAND, reach=MAZE_REACH, via_step=MAZE_VIA_STEP, hw=MAZE_HW, cell_cost=None):
+               max_expand=MAZE_EXPAND, reach=MAZE_REACH, via_step=MAZE_VIA_STEP, hw=MAZE_HW, cell_cost=None,
+               leg_cost=None, via_extra=None, stubs=None, slack=math.inf):
     # 1-10. 전역 격자(칸 (i, j) = (i*pitch, j*pitch) [mm]) 위 A* 로 a(층 집합 la) → b(층 집합 lb) 를 잇는 함수. via_route 와 같은 모양으로 돌려줌
     #       ([(층, 경로)...], [비아 위치...]) 또는 None. layers 는 경로에 쓸 수 있는 층, cell_free(층, i, j) 는 칸 중심에 선 트랙이 안 막히면 True
     #       via_ok(점) 는 비아를 둘 수 있으면 True (None 이면 층을 안 바꿈). stub(층, p, q) 는 p → q 를 정확히 검사한 단순 후보 경로 목록(짧은 순)
@@ -296,7 +310,9 @@ def maze_route(a, la, b, lb, layers, cell_free, via_ok, stub, pitch=MAZE_PITCH, 
         dx, dy = abs(i * pitch - b[0]), abs(j * pitch - b[1])
         return dx + dy - (2 - s2) * min(dx, dy)
     SEED, heap, n = 9, [], 0
-    best, par, spath, stubs = {}, {}, {}, {}
+    best, par, spath = {}, {}, {}
+    stubs = {} if stubs is None else stubs
+    leg = lambda li, s: sum(math.dist(p, q) for p, q in zip(s, s[1:])) + (leg_cost(layers[li], s) if leg_cost else 0)
 
     def stubs_of(li, p, q):
         k = (li, p, q)
@@ -319,6 +335,8 @@ def maze_route(a, la, b, lb, layers, cell_free, via_ok, stub, pitch=MAZE_PITCH, 
                     par[(i, j, li, SEED)] = None
                     push((i, j, li, SEED), g)
     vmemo, expanded = {}, 0
+    cells, low = [{} for _ in layers], {}        # 층별 칸 값 기억(-1 막힘, 아니면 들어가는 비용), 칸마다 지금까지 가장 싼 비용
+    step = (pitch, pitch * s2)
     while heap:
         f, _, g, key, goal = heapq.heappop(heap)
         if goal:                                 # 도착 stub 까지 붙은 완성 경로가 가장 싼 것으로 나옴
@@ -333,7 +351,7 @@ def maze_route(a, la, b, lb, layers, cell_free, via_ok, stub, pitch=MAZE_PITCH, 
         if d == SEED:                            # a 에서 이 칸까지 정확한 stub 이 있어야 출발점이 됨. 끝 방향마다 상태가 하나
             for s in stubs_of(li, a, c):
                 sd = dir_of(s[-2], s[-1]) if len(s) > 1 else 8
-                k2, gs = (i, j, li, sd), sum(math.dist(p, q) for p, q in zip(s, s[1:]))
+                k2, gs = (i, j, li, sd), leg(li, s)
                 if gs < best.get(k2, math.inf) - EPS:
                     best[k2], par[k2], spath[k2] = gs, None, s
                     push(k2, gs)
@@ -341,26 +359,39 @@ def maze_route(a, la, b, lb, layers, cell_free, via_ok, stub, pitch=MAZE_PITCH, 
         if li in ends and math.dist(c, b) <= reach:
             for s in stubs_of(li, c, b):
                 if turn_ok(d, dir_of(s[0], s[1]) if len(s) > 1 else 8):
-                    push(key, g + sum(math.dist(p, q) for p, q in zip(s, s[1:])), s)
+                    push(key, g + leg(li, s), s)
         for nd in (range(8) if d == 8 else ((d - 1) % 8, d, (d + 1) % 8)):
             ni, nj = i + DIRS8[nd][0], j + DIRS8[nd][1]
-            if not (i0 <= ni <= i1 and j0 <= nj <= j1) or not cell_free(lay, ni, nj):
+            if not (i0 <= ni <= i1 and j0 <= nj <= j1):
+                continue
+            c2 = (ni, nj)
+            v = cells[li].get(c2)
+            if v is None:
+                v = cells[li][c2] = (cell_cost(lay, ni, nj) if cell_cost else 0) if cell_free(lay, ni, nj) else -1
+            if v < 0:
                 continue
             k2 = (ni, nj, li, nd)
-            g2 = g + pitch * (s2 if nd % 2 else 1) + (MAZE_TURN if d != 8 and nd != d else 0) + (cell_cost(lay, ni, nj) if cell_cost else 0)
+            g2 = g + step[nd & 1] + (MAZE_TURN if d != 8 and nd != d else 0) + v
             if g2 < best.get(k2, math.inf) - EPS:
+                k3 = (ni, nj, li)
+                m = low.get(k3, math.inf)
+                if g2 > m + slack:               # 같은 칸에 다른 방향으로 훨씬 싸게 온 상태가 있으면 버림
+                    continue
+                if g2 < m:
+                    low[k3] = g2
                 best[k2], par[k2] = g2, key
                 push(k2, g2)
         pk = par.get(key)
         if via_ok and len(layers) > 1 and i % via_step == 0 and j % via_step == 0 and not (pk and pk[0] == i and pk[1] == j):
+            vc = via_cost + (via_extra(i, j) if via_extra else 0)
             for l2 in range(len(layers)):
                 k2 = (i, j, l2, d)
-                if l2 != li and g + via_cost < best.get(k2, math.inf) - EPS and cell_free(layers[l2], i, j):
+                if l2 != li and g + vc < best.get(k2, math.inf) - EPS and cell_free(layers[l2], i, j):
                     if c not in vmemo:
                         vmemo[c] = via_ok(c)
                     if vmemo[c]:
-                        best[k2], par[k2] = g + via_cost, key
-                        push(k2, g + via_cost)
+                        best[k2], par[k2] = g + vc, key
+                        push(k2, g + vc)
     return None
 
 
@@ -610,8 +641,130 @@ def plan_items(routes, vias):
     return out + [("via", v["net"], None, (v["x"], v["y"]), None, v["d"]) for v in vias]
 
 
-def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozenset(), pre=None, maze=None, stats=None, ripup=RIPUP_CAPS, longest=False, first=frozenset()):
-    # 2-9. 연결들을 짧은 것부터(longest 면 긴 것부터) 그려 (routes, vias, 실패 목록)을 돌려주는 함수. first 에 든 (넷, 끝A 이름, 끝B 이름)은 맨 앞
+class Nego:
+    # 2-8-1. 겹침 조정용 점유표: 연결마다 지금 경로가 막는 칸을 넷별 개수로 두고, 다른 넷과 겹치는 칸의 비용을 돌려줌
+    def __init__(self, clr_of, cu, pitch=MAZE_PITCH):
+        self.clr_of, self.cu, self.pitch = clr_of, cu, pitch
+        self.items, self.maps, self.stamp, self.hist, self.memo = {}, {}, {}, {}, {}
+        self.pres = NEGO_PRES[0]
+
+    def cells(self, w, ck, it):  # 폭 w 트랙(또는 지름 w 비아)의 중심이 서면 항목 it 와 간격이 모자라는 칸 목록
+        k = (w, ck, it)
+        if k not in self.stamp:
+            kind, n2, _, p, q, sw = it
+            q, R, a = p if kind == "via" else q, w / 2 + max(ck, self.clr_of(n2)) + sw / 2, self.pitch
+            self.stamp[k] = [(i, j) for i in range(math.ceil((min(p[0], q[0]) - R) / a), math.floor((max(p[0], q[0]) + R) / a) + 1)
+                             for j in range(math.ceil((min(p[1], q[1]) - R) / a), math.floor((max(p[1], q[1]) + R) / a) + 1)
+                             if pt_seg((i * a, j * a), p, q) < R]
+        return self.stamp[k]
+
+    def mark(self, key, m, its, d):
+        lay, w, ck = key
+        for it in its:
+            if it[0] == "seg" and it[2] != lay:
+                continue
+            for c in self.cells(w, ck, it):
+                e = m.setdefault(c, {})
+                e[it[1]] = e.get(it[1], 0) + d
+                if not e[it[1]]:
+                    del e[it[1]]
+
+    def put(self, k, its):  # 연결 k 의 경로 항목을 its 로 바꿈
+        for key, m in self.maps.items():
+            self.mark(key, m, self.items.get(k, ()), -1)
+            self.mark(key, m, its, 1)
+        self.items[k] = its
+
+    def map(self, lay, w, ck):
+        key = (lay, w, ck)
+        if key not in self.maps:
+            self.maps[key] = {}
+            for its in self.items.values():
+                self.mark(key, self.maps[key], its, 1)
+        return self.maps[key]
+
+    def path_cells(self, pts):
+        a, out = self.pitch, []
+        for p, q in zip(pts, pts[1:]):
+            n = max(1, round(math.dist(p, q) / a))
+            out += [(round((p[0] + (q[0] - p[0]) * k / n) / a), round((p[1] + (q[1] - p[1]) * k / n) / a)) for k in range(1, n + 1)]
+        return out
+
+    def costs(self, net, w, ck, vd, layers):  # (칸 비용, 경로 비용, 비아 비용) 함수
+        ms, vm, hist, pres = {l: self.map(l, w, ck) for l in layers}, [self.map(l, vd, ck) for l in self.cu], self.hist, self.pres
+
+        def cell(lay, i, j):
+            e = ms[lay].get((i, j))
+            return ((len(e) - (net in e)) * pres if e else 0) + hist.get((lay, i, j), 0)
+
+        def via(i, j):
+            return NEGO_VIA * pres * sum(len(e) - (net in e) for m in vm for e in (m.get((i, j)),) if e)
+        return cell, lambda lay, pts: sum(cell(lay, i, j) for i, j in self.path_cells(pts)), via
+
+
+def clashes(its, clr_of):
+    # 2-8-2. 연결별 항목 목록 {번호: [항목]} 에서 간격이 모자라는 연결 쌍을 {번호: {번호...}} 로 돌려주는 함수
+    out, grid = {}, {}
+    for k, L in its.items():
+        for it in L:
+            q, h = it[4] if it[0] == "seg" else it[3], it[5] / 2 + clr_of(it[1])
+            for gx in range(math.floor(min(it[3][0], q[0]) - h), math.floor(max(it[3][0], q[0]) + h) + 1):
+                for gy in range(math.floor(min(it[3][1], q[1]) - h), math.floor(max(it[3][1], q[1]) + h) + 1):
+                    grid.setdefault((gx, gy), []).append((k, it))
+    seen = set()
+    for L in grid.values():
+        for x, (k, a) in enumerate(L):
+            for m, b in L[x + 1:]:
+                if k == m or a[1] == b[1] or (k, m) in seen or (a[0] == "seg" == b[0] and a[2] != b[2]):
+                    continue
+                if plan_hit(a, [b], clr_of):
+                    seen |= {(k, m), (m, k)}
+                    out.setdefault(k, set()).add(m)
+                    out.setdefault(m, set()).add(k)
+    return out
+
+
+def negotiate(order, route, nego, clr_of):
+    # 2-8-3. 겹침을 허용하고 모든 연결을 그린 뒤, 겹친 칸의 비용을 회차마다 올려 겹친 연결만 다시 그리는 함수. 겹친 쌍이 가장 적은 회차의 {번호: 경로}
+    #        route(번호, 회차) 는 보드 항목과 팬아웃만 막힌 것으로 보고 nego 비용으로 그린 (경로 목록, 비아 목록, True) 또는 None
+    t_end, paths, dead, best, bad, since = time.monotonic() + NEGO_SECONDS, {}, set(), None, None, 0
+    for n in range(NEGO_ITERS):
+        kick = since and since % NEGO_KICK == 0
+        for k in [k for k in order if k not in dead and (bad is None or kick or k in bad)]:
+            old = nego.items.get(k, [])
+            nego.put(k, [])
+            got = route(k, n)
+            if got is None:  # 처음부터 못 그리면 빼고, 그린 적이 있으면 그 경로를 그대로 둠
+                nego.put(k, old)
+                if k not in paths:
+                    dead.add(k)
+                continue
+            paths[k] = got
+            nego.put(k, plan_items(got[0], got[1]))
+            if time.monotonic() > t_end:
+                break
+        bad = clashes({k: nego.items[k] for k in paths}, clr_of)
+        pairs = sum(map(len, bad.values())) // 2
+        if best is None or pairs < best[0]:
+            best, since = (pairs, dict(paths), bad), 0
+        else:
+            since += 1
+        if not bad or since >= NEGO_STALL or time.monotonic() > t_end:
+            break
+        for k in bad:
+            for r in paths[k][0]:
+                w, ck = round(r["width"], 4), clr_of(r["net"])
+                m = nego.map(r["layer"], w, ck)
+                for c in set(nego.path_cells(r["pts"])):
+                    e = m.get(c)
+                    if e and len(e) > (r["net"] in e):
+                        nego.hist[(r["layer"],) + c] = nego.hist.get((r["layer"],) + c, 0) + NEGO_HIST
+        nego.pres = min(nego.pres * NEGO_PRES[1], NEGO_PRES[2])
+    return best[1], best[2]
+
+
+def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozenset(), pre=None, maze=None, stats=None, ripup=RIPUP_CAPS, nego=None, fans=(), ffails=None):
+    # 2-9. 연결들을 짧은 것부터 그려 (routes, vias, 실패 목록)을 돌려주는 함수
     #      conns = [(넷, 폭, 끝A, 끝B)], 끝 = (이름, (x, y), 층 집합)
     #      blocked_board(net, layer, w, p1, p2) 는 보드 기존 항목·금지영역과 충돌하면 True, force 는 --layer 값
     #      via = None 이면 비아 안 씀. 있으면 {"layers": 구리 층 목록, "size": 넷 → (지름, 드릴), "h2h": 구멍끼리 최소 간격 [mm],
@@ -670,11 +823,106 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
     def flat(done):  # 그린 연결들 → (routes, vias), 팬아웃이 앞
         return (pre_r + [r for g in done.values() for r in g[0]], pre_v + [v for g in done.values() for v in g[1]])
 
-    order = sorted(range(len(conns)), key=lambda i: ((conns[i][0], conns[i][2][0], conns[i][3][0]) not in first,
-                                                   -math.dist(conns[i][2][1], conns[i][3][1]) if longest else math.dist(conns[i][2][1], conns[i][3][1])))
+    order = sorted(range(len(conns)), key=lambda i: math.dist(conns[i][2][1], conns[i][3][1]))
     done, why = {}, {}
     placed, vias = plan_items(pre_r, pre_v), list(pre_v)
+    if nego and maze and via and not force:
+        # 2-9-2. 겹침 조정으로 먼저 그리고, 정확한 검사를 통과한 것만 채택. 나머지는 아래에서 보통 방법과 뜯어 다시 그리기로
+        #        fans(존 넷 팬아웃)도 함께 조정함: 먼저 고정하면 촘촘한 IC 핀 앞을 비아가 막음. 번호 -1-f 로 둠
+        chk, hard, spots = {}, [], {}
+
+        def fan_route(f):
+            net, w0, pads = fans[f]
+            d, drill = via["size"](net)
+            if f not in spots:  # 보드 항목에 안 막힌 후보 (층, 패드 중심, 비아 위치, 폭, 시도 순서)
+                spots[f] = []
+                for name, xy, lays, half, body, _ in pads:
+                    lay, w = next(iter(lays)), round(min(w0, 2 * min(half)), 4)
+                    blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, [], [])
+                    if 2 * min(half) >= FAN_IN_PAD * d and via_ok(xy):
+                        spots[f].append((None, xy, xy, w))
+                    spots[f] += [(lay, xy, v, w) for v in fan_spots(xy, half, body, 2 * min(half) < d) if via_ok(v) and not blocked(lay, xy, v)]
+            best = None
+            for k, (lay, xy, v, w) in enumerate(spots[f]):
+                _, leg, ve = nego.costs(net, w, clr_of(net), round(d, 4), [lay] if lay else [])
+                c = k * 0.02 + ve(round(v[0] / nego.pitch), round(v[1] / nego.pitch)) + (leg(lay, [xy, v]) if lay else 0)
+                if best is None or c < best[0]:
+                    best = (c, lay, xy, v, w)
+            if best is None:
+                return None
+            _, lay, xy, v, w = best
+            return [{"net": net, "layer": lay, "width": w, "pts": [list(xy), list(v)]}] if lay else [], [{"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill}], False
+
+        def soft_route(i, n):
+            if i < 0:
+                return fan_route(-1 - i)
+            net, w, pa, pb = conns[i]
+            la, lb = pa[2] - avoid, pb[2] - avoid
+            if not la or not lb:
+                return None
+            if i not in chk:
+                chk[i] = checkers(net, w, blocked_board, clr_of, via, hard, [])
+            blocked, via_ok = chk[i]
+            d, drill = via["size"](net)
+            # 먼 연결은 가중치가 낮으면 탐색 상한에 걸리므로 가중치를 올려 다시 (시험 보드 8개에서 못 닿은 33개 중 대부분)
+            for vo, hw in [(None, NEGO_HW), (None, MAZE_HW)] * (bool(CLOCK_NETS.search(net)) and n < 8) + [(via_ok, NEGO_HW), (via_ok, MAZE_HW)]:
+                got = maze(net, w, pa[1], la, pb[1], lb, vlayers, vo, blocked, hard, nego=(nego, i), hw=hw)
+                if got and legs_ok(got[0], got[1], pa[1], pb[1], blocked, vo, drill + via["h2h"]):
+                    return ([{"net": net, "layer": lay, "width": w, "pts": [list(p) for p in path]} for lay, path in got[0]],
+                            [{"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill} for v in got[1]], True)
+            got = one(conns[i], hard, []) if n == 0 else None
+            return None if isinstance(got, str) else got
+        rank = {i: k for k, i in enumerate([-1 - f for f in range(len(fans))] + order)}
+        paths, bad = negotiate(list(rank), soft_route, nego, clr_of)
+        pre_r, pre_v, placed, vias, shared = [], [], [], [], []
+        for i in sorted(paths, key=lambda i: (len(bad.get(i, ())), rank[i])):
+            rs, vs, _ = paths[i]
+            net = conns[i][0] if i >= 0 else fans[-1 - i][0]
+            blocked, via_ok = checkers(net, rs[0]["width"] if rs else 0, blocked_board, clr_of, via, placed, vias)
+            if all(not blocked(r["layer"], tuple(p), tuple(q)) for r in rs for p, q in zip(r["pts"], r["pts"][1:])) and all(via_ok((v["x"], v["y"])) for v in vs):
+                if i >= 0:
+                    done[i] = paths[i]
+                else:
+                    pre_r += rs
+                    pre_v += vs
+                    spots.pop(-1 - i)
+                placed += plan_items(rs, vs)
+                vias += vs
+        for f in sorted(set(range(len(fans))) & (set(spots) | {f for f in range(len(fans)) if -1 - f not in paths})):  # 자리를 못 얻은 팬아웃은 남은 자리에
+            net, w0, pads = fans[f]
+            for lay, xy, v, w in spots.get(f, ()):
+                blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
+                if via_ok(v) and not (lay and blocked(lay, xy, v)):
+                    d, drill = via["size"](net)
+                    rs, vs = [{"net": net, "layer": lay, "width": w, "pts": [list(xy), list(v)]}] if lay else [], [{"net": net, "x": v[0], "y": v[1], "d": d, "drill": drill}]
+                    pre_r += rs
+                    pre_v += vs
+                    placed += plan_items(rs, vs)
+                    vias += vs
+                    break
+            else:  # 새 비아 자리가 없으면 가까운 같은 넷 비아(이미 면에 닿음)에 트랙으로 이음
+                near = sorted((math.dist(xy, (o["x"], o["y"])), k, (o["x"], o["y"]), next(iter(lays)), xy, round(min(w0, 2 * min(half)), 4))
+                              for k, o in enumerate(vias) if o["net"] == net for _, xy, lays, half, _, _ in pads)
+                for dist, _, v, lay, xy, w in near:
+                    if dist > FAN_SHARE:
+                        near = []
+                        break
+                    blocked, _ = checkers(net, w, blocked_board, clr_of, via, placed, vias)
+                    path = first_free(xy, v, lambda p, q: blocked(lay, p, q))
+                    if path:
+                        rs = [{"net": net, "layer": lay, "width": w, "pts": [list(p) for p in path]}]
+                        shared += rs
+                        placed += plan_items(rs, [])
+                        break
+                else:
+                    near = []
+                if not near:
+                    ffails.append((net, ",".join(p[0] for p in pads), "둘 곳 없음"))
+        pre_r += shared
+        nego.nfan = (len(pre_r), len(pre_v))
     for i in order:
+        if i in done:
+            continue
         got = one(conns[i], placed, vias)
         if isinstance(got, str):
             why[i] = got
@@ -982,6 +1230,21 @@ def selftest():
     for k in range(200):
         it = ("seg", "N%d" % (k % 9), "F.Cu", rp(), rp(), 0.2) if k % 2 else ("via", "N%d" % (k % 9), None, rp(), None, 0.6)
         assert plan_hit(it, many, lambda n: 0.15) == any(plan_gaps([it, o], lambda n: 0.15) for o in many if o[1] != it[1]), it
+    # 3-9. 겹침 조정: 둘 다 짧은 길(y=0)을 고르면 겹치므로 비용이 오르며 하나가 옆길로 비킴, 경로를 빼면 점유표가 빔
+    ng, clr = Nego(lambda n: 0.15, ["F.Cu"]), lambda n: 0.15
+
+    def lane(k, n):
+        net = "AB"[k]
+        leg = ng.costs(net, 0.2, 0.15, 0.6, ["F.Cu"])[1]
+        cand = [[[0, 0], [3, 0]], [[0, 0.5 + k], [3, 0.5 + k]]]
+        pts = min(cand, key=lambda c: 3 + c[0][1] + leg("F.Cu", c))
+        return [{"net": net, "layer": "F.Cu", "width": 0.2, "pts": pts}], [], True
+    assert clashes({0: plan_items(lane(0, 0)[0], []), 1: plan_items(lane(1, 0)[0], [])}, clr) == {0: {1}, 1: {0}}
+    got, bad = negotiate([0, 1], lane, ng, clr)
+    assert not bad and len({g[0][0]["pts"][0][1] for g in got.values()}) == 2, (got, bad)
+    ng.put(0, [])
+    ng.put(1, [])
+    assert not any(e for m in ng.maps.values() for e in m.values())
     print("selftest 통과")
 
 
@@ -1347,9 +1610,11 @@ def run(argv):
                                        for e1, e2 in near_edges(p[0], p[1], p[0], p[1], w / 2 + edge_clr + MAZE_SLACK)))
         return edge_memo[k]
 
-    def maze_fn(net, w, a, la, b2, lb, layers, via_ok, blocked, placed, soft=None):
+    def maze_fn(net, w, a, la, b2, lb, layers, via_ok, blocked, placed, soft=None, nego=None, hw=NEGO_HW):
         ck, wk, vd = clr_of(net), round(w, 4), round(via_size(net)[0], 4)
         maps, smaps = {}, {}
+        nc = nego[0].costs(net, wk, ck, vd, layers) if nego else None
+        keep = nego[0].memo.setdefault((nego[1], via_ok is None), ({}, {})) if nego else ({}, None)
         for lay in layers if soft is not None else ():  # soft 항목 점유 격자 (보드 항목 없이)
             m = soft_occ.setdefault((lay, wk, ck), {"base": {}, "cells": None, "done": 0, "src": None})
             occ_sync(m, lay, wk, ck, soft)
@@ -1385,7 +1650,7 @@ def run(argv):
                         return False
             return True
 
-        rays_memo = {}
+        rays_memo = keep[0]
 
         def rays(lay, x):  # x 에서 8방향으로 0.1mm 씩 늘린 곧은 직선 중 정확한 검사를 통과하는 끝점 (MAZE_REACH 까지, 막히면 그 방향 끝)
             if (lay, x) not in rays_memo:
@@ -1425,6 +1690,10 @@ def run(argv):
             return ok
         if not (any(rays(l, a) for l in layers if l in la) and any(rays(l, b2) for l in layers if l in lb)):
             return None                     # 한쪽 끝점에서 0.1mm 도 곧게 못 나오면(패드 열 사이가 간격에 막힘) 격자까지 닿을 길이 없음
+        if nego:
+            cost = nc[0] if not ref else lambda lay, i, j: nc[0](lay, i, j) + (MAZE_REF * pitch if lay == ref else 0)
+            return maze_route(a, la, b2, lb, layers, cell_free, vok if via_ok else None, stub, pitch, hw=hw,
+                              cell_cost=cost, leg_cost=nc[1], via_extra=nc[2], stubs=keep[1], slack=NEGO_SLACK)
         return maze_route(a, la, b2, lb, layers, cell_free, vok if via_ok else None, stub, pitch,
                           cell_cost=soft_cost if soft is not None or ref else None)
 
@@ -1436,20 +1705,22 @@ def run(argv):
     ref = "B.Cu" if len(cu_names) == 2 and any(not z.GetIsRuleArea() and z.IsOnLayer(pcbnew.B_Cu) for z in b.Zones()) else None
     fr, fv, ffails = fan_all(fans, blocked_board, clr_of, via) if fans else ([], [], [])
     stats = {}
-    routes, vias, fails = route_all(conns, blocked_board, clr_of, force, via, planes, (fr, fv),
-                                    None if "--no-maze" in argv else maze_fn, stats)
-    if fails:  # 남으면 긴 것부터 한 번 더 그려 덜 남는 쪽 (사례 2, 3, 4 시험 보드 6개 못 만든 연결 15 → 10, 그 보드만 시간 2배, 2026-12-19 측정)
-        st2 = {}
-        alt = route_all(conns, blocked_board, clr_of, force, via, planes, (fr, fv),
-                        None if "--no-maze" in argv else maze_fn, st2, longest=True)
-        if len(alt[2]) < len(fails):
-            (routes, vias, fails), stats = alt, st2
-    if fails:  # 그래도 남으면 남은 연결을 맨 앞에 두고 한 번 더 (시험 보드 4개 못 만든 연결 14 → 12, 남는 보드만 시간 +20~130초, 2026-12-21 측정)
-        st3 = {}
-        alt = route_all(conns, blocked_board, clr_of, force, via, planes, (fr, fv),
-                        None if "--no-maze" in argv else maze_fn, st3, first=frozenset(f[:3] for f in fails))
-        if len(alt[2]) < len(fails):
-            (routes, vias, fails), stats = alt, st3
+    no_maze = "--no-maze" in argv
+    mz, args = None if no_maze else maze_fn, (conns, blocked_board, clr_of, force, via, planes)
+    nego_on = not no_maze and via and not force
+    # 4-3-2. 먼저 뜯지 않고 한 번 그려 다 되면 끝. 남으면 겹침 조정, 그래도 남으면 뜯어 다시 그리기 결과와 견주어 덜 남는 쪽
+    #        시험 보드 15개 못 만든 연결+팬아웃 53 → 30 (RP2040 8개 46 → 22, 우노 5개 7 → 8, 2026-12-22 측정)
+    routes, vias, fails = route_all(*args, (fr, fv), mz, stats, ripup=() if nego_on else RIPUP_CAPS)
+    if nego_on and (fails or ffails):
+        def left(r):
+            return len(r[0][2]) + len(r[2])
+        ng, st2, lost = Nego(clr_of, cu_names), {}, []
+        got = route_all(*args, None, mz, st2, nego=ng, fans=fans, ffails=lost)
+        cand = [(got, st2, lost, got[0][:ng.nfan[0]], got[1][:ng.nfan[1]])]
+        if left(cand[0]):
+            st3 = {}
+            cand.append((route_all(*args, (fr, fv), mz, st3), st3, ffails, fr, fv))
+        (routes, vias, fails), stats, ffails, fr, fv = min(cand, key=left)
     # 4-4-0. 계단 정리: 다 그린 뒤 경로마다 나머지 plan 항목을 장애물로 두고 직선/한 번 꺾임으로 줄임 (어느 연결을 그릴지는 그대로)
     nf = len(fr)
     for i in range(nf, len(routes)):
