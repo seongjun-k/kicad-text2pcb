@@ -20,7 +20,7 @@
 Orca 는 선택 사항이다. 없으면 브라우저가 필요한 경로(ds 의 DigiKey·JLCPCB, price)는 "건너뜀(Orca 없음)"을 출력하고 계속한다.
 부품 DB 위치: 환경변수 KICAD_PARTS_DB → 위 폴더 중 kicad-parts/ 가 있는 곳 → text2pcb 플러그인이 설치된 프로젝트 루트(.claude/settings.json) → 현재 폴더
 """
-import sys, os, re, csv, json, glob, tempfile, subprocess, urllib.request, urllib.parse
+import sys, os, re, csv, json, glob, time, tempfile, subprocess, urllib.request, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
@@ -29,7 +29,12 @@ import kpaths
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-JLC_THREADS = 6  # jlc --each 동시 조회 수 (Orca 대체 조회 4개 순차 32s → 동시 12s, 2026-12-18 측정. 6 은 임의 값)
+TABS = Path(tempfile.gettempdir()) / "text2pcb_tabs"  # 지금 연 Orca 탭의 표시 파일
+TAB_STALE = 300  # 이보다 오래된 표시는 버려진 탭으로 봄 [s] (정상 조회는 1분 안에 끝남)
+DENIED = r"/^\s*Access Denied/.test(document.body.innerText)"  # 사이트가 자동 접속을 막은 화면
+BLOCK_WAIT = 3600  # 막힌 사이트에 다시 요청하기까지 쉬는 시간 [s] (임의 값)
+JLC_KEEP = 86400  # jlcpcb.com 검색 결과를 다시 쓰는 시간 [s]
+JLC_THREADS = 3  # jlc --each 동시 조회 수. 여러 작업이 6개씩 열었을 때 jlcpcb.com 이 접속을 막음 (2026-12-22 확인)
 
 
 # 1. 부품 DB 위치
@@ -126,12 +131,24 @@ def lcsc_info(num):  # "C51118" → 항목 또는 None. LCSC 번호 검색은 st
     return c
 
 
-def jlc_browser(q):  # jlcpcb.com 검색 결과 쪽 글자를 파싱. Orca 없으면 빈 목록
+NOT_ASKED = "조회 못 함 (부품이 없다는 뜻이 아님)"
+
+
+def jlc_browser(q):  # jlcpcb.com 검색 결과 쪽 글자를 파싱. Orca 가 없거나 접속이 막히면 None
+    memo = TABS.with_name("text2pcb_jlc") / (urllib.parse.quote(q.upper(), safe="")[:150] + ".txt")  # 같은 검색을 되풀이해 요청하지 않게 함
+    if memo.is_file() and time.time() - memo.stat().st_mtime < JLC_KEEP:
+        return json.loads(memo.read_text(encoding="utf-8"))
     t = browse("https://jlcpcb.com/parts/componentSearch?searchTxt=" + urllib.parse.quote(q),
                wait="/C[0-9]{4,}/.test(document.body.innerText)")  # 첫 화면은 "0 Found"가 먼저 뜨고 결과가 나중에 채워짐
-    return [{"mfr": m[0], "lcsc": int(m[1]), "stock": int(m[5]), "price": float(n[1]) if (n := re.search(r"\$\s*(\d+(?:\.\d+)?)", m[6])) else None,
+    if t is None:
+        return None
+    out = [{"mfr": m[0], "lcsc": int(m[1]), "stock": int(m[5]), "price": float(n[1]) if (n := re.search(r"\$\s*(\d+(?:\.\d+)?)", m[6])) else None,
              "class": "basic" if m[2] == "Basic" else "preferred" if "Prefer" in m[2] else "extended",
-             "description": m[3], "maker": m[4], "package": ""} for m in JLC_ROW.findall(t or "")]
+             "description": m[3], "maker": m[4], "package": ""} for m in JLC_ROW.findall(t)]
+    if out:
+        memo.parent.mkdir(exist_ok=True)
+        memo.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    return out
 
 
 def jlc_search(q, limit=12):  # (정렬해 자른 목록, 조회 경로 이름)
@@ -144,6 +161,8 @@ def jlc_search(q, limit=12):  # (정렬해 자른 목록, 조회 경로 이름)
     src = "jlcsearch"
     if not cs:
         cs, src = jlc_browser(q), "jlcpcb.com(Orca)"
+        if cs is None:
+            return [], NOT_ASKED
     # 품번이 검색어로 시작하는 것을 앞에: 단가순만 쓰면 호환품에 밀려 찾던 부품이 잘림
     return sorted(cs, key=lambda c: (not c["mfr"].upper().startswith(q.upper()), *jlc_sort_key(c)))[:limit], src
 
@@ -154,6 +173,8 @@ def orca(*a):
         r = subprocess.run(["orca", *a, "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
     except FileNotFoundError:
         raise RuntimeError("orca 명령 없음")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("orca 응답 시간 초과")
     try:
         d = json.loads(r.stdout)
     except ValueError:
@@ -163,31 +184,65 @@ def orca(*a):
     return d.get("result", {})
 
 
+def close_tab(mark):  # 표시 파일 하나(이름 = 탭 번호)의 탭을 닫고 파일을 지우는 함수. 닫지 못하면 다음 정리 때 다시 시도
+    try:
+        orca("tab", "close", "--page", mark.name)
+    except RuntimeError as e:
+        if "시간 초과" in str(e):
+            return
+    mark.unlink(missing_ok=True)
+
+
+def sweep_tabs(older=TAB_STALE):
+    # 4-1. 강제로 끝난 실행이 못 닫은 탭을 닫는 함수 (탭 하나가 약 0.2GB 라 쌓이면 메모리가 모자라 다른 작업이 멈춤, 2026-12-22 45개 확인)
+    for m in TABS.glob("*"):
+        try:
+            stale = time.time() - m.stat().st_mtime > older
+        except OSError:  # 동시에 도는 다른 실행이 먼저 지움
+            continue
+        if stale:
+            close_tab(m)
+
+
+BLOCK_NOTE = "건너뜀(%s 가 이 PC 의 접속을 막음): 다시 시도하지 말 것. 부품은 웹 검색으로 LCSC 번호를 찾아 jlc C번호 로 조회"
+
+
 def browse(url, wait=None, js=None, ms=30000):
     """주소를 탭으로 열어 페이지 글자(js 를 주면 그 평가 결과)를 돌려주고 탭을 닫음. wait 는 true 가 될 때까지 기다릴 JS 식.
     Orca 가 없거나 탭을 못 열면 None"""
+    TABS.mkdir(exist_ok=True)
+    sweep_tabs()
+    host = urllib.parse.urlsplit(url).netloc
+    block = TABS.with_name("text2pcb_blocked_" + host)
+    if block.exists() and time.time() - block.stat().st_mtime < BLOCK_WAIT:
+        print(BLOCK_NOTE % host, file=sys.stderr)
+        return None
     try:
         pid = orca("tab", "create", "--url", url)["browserPageId"]
+        (TABS / pid).touch()
     except (RuntimeError, KeyError):
         print("건너뜀(Orca 없음): %s" % url.split("?")[0], file=sys.stderr)
         return None
     try:
         if wait:
             try:
-                orca("wait", "--page", pid, "--fn", wait, "--timeout", str(ms))
+                orca("wait", "--page", pid, "--fn", "%s || (%s)" % (DENIED, wait), "--timeout", str(ms))
             except RuntimeError:  # 시간 초과여도 지금 화면을 읽음
                 pass
         if js:
-            return orca("eval", "--page", pid, "--expression", js).get("result")
-        return orca("exec", "--page", pid, "--command", "read").get("content", "")
+            got = orca("eval", "--page", pid, "--expression", "%s ? 'Access Denied' : (%s)" % (DENIED, js)).get("result")
+        else:
+            got = orca("exec", "--page", pid, "--command", "read").get("content", "")
+        if re.match(r"[#\s]*Access Denied", str(got)):
+            block.touch()
+            print(BLOCK_NOTE % host, file=sys.stderr)
+            return None
+        return got
     except RuntimeError as e:
         print("건너뜀(브라우저 오류): %s" % e, file=sys.stderr)
         return None
     finally:
-        try:
-            orca("tab", "close", "--page", pid)
-        except RuntimeError:
-            pass
+        close_tab(TABS / pid)
 
 
 DS_JS = r"""(()=>{const a=[...document.querySelectorAll('a[href]')];
@@ -379,6 +434,23 @@ def selftest():  # 네트워크 없이 파서·정렬·null 처리 점검
                    ("preferred", 5, 0.2), ("extended", 100, 0.01)], got
     assert stock_text(mk("basic", None, None)) == "재고 확인 못 함" and stock_text(mk("basic", 0, None)) == "재고 0"
     assert price_text(mk("basic", 1, None)) == "단가 없음" and price_text(mk("basic", 1, 0.1577)) == "$0.1577"
+    global orca, TABS
+    keep, closed = (orca, TABS), []
+    with tempfile.TemporaryDirectory() as d:  # 오래된 표시의 탭만 닫고, 시간 초과면 표시를 남겨 다음에 다시 시도
+        TABS = Path(d)
+        for n in ("old", "new"):
+            (TABS / n).touch()
+        os.utime(TABS / "old", (0, 0))
+
+        def orca(*a):
+            closed.append(a[-1])
+            if len(closed) == 1:
+                raise RuntimeError("orca 응답 시간 초과")
+        sweep_tabs()
+        assert (TABS / "old").exists()
+        sweep_tabs()
+        assert closed == ["old", "old"] and [m.name for m in TABS.glob("*")] == ["new"]
+    orca, TABS = keep
     print("selftest 통과")
 
 
@@ -428,7 +500,7 @@ if __name__ == "__main__":
                 print("== %s" % q)
             for c in cs:
                 print("C%s | %s | %s | %s | %s | %s" % (c["lcsc"], c["mfr"], c["class"], stock_text(c), price_text(c), c["description"][:110]))
-            print(JLC_NOTE % src if cs else "검색 결과 없음 (조회 경로: %s). 품번 일부로 다시 검색하거나 웹 검색 필요" % src)
+            print(JLC_NOTE % src if cs else src if src == NOT_ASKED else "검색 결과 없음 (조회 경로: %s). 품번 일부로 다시 검색하거나 웹 검색 필요" % src)
     elif cmd == "bomdata":
         if "-o" not in rest[1:] or rest.index("-o") + 1 >= len(rest):
             print("사용: parts.py bomdata <bom.csv> -o <parts.json>", file=sys.stderr)
