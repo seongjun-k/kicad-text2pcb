@@ -1,5 +1,5 @@
 # 회로도 기호 자동 배치 초안 — intent.json 의 부품마다 at·angle 을 규칙으로 정해 채움. 그리기는 schstyle.py 가 이 좌표로 함
-# 사용: python schplace.py <intent.json> [--paper A4|A3] [--dry-run]
+# 사용: python schplace.py <intent.json> [--paper A4|A3|A2|A1] [--dry-run]
 #       python schplace.py --selftest        (kce 없이 도는 자체 점검)
 #   규칙은 references/schematic.md "Schematic rules": 앵커(핀 3개 이상인 부품, 커넥터 J*) + 거기 붙는 2핀 부품 = 블록,
 #   블록은 신호 흐름(전원 입력 → 레귤레이터·충전 → 그 외 IC → MCU → 나머지 커넥터) 순서로 왼쪽→오른쪽, 넘치면 다음 줄
@@ -8,7 +8,7 @@
 #   전원·GND 뿐인 2핀 부품(디커플링·벌크 C)은 전원 핀 바깥쪽에 쌓는 자리와 앵커 변 옆(세로, 같은 변은 한 줄, IC 몸체 끝에서 2칸 안) 자리를 둘 다 만들어 블록 상자가 작은 쪽을 씀.
 #   흐름 순서로 안 들어가면 블록마다 다른 쪽 모양으로 바꾼 조합도 시도함. 앵커의 Reference·Value 글자 자리는 기호 라이브러리 파일에서 읽음
 #   늘어놓기: 줄 맞춤 → 흐름 순서 유지 열 쌓기(앞 블록 아래·오른쪽 새 열·다음 줄) → 빈자리 채우기 → 블록 간격 절반 순으로 들어가는 첫 방법
-#   --paper 를 주지 않으면 A4 에서 위 방법이 다 넘칠 때 A3 로 바꿈. 고른 용지는 style.json 의 "paper" 에 넣어야 함
+#   --paper 를 주지 않으면 A4 에서 위 방법이 다 넘칠 때 A3, A2, A1 순으로 키움. 고른 용지는 style.json 의 "paper" 에 넣어야 함
 #   종료 코드: 0 성공, 1 일부 못 놓음·겹침·용지 밖 남음(남은 일 참고), 2 실행 못 함(사용법 오류, kce 실패)
 import sys, os, re, json, math, shutil, subprocess, itertools
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +33,7 @@ POWER_HALF = 2.54  # [mm] 전원 심볼 자리 반폭(심볼 이름 글자 포�
 NC_LEN = 1.27     # [mm] 연결 안 함 표시 자리
 SEARCH = 24       # 2핀 부품 자리 찾기 범위(격자 칸 수, 앵커 핀에서 바깥쪽·변 방향 각각) (임의 값, 큰 보드에서 확인 후 조정 필요)
 BORDER = 12.7     # [mm] 용지 테두리 여유
-PAPER = {"A4": (297.0, 210.0), "A3": (420.0, 297.0)}  # [mm] 가로 x 세로
+PAPER = {"A4": (297.0, 210.0), "A3": (420.0, 297.0), "A2": (594.0, 420.0), "A1": (841.0, 594.0)}  # [mm] 가로 x 세로
 TITLE = (116.84, 38.1)  # [mm] 오른쪽 아래 표제란 자리(가로, 세로) (KiCad 기본 표제란 어림값, 다른 양식이면 조정 필요)
 FLOW_STEPS = 200000  # 흐름 순서 늘어놓기에서 살펴볼 경우 수 상한 (임의 값, 블록이 많은 보드에서 시간 확인 후 조정 필요)
 COMBOS = 64      # 블록 모양(디커플링 바깥쪽·변 옆) 조합 수 상한 (임의 값, 블록이 많은 보드에서 시간 확인 후 조정 필요)
@@ -536,7 +536,7 @@ def plan(intent, syms, K, paper=None, fields=None):
     # shortcut: 조합 수를 COMBOS 로 자름, 모양이 둘인 블록이 많은 보드에서 넘치면 블록별 탐색으로 바꿀 것
     combos = sorted(itertools.islice(itertools.product(*[range(len(v)) for v in alts]), COMBOS),
                     key=lambda c: (sum(area(alts[i][k]) for i, k in enumerate(c)), c))
-    papers = [paper] if paper else ["A4", "A3"]
+    papers = [paper] if paper else list(PAPER)
     for pp in papers:
         for c in combos:
             cb = [(n, alts[i][k]) for i, ((n, _), k) in enumerate(zip(blocks, c))]
@@ -550,10 +550,10 @@ def plan(intent, syms, K, paper=None, fields=None):
             break
     if ok and how:
         lines.append("%s: %s" % (pp, how))
-    if not paper and pp == "A3" and ok:
-        lines.append("A4 에 안 들어가 A3 로 바꿈 (style.json 의 \"paper\": \"A3\")")
+    if not paper and pp != "A4" and ok:
+        lines.append("A4 에 안 들어가 %s 로 바꿈 (style.json 의 \"paper\": \"%s\")" % (pp, pp))
     if not ok:
-        todo.append("용지 %s 밖으로 나간 블록이 있음 (부품이 많으면 --paper A3, 그래도 넘치면 회로도를 나누거나 손으로 배치)" % pp)
+        todo.append("용지 %s 밖으로 나간 블록이 있음 (--paper 를 줬으면 빼고 다시, 그래도 넘치면 회로도를 나누거나 손으로 배치)" % pp)
         fail = True
 
     out = {}
@@ -762,7 +762,7 @@ def main(a):
             paper = a[i + 1]
             i += 1
         elif a[i].startswith("--") or path:
-            die("실행 못 함: 알 수 없는 인자 %s\n사용: python schplace.py <intent.json> [--paper A4|A3] [--dry-run]" % a[i])
+            die("실행 못 함: 알 수 없는 인자 %s\n사용: python schplace.py <intent.json> [--paper A4|A3|A2|A1] [--dry-run]" % a[i])
         else:
             path = a[i]
         i += 1

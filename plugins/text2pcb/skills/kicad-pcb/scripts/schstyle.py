@@ -73,6 +73,13 @@ def fast(step):
     return step + ["--allow-merge"] if step[:2] in (["sch", "wire"], ["sch", "power"]) else step
 
 
+def wrong_symbols(power, nets):
+    """style.power 에서 심볼 이름이 회로의 다른 넷 이름이거나 다른 넷과 같은 심볼을 쓰는 짝을 돌려주는 함수"""
+    name = lambda lib: lib.split(":")[-1]
+    return ["%s → %s" % (n, lib) for n, lib in power.items()
+            if name(lib) != n and (name(lib) in nets or any(m != n and name(l) == name(lib) for m, l in power.items()))]
+
+
 def nc_only(ver):
     """verify 불일치가 no_connect 에 빠진 핀뿐이면 그 핀 목록, 아니면 None 을 돌려주는 함수.
     빠진 핀은 KiCad 가 'unconnected-(...)' 이름의 한 핀 넷으로 내보내 extra_nets 에만 나타남"""
@@ -245,6 +252,8 @@ def sch_texts(s, moved=None):
 
 
 def selftest():
+    assert wrong_symbols({"GND": "power:GND", "+3V3A": "power:+3V3", "VIN": "power:VCC"}, ["GND", "+3V3", "+3V3A", "VIN"]) == ["+3V3A → power:+3V3"]
+    assert len(wrong_symbols({"A": "power:VCC", "B": "power:VCC"}, ["A", "B"])) == 2
     assert power_angle("power:GND", [0, 1]) == 0 and power_angle("power:GND", [0, -1]) == 180
     assert power_angle("power:+3V3", [0, -1]) == 0 and power_angle("power:+3V3", [0, 1]) == 180
     assert power_angle("power:+5V", [1, 0]) == 0
@@ -316,7 +325,7 @@ def selftest():
     ln = line_boxes('\n\t(wire\n\t\t(pts\n\t\t\t(xy 0 0) (xy 10 0)\n\t\t)', {"R1:1": {"x": 5, "y": 5}})
     assert [d for b, d, r, body in ln] == ["선", "핀 R1:1"] and ln[1][0] == pad((5, 5, 5, 5))
     assert pick_flag(0, 3, "power:VBUS", "VBUS", ln) == ([(0, 3), (-FLAG_GAP, 3)], 0, None)  # 오른쪽 깃발은 다른 선에 닿음
-    assert edge_boxes("A2") == [] and edge_boxes("A4")[-1][0][:2] == (297 - BORDER - TITLE[0], 210 - BORDER - TITLE[1])
+    assert edge_boxes("B5") == [] and edge_boxes("A4")[-1][0][:2] == (297 - BORDER - TITLE[0], 210 - BORDER - TITLE[1])
     assert pick_flag(0, 0, "power:GND", "GND", [((-20, -20, 20, 20), "U7 몸체", "U7", True)]) == ([(0, 0), (FLAG_GAP, 0)], 180, "U7 몸체")
     s = ('\n\t(symbol\n\t\t(lib_id "Device:R")\n\t\t(at 10 20 0)\n\t\t(property "Reference" "R1"\n\t\t\t(at 12 20 90)\n\t\t\t(effects)\n\t\t)'
          '\n\t\t(property "Value" "1k"\n\t\t\t(at 10 20 90)\n\t\t\t(hide yes)\n\t\t)\n\t)\n\t(label "SDA"\n\t\t(at 0 0 180)\n')
@@ -333,6 +342,20 @@ def kce(proj, *args):
     if js is not None:
         return js
     sys.exit("kce %s 실패: %s" % (" ".join(args), kpaths.kce_error(r.stdout, r.stderr, r.returncode)))  # 실패하면 오류 JSON 은 표준오류에 있음
+
+
+def run_steps(proj, steps):
+    """단계 목록을 kce run 한 번으로 실행하고 단계별 결과 목록을 돌려주는 함수. 실패하면 그 단계를 알리고 끝냄"""
+    if not steps:
+        return []
+    plan = os.path.join(proj, ".schstyle-plan.json")
+    json.dump({"version": 1, "steps": [{"args": t} for t in steps]}, open(plan, "w", encoding="utf-8"))
+    res = kce(proj, "run", plan)
+    os.remove(plan)
+    if res.get("error"):
+        d = res.get("details") or {}
+        sys.exit("kce run 실패: %s%s" % (res["error"], " (단계 %s: %s)" % (d.get("step"), " ".join(d.get("args") or [])) if d.get("step") else ""))
+    return res["steps"]
 
 
 def blank_schematic(dst, name):
@@ -352,6 +375,10 @@ def main(proj, intent_path, style_path):
     sch = os.path.join(proj, name + ".kicad_sch")
     nets = {n["name"]: n["pins"] for n in intent["nets"]}
     power, wires = style.get("power", {}), style.get("wires", {})
+    bad = wrong_symbols(power, nets)
+    if bad:
+        sys.exit(print("실행 못 함: 전원 심볼의 이름이 넷 이름이 되므로 다른 넷과 합쳐짐: %s\n"
+                       "  넷마다 다른 심볼을 쓰거나(+3.3VA 등), power 에서 빼서 라벨로 둘 것" % ", ".join(bad), file=sys.stderr) or 2)
     pnet = {p: n for n in power for p in nets[n]}
     pwires = style.get("power_wires", [])
     for pr in pwires:
@@ -402,13 +429,12 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     json.dump(red, open(tmp, "w", encoding="utf-8"), indent=1)
     if style.get("paper"):
         kce(proj, "sch", "paper", style["paper"])
+    empty = open(sch, encoding="utf-8").read()
     kce(proj, "sch", "apply", tmp)
-    os.remove(tmp)
 
     # 2) 핀 좌표 조회(모든 부품, 겹침 판정 몸체용), 장애물 상자(몸체·Reference·Value·라벨)
     refs = [c["ref"] for c in intent["components"]]
-    with ThreadPoolExecutor(4) as pool:
-        got = dict(zip(refs, pool.map(lambda r: kce(proj, "sch", "pins", r), refs)))
+    got = dict(zip(refs, (t["result"] for t in run_steps(proj, [["sch", "pins", r] for r in refs]))))
     pins = {"%s:%s" % (r, p["number"]): p for r in refs for p in got[r]}
     text = open(sch, encoding="utf-8").read()
     at, texts = sch_texts(text, style.get("fields"))
@@ -497,13 +523,15 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
         print("겹침 %d곳 (style.json 의 place·stubs·fields·texts 로 직접 옮길 것):" % len(clash))
         for c in clash:
             print("  겹침: " + c)
-    plan = os.path.join(proj, ".schstyle-plan.json")
-    json.dump({"version": 1, "steps": [{"args": s if guard else fast(s)} for s in steps]}, open(plan, "w", encoding="utf-8"))
-    res = kce(proj, "run", plan)
-    os.remove(plan)
-    if res.get("error"):
-        d = res.get("details") or {}
-        sys.exit("kce run 실패: %s%s" % (res["error"], " (단계 %s: %s)" % (d.get("step"), " ".join(d.get("args") or [])) if d.get("step") else ""))
+    # 4) 그리기. kce run 은 단계마다 회로도 전체를 복사하므로, 좌표만 쓰는 선과 전원 심볼은 빈 회로도에 먼저 그리고 부품을 얹음
+    #    (부품 118개, 293단계 보드 전체 117초 → 52초, 2026-12-22 측정)
+    first = [] if guard else [t for t in steps if t[:2] in (["sch", "wire"], ["sch", "power"])]
+    if first:
+        open(sch, "w", encoding="utf-8").write(empty)
+        run_steps(proj, [fast(t) for t in first])
+        kce(proj, "sch", "apply", tmp)
+    os.remove(tmp)
+    run_steps(proj, [t for t in steps if t not in first])
     return len(steps)
 
 
