@@ -20,7 +20,8 @@
 #   (비아보다 좁은 패드는 안쪽 먼저). 같은 부품에 같은 넷 노출 패드/탭이 있는 핀은 비아 대신 그 패드로 잇는 연결을 만듦
 #   이미 이어진 패드 덩어리(같은 부품 GND 핀끼리 등)는 비아 하나. 비아·관통 패드가 붙었거나 존 층 패드가 있는 덩어리는 건너뜀
 #   큰 패드(노출 패드·탭, 짧은 변 ≥ 비아 지름 3배)는 패드 안 비아를 먼저 시도, 작은 패드에는 패드 안 비아를 두지 않음. 폭은 경로와 같은 규칙, 간격 검사도 경로와 같음
-#   팬아웃을 먼저 만들고 연결 경로는 그것을 비켜 감. 못 한 패드는 목록으로 출력 (손으로 비아를 둠)
+#   팬아웃을 먼저 만들고 연결 경로는 그것을 비켜 감. 비아 자리가 없는 패드는 면에 이미 닿은 가까운 같은 넷 비아나 패드(옆 커패시터 등)에
+#   트랙으로 잇고(FAN_SHARE 안), 그것도 안 되면 목록으로 출력 (손으로 이음)
 # 면 층: 구리 존(어느 넷이든, 같은 넷 존 포함)이 있는 안쪽 층(In*.Cu)은 경로 층·비아 가운데 구간 층에서 뺌
 #   안쪽 존은 GND·전원 면이라 트랙이 지나가면 면이 갈라짐. 바깥 층(F.Cu·B.Cu) 존은 트랙을 비켜 채우는 붓기라 그대로 씀
 #   --layer 로 직접 준 층은 면 층이어도 허용
@@ -35,7 +36,7 @@
 #     끝점에서 0.1mm 도 곧게 못 나오는 패드(좁은 패드 열 사이가 간격에 막힘)는 격자 탐색도 못 함
 # 겹침 조정: 한 번 그려서 남는 연결이나 팬아웃이 있으면, 겹침을 허용하고 모두 그린 뒤 겹친 칸의 비용을 회차마다 올려 서로 비키게 함
 #   (먼저 그린 이웃 핀이 통로를 차지해 가운데 핀이 갇히는 것을 풂). 존 넷 팬아웃 비아 자리도 함께 정함 (최대 약 120초: NEGO_SECONDS)
-#   비아 자리가 없는 팬아웃 패드는 가까운 같은 넷 비아에 트랙으로 이음. 그래도 남으면 아래 방법으로도 그려 보고 덜 남는 쪽을 씀
+#   그래도 남으면 아래 방법으로도 그려 보고 덜 남는 쪽을 씀
 # 뜯어 다시 그리기: 못 만든 연결이 팬아웃만 있는 판에서는 그려지면, 그 경로와 부딪히는 먼저 그린 연결(2개 → 4개 → 6개 이하 순)을 지우고
 #   못 만든 연결을 먼저 그린 뒤 지운 연결을 다시 그림. 모두 다시 그려질 때만 채택하고, 아니면 되돌림 (최대 약 90초 더 걸림: RIPUP_SECONDS)
 #   혼자 그린 경로는 보통 후보를 먼저 쓰고, 안 되면 다른 넷 경로가 지나는 칸에 비용을 더한 격자 탐색 경로로 다시 시도
@@ -83,7 +84,8 @@ STITCH_R = 0.95              # 이음 비아를 둘 신호 비아 중심 거리 
 CLOCK_NETS = re.compile(r"XTAL|XIN|XOUT|OSC|CLK|SCK", re.I)  # 비아 없는 경로를 먼저 찾는 넷 이름
 SMOOTH_REACH = 60            # 계단 정리에서 한 번에 건너뛰어 보는 최대 점 수 (실행 시간 상한)
 MAZE_SOFT = 1.0              # 뜯을 연결을 고를 때 다른 넷 경로가 지나는 칸에 더하는 비용 [mm 길이 환산] (칸 0.1mm 의 10배, 트랙 하나 가로지르기 ≈ 6mm 우회, 임의 값)
-FAN_SHARE = 3.0              # 비아 자리가 없는 팬아웃 패드를 이을 같은 넷 비아까지의 최대 거리 [mm] (임의 값)
+FAN_SHARE = 3.0              # 비아 자리가 없는 팬아웃 패드를 이을 같은 넷 비아나 패드까지의 최대 거리 [mm] (임의 값)
+FAN_SHARE_N = 4              # 그중 가까운 것부터 시도할 수 (임의 값)
 NEGO_ITERS = 60              # 겹침 조정 최대 회차 (임의 값)
 NEGO_SECONDS = 120           # 겹침 조정 시간 상한 [s] (임의 값)
 NEGO_PRES = (0.1, 1.4, 3.0)  # 겹친 칸 비용 [mm 길이 환산]: 첫 회차 값, 회차마다 곱하는 배수, 상한 (임의 값)
@@ -826,6 +828,10 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
     order = sorted(range(len(conns)), key=lambda i: math.dist(conns[i][2][1], conns[i][3][1]))
     done, why = {}, {}
     placed, vias = plan_items(pre_r, pre_v), list(pre_v)
+    ffails = [] if ffails is None else ffails
+    gname = lambda g: ",".join(p[0] for p in g[2])
+    late = [g for g in fans if (g[0], gname(g)) in {f[:2] for f in ffails}]  # 비아 자리를 못 얻은 팬아웃 덩어리
+    ffails.clear()
     if nego and maze and via and not force:
         # 2-9-2. 겹침 조정으로 먼저 그리고, 정확한 검사를 통과한 것만 채택. 나머지는 아래에서 보통 방법과 뜯어 다시 그리기로
         #        fans(존 넷 팬아웃)도 함께 조정함: 먼저 고정하면 촘촘한 IC 핀 앞을 비아가 막음. 번호 -1-f 로 둠
@@ -874,7 +880,7 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
             return None if isinstance(got, str) else got
         rank = {i: k for k, i in enumerate([-1 - f for f in range(len(fans))] + order)}
         paths, bad = negotiate(list(rank), soft_route, nego, clr_of)
-        pre_r, pre_v, placed, vias, shared = [], [], [], [], []
+        pre_r, pre_v, placed, vias, late = [], [], [], [], []
         for i in sorted(paths, key=lambda i: (len(bad.get(i, ())), rank[i])):
             rs, vs, _ = paths[i]
             net = conns[i][0] if i >= 0 else fans[-1 - i][0]
@@ -900,25 +906,8 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
                     placed += plan_items(rs, vs)
                     vias += vs
                     break
-            else:  # 새 비아 자리가 없으면 가까운 같은 넷 비아(이미 면에 닿음)에 트랙으로 이음
-                near = sorted((math.dist(xy, (o["x"], o["y"])), k, (o["x"], o["y"]), next(iter(lays)), xy, round(min(w0, 2 * min(half)), 4))
-                              for k, o in enumerate(vias) if o["net"] == net for _, xy, lays, half, _, _ in pads)
-                for dist, _, v, lay, xy, w in near:
-                    if dist > FAN_SHARE:
-                        near = []
-                        break
-                    blocked, _ = checkers(net, w, blocked_board, clr_of, via, placed, vias)
-                    path = first_free(xy, v, lambda p, q: blocked(lay, p, q))
-                    if path:
-                        rs = [{"net": net, "layer": lay, "width": w, "pts": [list(p) for p in path]}]
-                        shared += rs
-                        placed += plan_items(rs, [])
-                        break
-                else:
-                    near = []
-                if not near:
-                    ffails.append((net, ",".join(p[0] for p in pads), "둘 곳 없음"))
-        pre_r += shared
+            else:
+                late.append(fans[f])
         nego.nfan = (len(pre_r), len(pre_v))
     for i in order:
         if i in done:
@@ -926,6 +915,28 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
         got = one(conns[i], placed, vias)
         if isinstance(got, str):
             why[i] = got
+            continue
+        done[i] = got
+        placed += plan_items(got[0], got[1])
+        vias += got[1]
+    # 2-9-3. 비아 자리가 없는 팬아웃은 면에 이미 닿은 가까운 같은 넷 비아나 패드(옆 커패시터 등)까지 보통 연결로 그림. 안 되면 뜯어 다시 그리기까지 감
+    conns, n0, lname = list(conns), len(conns), {}
+    for g in late:
+        net, w0, pads = g
+        reach = [("비아", (v["x"], v["y"]), frozenset(via["layers"])) for v in pre_v if v["net"] == net]
+        reach += [p[:3] for h in fans if h[0] == net and h not in late for p in h[2]]
+        opts = sorted(((math.dist(p[1], e[1]), k, m) for k, p in enumerate(pads) for m, e in enumerate(reach)))[:FAN_SHARE_N]
+        opts = [(net, round(min(w0, 2 * min(pads[k][3])), 4), pads[k][:3], reach[m]) for d, k, m in opts if d <= FAN_SHARE]
+        if not opts:
+            ffails.append((net, gname(g), "둘 곳 없음"))
+            continue
+        i = len(conns)
+        lname[i] = gname(g)
+        conns.append(opts[0])
+        order.append(i)
+        got = next((x for x in (one(c, placed, vias) for c in opts) if not isinstance(x, str)), None)
+        if got is None:
+            why[i] = "후보 모두 충돌"
             continue
         done[i] = got
         placed += plan_items(got[0], got[1])
@@ -972,7 +983,8 @@ def route_all(conns, blocked_board, clr_of, force=None, via=None, avoid=frozense
             if nets:
                 why[i] += ", 막는 넷: " + " ".join(nets)
     routes, vias = flat(done)
-    return routes, vias, [(conns[i][0], conns[i][2][0], conns[i][3][0], why[i]) for i in order if i in why]
+    ffails += [(conns[i][0], lname[i], "둘 곳 없음, 옆 비아나 패드까지도 " + why[i]) for i in order if i in why and i >= n0]
+    return routes, vias, [(conns[i][0], conns[i][2][0], conns[i][3][0], why[i]) for i in order if i in why and i < n0]
 
 
 def fan_pads(pads, zlay, reached):
@@ -1147,6 +1159,14 @@ def selftest():
                          lambda *a: False, lambda n: 0.15, vd)
     assert rs[0]["width"] == 0.2, rs                                                         # 좁은 QFN 핀은 넷 폭 대신 패드 폭
     assert vs[0]["x"] < 1.0, vs                                                              # 비아보다 좁은 핀은 몸체 안쪽(-x)에 비아
+    # 비아 자리가 없는 팬아웃: 면에 닿은 옆 패드까지 트랙으로 잇고, 그 길도 막히면 실패 목록에 그대로
+    two = fan + [("GND", 0.2, [("C2.2", (3.9, 0.0), {"F.Cu"}, (0.3, 0.3), (4.9, 0.0), True)])]
+    novia = dict(vd, blocked=lambda n, p, d, h: p[0] > 1.1)
+    for wall1, want in ((lambda *a: False, 0), (lambda n, lay, w, p, q: max(p[0], q[0]) > 2, 1)):
+        rs, vs, fl = fan_all(two, wall1, lambda n: 0.15, novia)
+        assert len(vs) == 1 and [f[1] for f in fl] == ["C2.2"], (vs, fl)
+        rs, vs, bad = route_all([], wall1, lambda n: 0.15, via=novia, pre=(rs, vs), fans=two, ffails=fl)
+        assert not bad and len(fl) == want and len(vs) == 1 and len(rs) == 2 - want, (rs, fl)
     # 계단 정리: 0.1mm 계단은 대각선 하나로, 가운데가 막히면 그 구간은 그대로, 양 끝점은 그대로
     stair = [(0.0, 0.0)] + [(0.1 * k, 0.1 * (k + (k % 2))) for k in range(1, 20)] + [(2.0, 2.0)]
     assert smooth(stair, lambda p, q: False) == [(0.0, 0.0), (2.0, 2.0)]
@@ -1710,7 +1730,8 @@ def run(argv):
     nego_on = not no_maze and via and not force
     # 4-3-2. 먼저 뜯지 않고 한 번 그려 다 되면 끝. 남으면 겹침 조정, 그래도 남으면 뜯어 다시 그리기 결과와 견주어 덜 남는 쪽
     #        시험 보드 15개 못 만든 연결+팬아웃 53 → 30 (RP2040 8개 46 → 22, 우노 5개 7 → 8, 2026-12-22 측정)
-    routes, vias, fails = route_all(*args, (fr, fv), mz, stats, ripup=() if nego_on else RIPUP_CAPS)
+    lost0 = list(ffails)
+    routes, vias, fails = route_all(*args, (fr, fv), mz, stats, ripup=() if nego_on else RIPUP_CAPS, fans=fans, ffails=ffails)
     if nego_on and (fails or ffails):
         def left(r):
             return len(r[0][2]) + len(r[2])
@@ -1719,7 +1740,7 @@ def run(argv):
         cand = [(got, st2, lost, got[0][:ng.nfan[0]], got[1][:ng.nfan[1]])]
         if left(cand[0]):
             st3 = {}
-            cand.append((route_all(*args, (fr, fv), mz, st3), st3, ffails, fr, fv))
+            cand.append((route_all(*args, (fr, fv), mz, st3, fans=fans, ffails=lost0), st3, lost0, fr, fv))
         (routes, vias, fails), stats, ffails, fr, fv = min(cand, key=left)
     # 4-4-0. 계단 정리: 다 그린 뒤 경로마다 나머지 plan 항목을 장애물로 두고 직선/한 번 꺾임으로 줄임 (어느 연결을 그릴지는 그대로)
     nf = len(fr)
