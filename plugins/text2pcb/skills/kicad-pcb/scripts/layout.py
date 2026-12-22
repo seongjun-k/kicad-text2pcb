@@ -142,6 +142,9 @@ def silk_texts(b):
 
 
 # 3. 검사. 위반은 (종류, 문장) 쌍이고 문장은 "대상: 사실, 기준값, 이유" 순서
+IC_REF = re.compile(r"^(U|IC|X|Y|OSC)\d")  # 디커플링이 붙는 부품. 발진기(X, Y)는 전원 핀이 있고, 수정은 전원 핀이 없어 판정에 영향 없음
+
+
 def check(b):
     bad = []
     e = box(b.GetBoardEdgesBoundingBox())
@@ -171,7 +174,7 @@ def check(b):
     sw = {s for r, s in side.items() if r.startswith("SW")}
     if len(sw) > 1:
         bad.append(("배치 버튼", "버튼: 여러 변에 흩어짐(%s), 한 변에 나란히 있어야 조작 위치가 일정함" % ", ".join("%s=%s" % kv for kv in sorted(side.items()) if kv[0].startswith("SW"))))
-    ics = [p for f in fps if re.match(r"^U\d", f.GetReference()) for p in f.Pads()]
+    ics = [p for f in fps if IC_REF.match(f.GetReference()) for p in f.Pads()]
     # RJ45 센터탭 커패시터는 IC 핀 대신 잭 몸체까지의 거리로 봄 (핀이 몸체 안쪽이라 핀 기준 거리는 못 맞춤)
     jacks = [(outline(f), {p.GetNetname() for p in f.Pads()}) for f in fps if "RJ45" in f.GetFPIDAsString()]
     # 그 밖의 커넥터(LCD, SD, 센서)는 전원 넷마다 옆에 둔 커패시터 하나를 그 커넥터 몫으로 봄 (여럿 허용하면 IC 커패시터가 커넥터 옆에 몰려도 통과함)
@@ -520,6 +523,7 @@ def selftest():
             assert False
         except ValueError:
             pass
+    assert IC_REF.match("U1") and IC_REF.match("X1") and not IC_REF.match("USB1") and not IC_REF.match("J1")
     # 5) 위반 출력: 종류별 개수 한 줄 + 처음 SHOW 개 + "외 N건"
     out = report([("가", "항목%d" % i) for i in range(SHOW + 2)] + [("나", "하나")])
     assert out[0] == "위반 %d" % (SHOW + 3) and out[1] == "[가] %d건" % (SHOW + 2) and out[1 + SHOW] == "  항목%d" % (SHOW - 1)

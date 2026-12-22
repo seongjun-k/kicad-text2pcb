@@ -16,7 +16,7 @@
 #                                                                  # 전원 심볼 옆에 둠(ERC 는 넷 어디든 같음). 못 피하면 "겹침:" 목록
 #                 "wires":{"SW":{"pairs":[["U2:3","L1:1"]],"label":true}},  # 실선으로만 잇는 넷(쌍이 넷의 모든 핀을 이어야 함)
 #                   label: true(첫 핀) | "REF:PIN" | [x, y, 각도] | false
-#                 "fields":{"L1":{"Reference":[81.28,119.38],"Value":[81.28,121.92]}},  # 필드 위치 지정
+#                 "fields":{"L1":{"Reference":[81.28,119.38],"Value":[81.28,121.92]}},  # 필드 위치 지정. 없으면 글자가 겹치는 IC(핀 셋 이상)는 빈자리로 자동 이동
 #                 "texts":[["USB-C INPUT",25.4,30.48,2.0]],        # 블록 제목 [글자, x, y, 크기]
 #                 "title":{"title":"...","date":"2026-12-05","rev":"1"}}
 #   나머지 넷은 sch apply 가 넷 라벨로 잇는다. 끝에 sch verify(전체 intent)·ERC 를 돌려 하나라도 실패하면 종료 코드 1
@@ -35,6 +35,7 @@ BUNDLE = 5.08  # [mm] 자동 묶기 핀 간격 상한
 WIRE_PAD = 0.1  # [mm] 선·핀 점 상자 반폭 (닿기만 해도 겹침으로 보게)
 PIN_LEN = 2.54  # [mm] 핀 선 길이 (KiCad 표준 심볼 대부분), 글자가 핀 선·핀 번호에 걸치는지 볼 때 씀
 PIN_PAD = 0.3  # [mm] 핀 선 상자 반폭
+FIELD_ROWS = 6  # 글자 자리를 찾을 줄 수(몸체 위아래 각각, 2.54 간격)
 STUB_MORE = 4  # 겹침 피하기에서 선을 STUB 씩 늘리는 최대 횟수 (임의 값, 큰 보드에서 확인 후 조정 필요)
 
 
@@ -158,6 +159,28 @@ def field_clashes(obst, got):
             w, h = (PIN_PAD if o[0] == 0 else 0), (PIN_PAD if o[1] == 0 else 0)
             if hit(a[0], (x0 - w, y0 - h, x1 + w, y1 + h)):
                 out.append("%s ↔ 자기 핀 %s" % (a[1], p["number"]))
+                break
+    return out
+
+
+def free_fields(s, refs, got, obst):
+    """refs 부품마다 Reference, Value 두 줄이 아무것과도 겹치지 않는 가까운 자리를 찾아 {ref: {필드: [x, y]}} 로 돌려주는 함수(못 찾은 부품은 뺌).
+    IC 기호의 기본 글자 자리는 위아래로 난 핀 위라서, 몸체 위쪽 줄부터 왼쪽→오른쪽, 그다음 아래쪽 줄을 봄"""
+    base = {}  # 글자 기준점이 (0, 0) 일 때의 상자
+    for b, d, r in sch_texts(s, {r: {"Reference": [0, 0], "Value": [0, 0]} for r in refs})[1]:
+        if r in refs:
+            base.setdefault(r, {})[d.split()[-1]] = b
+    out, obst = {}, [o for o in obst if o[3] or o[2] not in refs]
+    for r in refs:
+        x0, y0, x1, y1 = body_box(got[r], (0, 0))
+        rows = [y for k in range(FIELD_ROWS) for y in (y0 - CHAR - STUB * (k + 1), y1 + CHAR + STUB * k)]
+        cols = [x0 + STUB * k for k in range(int((x1 - x0) / STUB) + 1)]
+        for x, y in ((x, y) for y in rows for x in cols):
+            spot = {f: [round(x - b[0], 2), round(y + (STUB if f == "Value" else 0), 2)] for f, b in base.get(r, {}).items()}
+            boxes = [((b[0] + spot[f][0], b[1] + spot[f][1], b[2] + spot[f][0], b[3] + spot[f][1]), "%s %s" % (r, f), r, False) for f, b in base.get(r, {}).items()]
+            if boxes and not any(hit(b[0], o[0]) for b in boxes for o in obst):
+                out[r] = spot
+                obst += boxes
                 break
     return out
 
@@ -332,6 +355,14 @@ def selftest():
          '\n\t\t(property "Value" "1k"\n\t\t\t(at 10 20 90)\n\t\t\t(hide yes)\n\t\t)\n\t)\n\t(label "SDA"\n\t\t(at 0 0 180)\n')
     at, bx = sch_texts(s)
     assert sch_texts(s, {"R1": {"Reference": [50, 50]}})[1][0][0][0] == 50 - CHAR / 2
+    ic = ('\n\t(symbol\n\t\t(lib_id "X:U")\n\t\t(at 0 0 0)\n\t\t(property "Reference" "U1"\n\t\t\t(at 0 -9 0)\n\t\t\t(effects)\n\t\t)'
+          '\n\t\t(property "Value" "ABCDEF"\n\t\t\t(at 0 -7 0)\n\t\t\t(effects)\n\t\t)\n\t)\n')
+    ipin = {"U1": [{"number": str(i), "x": x, "y": -10.16, "outward": [0, -1]} for i, x in enumerate((-5.08, 0, 5.08))]}
+    pin_ob = [((x - 0.1, -14, x + 0.1, -10.16), "핀", None, False) for x in (-5.08, 0, 5.08)]
+    got_f = free_fields(ic, ["U1"], ipin, pin_ob)["U1"]
+    moved_b = [b for b, _, r in sch_texts(ic, {"U1": got_f})[1]]
+    assert len(moved_b) == 2 and not any(hit(b, o[0]) for b in moved_b for o in pin_ob) and not hit(*moved_b), got_f
+    assert free_fields(ic, ["U1"], ipin, [((-99, -99, 99, 99), "막힘", None, False)]) == {}
     assert at == {"R1": (10.0, 20.0)} and [b[1] for b in bx] == ["R1 Reference", "라벨 SDA"] and bx[1][0][0] == -3 * LABEL_CHAR
     print("selftest ok")
 
@@ -441,20 +472,35 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     got = dict(zip(refs, (t["result"] for t in run_steps(proj, [["sch", "pins", r] for r in refs]))))
     pins = {"%s:%s" % (r, p["number"]): p for r in refs for p in got[r]}
     text = open(sch, encoding="utf-8").read()
-    at, texts = sch_texts(text, style.get("fields"))
-    obst = [(b, d, r, False) for b, d, r in texts] + [(body_box(got[r], at.get(r, (0, 0))), r + " 몸체", r, True) for r in refs if r in at]
+    fields = dict(style.get("fields", {}))
+    at, texts = sch_texts(text, fields)
+    bodies = [(body_box(got[r], at.get(r, (0, 0))), r + " 몸체", r, True) for r in refs if r in at]
+    obst = [(b, d, r, False) for b, d, r in texts] + bodies
     titles = [(title_box(t, x, y, size), "제목 " + t, None, False) for t, x, y, size in style.get("texts", [])]  # 피하지 않고 알림만(선을 늘리면 테두리로 감)
     xy = lambda x, y: "%g,%g" % (round(x, 3), round(y, 3))
-    clash = ["글자 " + c for c in field_clashes(obst + titles, got)]
     if "power_wires" not in style and style.get("auto_power_wires", True):
         pnet = {p: n for n in power for p in nets[n] if p in pins}
         pwires, skip = bundle(pins, pnet)  # 다른 넷 핀도 넘겨야 그 핀을 사이에 둔 쌍을 거름
         if pwires and not guard:
             print("전원 핀 자동 묶음 %d쌍: %s" % (len(pwires), " ".join("%s-%s" % (a, b) for a, b, _ in pwires)))
 
+    # 라이브러리 기본 글자 자리가 겹치는 IC(핀 셋 이상)는 빈자리로 옮김. 전원 심볼의 기본 자리도 피해야 심볼이 밀려나지 않음
+    edge = edge_boxes(style.get("paper", "A4"))
+    move = sorted({c.split()[0] for c in field_clashes(obst + titles, got)} - set(fields))
+    move = [r for r in move if len(got.get(r, [])) > 2]
+    if move:
+        ends = [(pins[q], lib, n) for n, lib in power.items() for q in nets[n] if q not in skip]
+        syms = [(power_box(p["x"] + p["outward"][0] * STUB, p["y"] + p["outward"][1] * STUB, lib, power_angle(lib, p["outward"]), n), n, None, False) for p, lib, n in ends]
+        syms += [(pad(seg_box(p["x"], p["y"], p["x"] + p["outward"][0] * STUB, p["y"] + p["outward"][1] * STUB)), "핀 " + k, None, False) for k, p in pins.items()]
+        fields.update(free_fields(text, move, got, obst + titles + edge + syms))
+        obst = [(b, d, r, False) for b, d, r in sch_texts(text, fields)[1]] + bodies
+        if not guard:
+            print("글자 자리 자동 이동: %s" % (" ".join(r for r in move if r in fields) or "빈자리 없음"))
+    clash = ["글자 " + c for c in field_clashes(obst + titles, got)]
+
     # 3) 전원 심볼(핀마다 짧은 선, 겹치면 늘리거나 뒤집음), PWR_FLAG, 실선, 실선 넷 이름표, 블록 제목, 표제란
     steps, done = [], set()
-    edge = edge_boxes(style.get("paper", "A4"))  # 깃발에만 적용(전원 심볼은 부품 바로 옆이라 테두리 판정을 넣지 않음)
+    # edge 는 깃발에만 적용(전원 심볼은 부품 바로 옆이라 테두리 판정을 넣지 않음)
     lines = line_boxes(text, pins)  # 깃발 선 판정용 선·핀 점, 깃발 선을 그리는 대로 더함
     spots, stubs = {}, {}  # 넷별 전원 심볼 자리 [(핀, ex, ey, lib)], 핀별 전원 심볼 선 상자
     for net, lib in power.items():
@@ -513,7 +559,7 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
         elif isinstance(lab, list):  # [x, y, 각도]: 선 위 임의 지점
             steps.append(["sch", "label", net, "--at", xy(lab[0], lab[1]), "--angle", str(lab[2])])
     vals = {c["ref"]: c.get("value", "") for c in intent["components"]}
-    for ref, fs in style.get("fields", {}).items():  # 라이브러리 기본 필드 위치가 선·심볼과 겹칠 때
+    for ref, fs in fields.items():  # 라이브러리 기본 필드 위치가 선·심볼과 겹칠 때
         for fname, (fx, fy) in fs.items():
             steps.append(["sch", "set-field", ref, fname, ref if fname == "Reference" else vals[ref], "--at", xy(fx, fy)])
     for t, x, y, size in style.get("texts", []):

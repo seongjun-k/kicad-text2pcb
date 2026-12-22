@@ -394,7 +394,7 @@ def run_all(pro):
     checks += check_current(pcb, text)
     zones = []
     if layers > 2:
-        zones.append("내층·스택업 검사 없음 (구리 %d층)" % layers)
+        zones.append("내층 전원 면·스택업 검사 없음 (구리 %d층, GND 내층과 차동쌍 기준면은 검사함)" % layers)
     if g is None and diff_pairs(names):
         zones.append("차동쌍 길이·임피던스 검사 없음 (%s)" % ", ".join(diff_pairs(names)[:3]))
     values["copper_layers"] = layers
