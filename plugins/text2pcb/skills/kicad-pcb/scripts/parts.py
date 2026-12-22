@@ -3,12 +3,12 @@
 사용: python parts.py <명령> ...
   lib   <검색어...>              KiCad 기본 심볼 라이브러리 검색(오프라인): 심볼 | 풋프린트 | 설명 | 데이터시트 URL
                                  예) parts.py lib ldo 3.3v    parts.py lib esp32-c3
-  jlc   <검색어...>              JLCPCB 재고·단가·Basic/Preferred/Extended (jlcsearch, 키 없음. 결과 없으면 Orca 브라우저). 참고값
+  jlc   <검색어...>              JLCPCB 재고·단가·Basic/Preferred/Extended (공개 부품 목록 jlcparts 를 하루 한 번 받아 검색, 없으면 jlcsearch). 참고값
                                  예) parts.py jlc AP2112K-3.3TRG1    parts.py jlc C51118
-  jlc --each <검색어> <검색어>...  인자 하나를 검색어 하나로 보고 동시에 조회(JLC_THREADS 개씩, Orca 탭도 따로), "== 검색어" 아래 입력 순서대로 출력
+  jlc --each <검색어> <검색어>...  인자 하나를 검색어 하나로 보고 동시에 조회(JLC_THREADS 개씩), "== 검색어" 아래 입력 순서대로 출력
                                  예) parts.py jlc --each "1N4007 DO-41" "16MHz HC-49US" L7805CV
   bomdata <bom.csv> -o <json>    BOM CSV(kce 형식, 열 "LCSC Part #")의 LCSC 번호별 품번·등급·재고·단가(USD)를 JSON 으로 저장
-  ds    <품번> [--out DIR]       데이터시트 PDF 다운로드: 라이브러리 URL → DigiKey → JLCPCB (기본 저장: 부품 DB의 datasheets/)
+  ds    <품번> [--out DIR]       데이터시트 PDF 다운로드: 라이브러리 URL → JLCPCB → DigiKey (기본 저장: 부품 DB의 datasheets/)
                                  예) parts.py ds TPS62130
   price <품번>                   Octopart 유통사별 재고·가격 요약 (Orca 브라우저 필요, 없으면 건너뜀)
   card  <품번> [--sym LIB:SYM]   부품 DB에 카드 생성(라이브러리·JLC·데이터시트 자동 채움). 이미 있으면 경로만 출력
@@ -17,10 +17,10 @@
   pages <pdf> [키워드...]        데이터시트에서 핀·절대최대정격·레이아웃·전기적 특성 등이 있는 쪽 번호
   text  <pdf> <쪽>               그 쪽의 글자만 출력 (예: 3,5-7). PDF를 직접 못 읽는 에이전트용, 표·그림은 png 로 봄
   png   <pdf> <쪽> [--out 폴더]   그 쪽을 그림(PNG)으로 저장하고 경로 출력 (기본 폴더: pdf 옆 pages/). 핀 배치 그림 읽기용
-Orca 는 선택 사항이다. 없으면 브라우저가 필요한 경로(ds 의 DigiKey·JLCPCB, price)는 "건너뜀(Orca 없음)"을 출력하고 계속한다.
+Orca 는 선택 사항이다. 없으면 브라우저가 필요한 경로(ds 의 DigiKey, price)는 "건너뜀(Orca 없음)"을 출력하고 계속한다.
 부품 DB 위치: 환경변수 KICAD_PARTS_DB → 위 폴더 중 kicad-parts/ 가 있는 곳 → text2pcb 플러그인이 설치된 프로젝트 루트(.claude/settings.json) → 현재 폴더
 """
-import sys, os, re, csv, json, glob, time, tempfile, subprocess, urllib.request, urllib.parse
+import sys, os, re, csv, json, glob, gzip, time, functools, tempfile, threading, subprocess, urllib.request, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
@@ -33,8 +33,11 @@ TABS = Path(tempfile.gettempdir()) / "text2pcb_tabs"  # 지금 연 Orca 탭의 �
 TAB_STALE = 300  # 이보다 오래된 표시는 버려진 탭으로 봄 [s] (정상 조회는 1분 안에 끝남)
 DENIED = r"/^\s*Access Denied/.test(document.body.innerText)"  # 사이트가 자동 접속을 막은 화면
 BLOCK_WAIT = 3600  # 막힌 사이트에 다시 요청하기까지 쉬는 시간 [s] (임의 값)
-JLC_KEEP = 86400  # jlcpcb.com 검색 결과를 다시 쓰는 시간 [s]
-JLC_THREADS = 3  # jlc --each 동시 조회 수. 여러 작업이 6개씩 열었을 때 jlcpcb.com 이 접속을 막음 (2026-12-22 확인)
+JLC_KEEP = 86400  # 받아 둔 JLC 부품 목록을 다시 쓰는 시간 [s]
+JLC_FEW = 100  # 이보다 적은 재고는 주문 전에 동날 수 있어 목록 뒤로 보냄 (임의 값)
+JLC_HITS = 40  # 목록에서 상세를 읽을 부품 수 (임의 값)
+JLC_LOCK = threading.Lock()  # 동시 조회가 목록을 각자 받지 않게 함
+JLC_THREADS = 3  # jlc --each 동시 조회 수
 
 
 # 1. 부품 DB 위치
@@ -84,8 +87,8 @@ def lib_search(words, limit=20):
     return hits[:limit]
 
 
-# 3. JLCPCB 부품 검색: jlcsearch(키 없음, 비공식) 우선, 결과가 없으면 Orca 브라우저로 jlcpcb.com (선택)
-JLC_ROW = re.compile(r"\n([^\n]+)\n\n\1\n\n(?:RoHS Compliant\n\n)?C(\d{4,})\n\n([^\n]+)\n\n([^\n]+)\n\n\4\n\n([^\n]+)\n\n\5\n\n(\d+)\n\n([^\n]+)")
+# 3. JLCPCB 부품 검색: 공개 목록 jlcparts 우선, 거기 없으면 jlcsearch(키 없음, 비공식).
+#    jlcpcb.com 검색 화면은 읽지 않음 (자동 접속을 막고 재고 숫자를 가림, 2026-12-22 확인)
 JLC_RANK = {"basic": 0, "preferred": 1, "extended": 2}  # 조립 시 추가 요금이 적은 순
 JLC_NOTE = "참고값: 재고·단가는 jlcpcb.com 과 수 %% 다를 수 있음 (조회 경로: %s)"
 
@@ -94,9 +97,9 @@ def price_tiers(s):  # "1-49:0.1089,50-149:0.09,6000-:0.0833" → [(1, 0.1089), 
     return sorted((int(lo), float(p)) for lo, p in re.findall(r"(\d+)(?:-\d*)?:([\d.]+)", s or ""))
 
 
-def jlc_sort_key(c):  # Basic > Preferred > Extended, 재고 있음 > 확인 못 함(null) > 0, 단가 낮은 순
+def jlc_sort_key(c):  # Basic > Preferred > Extended, 재고 JLC_FEW 이상 > 그 아래와 확인 못 함(null) > 0, 단가 낮은 순
     s = c["stock"]
-    return (JLC_RANK[c["class"]], 0 if s else 1 if s is None else 2, c["price"] if c["price"] is not None else float("inf"))
+    return (JLC_RANK[c["class"]], 0 if s and s >= JLC_FEW else 2 if s == 0 else 1, c["price"] if c["price"] is not None else float("inf"))
 
 
 def stock_text(c):
@@ -124,47 +127,89 @@ def jlcsearch(q):  # 실패하면 None. limit 옵션이 듣지 않아 전체를 
     return out
 
 
-def lcsc_info(num):  # "C51118" → 항목 또는 None. LCSC 번호 검색은 stock 이 null 이라 품번으로 한 번 더 찾아 채움
-    c = next((x for x in jlcsearch(num) or [] if x["lcsc"] == int(num[1:])), None)
-    if c and c["stock"] is None:
-        c["stock"] = next((x["stock"] for x in jlcsearch(c["mfr"]) or [] if x["lcsc"] == c["lcsc"]), None)
-    return c
-
-
+JLCPARTS = "https://yaqwsx.github.io/jlcparts/data/"  # JLC 부품 전체 목록 (MIT, 하루 세 번 갱신되는 정적 파일)
 NOT_ASKED = "조회 못 함 (부품이 없다는 뜻이 아님)"
 
 
-def jlc_browser(q):  # jlcpcb.com 검색 결과 쪽 글자를 파싱. Orca 가 없거나 접속이 막히면 None
-    memo = TABS.with_name("text2pcb_jlc") / (urllib.parse.quote(q.upper(), safe="")[:150] + ".txt")  # 같은 검색을 되풀이해 요청하지 않게 함
-    if memo.is_file() and time.time() - memo.stat().st_mtime < JLC_KEEP:
-        return json.loads(memo.read_text(encoding="utf-8"))
-    t = browse("https://jlcpcb.com/parts/componentSearch?searchTxt=" + urllib.parse.quote(q),
-               wait="/C[0-9]{4,}/.test(document.body.innerText)")  # 첫 화면은 "0 Found"가 먼저 뜨고 결과가 나중에 채워짐
-    if t is None:
+def jlcparts_text(name):  # 목록 파일 하나를 받아 풀어 주는 함수. 하루 동안 임시 폴더의 것을 다시 쓰고, 못 받으면 옛 것, 그것도 없으면 None
+    f = TABS.with_name("text2pcb_jlcparts") / name
+    old = lambda: not f.is_file() or time.time() - f.stat().st_mtime > JLC_KEEP
+    if old():
+        try:
+            with urllib.request.urlopen(urllib.request.Request(JLCPARTS + name, headers=UA), timeout=60) as r:
+                b = r.read()
+            f.parent.mkdir(exist_ok=True)
+            tmp = f.with_name("%s.%d.%d" % (name, os.getpid(), threading.get_ident()))
+            tmp.write_bytes(b)
+            os.replace(tmp, f)  # 동시에 도는 다른 실행이 반쯤 쓴 파일을 읽지 않게 함
+        except OSError as e:
+            if old():  # 다른 실행이 먼저 저장해 바꾸지 못한 것이면 그 파일을 씀
+                print("jlcparts 목록을 새로 받지 못함: %s" % e, file=sys.stderr)
+    return gzip.decompress(f.read_bytes()).decode("utf-8") if f.is_file() else None
+
+
+@functools.lru_cache(None)
+def jlcparts_base():  # (검색 색인 줄 목록, 속성 표) 또는 None
+    idx, lut = jlcparts_text("search-index.tsv.gz"), jlcparts_text("attributes-lut.json.gz")
+    return (idx.split("\n"), json.loads(lut)) if idx and lut else None
+
+
+def jlcparts_row(row, lut):  # 목록 한 줄 → 항목
+    at = {}
+    for i in row[8]:
+        name, v = lut[i]
+        if name in ("Basic/Extended", "Package", "Manufacturer"):
+            at[name] = next(iter(v["values"].values()))[0]
+    return {"mfr": row[1], "lcsc": int(row[0][1:]), "stock": row[9], "price": min(((p["qFrom"], p["price"]) for p in row[5]), default=(0, None))[1],
+            "class": at.get("Basic/Extended", "").lower() if at.get("Basic/Extended", "").lower() in JLC_RANK else "extended",
+            "description": row[3] or "", "package": at.get("Package") or "", "maker": at.get("Manufacturer") or "", "ds": row[4] or ""}
+
+
+def word_miss(ws, text):  # 통째로 맞지 않은 단어 수. 값은 단위를 뗀 것도 같게 봄 (10k = 10kω, 1% = ±1%). 110kω 가 10k 에 걸리는 것을 뒤로 보냄
+    ts = set(text.split())
+    return sum(not {w, w + "ω", "±" + w} & ts for w in ws)
+
+
+def jlcparts(q):  # 모든 단어가 든 부품 JLC_HITS 개까지. 품번이 첫 단어로 시작하는 것, 단어가 통째로 맞는 것, 번호가 작은 것(Basic 이 몰려 있음) 순. 목록을 못 받으면 None
+    with JLC_LOCK:
+        base = jlcparts_base()
+    if base is None:
         return None
-    out = [{"mfr": m[0], "lcsc": int(m[1]), "stock": int(m[5]), "price": float(n[1]) if (n := re.search(r"\$\s*(\d+(?:\.\d+)?)", m[6])) else None,
-             "class": "basic" if m[2] == "Basic" else "preferred" if "Prefer" in m[2] else "extended",
-             "description": m[3], "maker": m[4], "package": ""} for m in JLC_ROW.findall(t)]
-    if out:
-        memo.parent.mkdir(exist_ok=True)
-        memo.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    ws = q.lower().split()
+    hits = []
+    for l in base[0]:
+        if ws[0] in l:
+            num, shard, text = l.split("\t")
+            if all(w in text for w in ws):
+                part = not (re.search("[a-z]", ws[0]) and text.split(" ", 2)[1].startswith(ws[0]))
+                hits.append((part, part and word_miss(ws, text), int(num[1:]), shard))
+    hits = sorted(hits)[:JLC_HITS]
+    want, out = {"C%d" % n: m for _, m, n, _ in hits}, []
+    for shard in sorted({h[3] for h in hits}):
+        for l in (jlcparts_text(shard) or "").split("\n")[1:]:
+            if l and (num := l[2:l.index('"', 2)]) in want:
+                out.append({**jlcparts_row(json.loads(l), base[1]), "miss": want[num]})
     return out
+
+
+def lcsc_info(num):  # "C51118" → 항목 또는 None
+    return next((x for f in (jlcparts, jlcsearch) for x in f(num) or [] if x["lcsc"] == int(num[1:])), None)
 
 
 def jlc_search(q, limit=12):  # (정렬해 자른 목록, 조회 경로 이름)
     q = q.strip()
     if re.fullmatch(r"[Cc]\d+", q):
         c = lcsc_info(q.upper())
-        cs = [c] if c else None
-    else:
-        cs = jlcsearch(q)
-    src = "jlcsearch"
+        return ([c] if c else []), "jlcparts"
+    cs, src = jlcparts(q), "jlcparts"
     if not cs:
-        cs, src = jlc_browser(q), "jlcpcb.com(Orca)"
-        if cs is None:
+        api = jlcsearch(q)
+        if cs is None and api is None:
             return [], NOT_ASKED
+        if api:
+            cs, src = api, "jlcsearch"
     # 품번이 검색어로 시작하는 것을 앞에: 단가순만 쓰면 호환품에 밀려 찾던 부품이 잘림
-    return sorted(cs, key=lambda c: (not c["mfr"].upper().startswith(q.upper()), *jlc_sort_key(c)))[:limit], src
+    return sorted(cs or [], key=lambda c: (not c["mfr"].upper().startswith(q.upper()), c.get("miss", 0), *jlc_sort_key(c)))[:limit], src
 
 
 # 4. Orca 내장 브라우저 (선택). 없으면 browse 가 None 을 돌려주고 부르는 쪽은 건너뜀
@@ -262,15 +307,9 @@ def digikey_datasheet(mpn):  # 주문 품번이 정확할 때만 제품 페이�
     return r["t"] + r["p"] if "/products/detail/" in r["u"] else []
 
 
-def jlc_datasheets(mpn):  # JLCPCB 검색 결과에 제조사 PDF 링크가 붙어 있음. 품번이 URL에 든 것부터
-    found = "/C[0-9]{4,}/.test(document.body.innerText)"  # 결과가 없으면 C번호가 끝내 안 나타남
-    r = browse("https://jlcpcb.com/parts/componentSearch?searchTxt=" + urllib.parse.quote(mpn), wait=found,
-               js=found + " ? " + DS_JS + " : '{\"p\":[]}'", ms=20000)
-    if r is None:
-        return None
-    r = json.loads(r)
-    key = re.sub(r"[^a-z0-9]", "", mpn.lower())[:8]
-    return sorted(r["p"], key=lambda h: key not in re.sub(r"[^a-z0-9]", "", h.lower()))
+def jlc_datasheets(mpn):  # JLC 부품 목록에 붙은 데이터시트 링크. 품번이 똑같은 것, 등급과 재고 순
+    cs = [c for c in jlcparts(mpn) or [] if c["ds"] and c["mfr"].lower().startswith(mpn.lower())]
+    return [c["ds"] for c in sorted(cs, key=lambda c: (c["mfr"].lower() != mpn.lower(), *jlc_sort_key(c)))]
 
 
 def download(url, path):
@@ -285,10 +324,10 @@ def download(url, path):
 
 
 def get_datasheet(mpn, out, lib_url=""):
-    # 순서: KiCad 라이브러리 URL → DigiKey 제품 페이지 → JLCPCB 검색 결과의 PDF 링크
+    # 순서: KiCad 라이브러리 URL → JLC 부품 목록의 데이터시트 링크 → DigiKey 제품 페이지 (DigiKey 검색은 다른 제품 문서를 줄 때가 있음, HR911105A 2026-12-22 확인)
     found, log = [], []
-    sources = [("라이브러리", lambda: [lib_url] if lib_url.startswith("http") else []), ("DigiKey", lambda: digikey_datasheet(mpn)),
-               ("JLCPCB", lambda: jlc_datasheets(mpn))]
+    sources = [("라이브러리", lambda: [lib_url] if lib_url.startswith("http") else []), ("JLCPCB", lambda: jlc_datasheets(mpn)),
+               ("DigiKey", lambda: digikey_datasheet(mpn))]
     base = (re.match(r"[A-Za-z]+\d+", mpn) or [None])[0]
     if base and base != mpn:  # 주문 품번이 아니면 결과가 없으므로 기본 품번(MCP73831-2-OT → MCP73831)으로 한 번 더
         sources.append(("JLCPCB(%s)" % base, lambda: jlc_datasheets(base)))
@@ -416,10 +455,10 @@ def bomdata(path, out):  # 종료 코드: 0 전부 조회됨, 1 일부 못 찾�
         if not c:
             miss.append(n)
         data[n] = {"mpn": c and c["mfr"], "class": c and c["class"], "stock": c and c["stock"], "price": c and c["price"],
-                   "source": "jlcsearch", "date": date.today().isoformat()}
+                   "source": "jlcparts", "date": date.today().isoformat()}
     Path(out).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     print("%d개 조회, 못 찾음 %d개%s -> %s" % (len(nums), len(miss), " (%s)" % ", ".join(miss) if miss else "", out))
-    print(JLC_NOTE % "jlcsearch")
+    print(JLC_NOTE % "jlcparts")
     return 1 if miss else 0
 
 
@@ -427,13 +466,17 @@ def selftest():  # 네트워크 없이 파서·정렬·null 처리 점검
     assert price_tiers("1-49:0.1089,50-149:0.0900,6000-:0.0833") == [(1, 0.1089), (50, 0.09), (6000, 0.0833)]
     assert price_tiers("6000-:0.0833,1-49:0.1") == [(1, 0.1), (6000, 0.0833)] and price_tiers(None) == [] and price_tiers("") == []
     mk = lambda cl, st, pr: {"class": cl, "stock": st, "price": pr}
-    cs = [mk("extended", 100, 0.01), mk("basic", 0, 0.5), mk("preferred", 5, 0.2), mk("basic", None, 0.3), mk("basic", 9, 0.4),
-          mk("basic", 9, None), mk("basic", 9, 0.1)]
+    cs = [mk("extended", 100, 0.01), mk("basic", 0, 0.5), mk("preferred", 500, 0.2), mk("basic", 9, 0.3), mk("basic", 900, 0.4),
+          mk("basic", 900, None), mk("basic", 900, 0.1)]
     got = [(c["class"], c["stock"], c["price"]) for c in sorted(cs, key=jlc_sort_key)]
-    assert got == [("basic", 9, 0.1), ("basic", 9, 0.4), ("basic", 9, None), ("basic", None, 0.3), ("basic", 0, 0.5),
-                   ("preferred", 5, 0.2), ("extended", 100, 0.01)], got
+    assert got == [("basic", 900, 0.1), ("basic", 900, 0.4), ("basic", 900, None), ("basic", 9, 0.3), ("basic", 0, 0.5),
+                   ("preferred", 500, 0.2), ("extended", 100, 0.01)], got
     assert stock_text(mk("basic", None, None)) == "재고 확인 못 함" and stock_text(mk("basic", 0, None)) == "재고 0"
     assert price_text(mk("basic", 1, None)) == "단가 없음" and price_text(mk("basic", 1, 0.1577)) == "$0.1577"
+    assert word_miss(["0603", "10k", "1%"], "c1 x ±1% 10kω 0603") == 0 and word_miss(["0603", "10k"], "c2 y 110kω 0603") == 1
+    lut = [["Basic/Extended", {"values": {"x": ["Basic", "identifier"]}}], ["Package", {"values": {"identifier": ["SOT-23", "identifier"]}}]]
+    row = jlcparts_row(["C15127", "AO3401A", 3, "P", "http://x", [{"qFrom": 50, "price": 0.08}, {"qFrom": 1, "price": 0.1}], None, None, [0, 1], 7, 1], lut)
+    assert (row["lcsc"], row["class"], row["package"], row["price"], row["stock"]) == (15127, "basic", "SOT-23", 0.1, 7), row
     global orca, TABS
     keep, closed = (orca, TABS), []
     with tempfile.TemporaryDirectory() as d:  # 오래된 표시의 탭만 닫고, 시간 초과면 표시를 남겨 다음에 다시 시도

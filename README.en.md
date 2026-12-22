@@ -49,7 +49,7 @@ Required:
 You do not have to do 2, 4 and 5 yourself. After installing the plugin, tell the agent "check the setup" ("설치 점검해줘"). It checks the KiCad path, required tools and a demo board DRC, and installs everything missing (`doctor.py --install`). The same check also runs first when you make your first board. In a non-interactive run such as `claude -p` no approval prompt appears, so nothing gets installed. In that case run the check in an interactive session, or run `skills/kicad-pcb/scripts/doctor.py --install` from the plugin folder yourself.
 
 Optional:
-- Running inside an [Orca](https://github.com/stablyai/orca) terminal adds DigiKey, JLCPCB and Octopart web search. It works without Orca, using only the KiCad library search and the unofficial JLC API.
+- Running inside an [Orca](https://github.com/stablyai/orca) terminal adds DigiKey and Octopart web search. It works without Orca, using the KiCad library search and the public JLC parts list ([jlcparts](https://github.com/yaqwsx/jlcparts)).
 - To let the agent edit a board that is open in a KiCad window (not needed for making a new board): this needs KiCad's IPC API server and `kicad-python`. The setup check (`doctor.py --install`) turns on the server and installs the package when KiCad is closed. If KiCad is running, turn it on in `Preferences > Plugins` yourself.
 
 ### 2-A. Install in Claude Code
