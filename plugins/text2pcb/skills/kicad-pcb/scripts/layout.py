@@ -168,6 +168,8 @@ def check(b):
     if len(sw) > 1:
         bad.append(("배치 버튼", "버튼: 여러 변에 흩어짐(%s), 한 변에 나란히 있어야 조작 위치가 일정함" % ", ".join("%s=%s" % kv for kv in sorted(side.items()) if kv[0].startswith("SW"))))
     ics = [p for f in fps if re.match(r"^U\d", f.GetReference()) for p in f.Pads()]
+    # RJ45 센터탭 커패시터는 IC 핀 대신 잭 몸체까지의 거리로 봄 (핀이 몸체 안쪽이라 핀 기준 거리는 못 맞춤)
+    jacks = [(outline(f), {p.GetNetname() for p in f.Pads()}) for f in fps if "RJ45" in f.GetFPIDAsString()]
     for f in fps:
         v = farad(f.GetValue()) if f.GetReference().startswith("C") and len(f.Pads()) == 2 else None
         if v is None or v > K["decap_c_max_f"]:
@@ -178,6 +180,8 @@ def check(b):
         pins = [p for p in ics if p.GetNetname() == pw[0].GetNetname()]
         if pins:
             x, y = mm(pw[0].GetPosition().x), mm(pw[0].GetPosition().y)
+            if any(pw[0].GetNetname() in nets and dist(o, x, y) <= K["decap_max_mm"] for o, nets in jacks):
+                continue
             p = min(pins, key=lambda p: dist(box(p.GetBoundingBox()), x, y))
             d = dist(box(p.GetBoundingBox()), x, y)
             if d > K["decap_max_mm"]:

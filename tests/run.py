@@ -280,6 +280,38 @@ def t_gnd_plane():
             check(rc == 0, "route.py 삽입 실패: %s" % tail(o, e))
 
 
+TAP = r"""
+import os, sys, pcbnew
+V = pcbnew.VECTOR2I_MM
+b = pcbnew.BOARD()
+nets = {n: pcbnew.NETINFO_ITEM(b, n) for n in ("VDDA", "GND")}
+for n in nets.values(): b.Add(n)
+r = pcbnew.PCB_SHAPE(b, pcbnew.SHAPE_T_RECT); r.SetLayer(pcbnew.Edge_Cuts); r.SetStart(V(0, 0)); r.SetEnd(V(60, 60)); b.Add(r)
+def part(ref, value, lib, x, y, pads):
+    f = pcbnew.FOOTPRINT(b); f.SetReference(ref); f.SetValue(value); f.SetFPID(pcbnew.LIB_ID(*lib)); f.SetPosition(V(x, y)); b.Add(f)
+    for i, (net, dx) in enumerate(pads):
+        p = pcbnew.PAD(f); p.SetNumber(str(i + 1)); p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetLayerSet(pcbnew.PAD.SMDMask()); p.SetSize(V(1, 1))
+        f.Add(p); p.SetPosition(V(x + dx, y)); p.SetNet(nets[net])
+part("U1", "PHY", ("Lib", "QFN"), 50, 30, [("VDDA", 0), ("GND", 2)])
+part("J1", "RJ45", ("Lib", "RJ45_X"), 10, 30, [("VDDA", 0), ("GND", 10)])
+part("C1", "100nF", ("Lib", "C"), float(sys.argv[2]), 30, [("VDDA", 0), ("GND", 1.6)])
+pcbnew.SaveBoard(sys.argv[1], b)
+sys.stdout.flush(); os._exit(0)
+"""
+
+
+def t_tap():
+    # 6-9) RJ45 센터탭 커패시터: 잭 몸체 옆이면 IC 핀에서 멀어도 통과, 잭에서도 멀면 디커플링 위반
+    d = tempfile.mkdtemp(dir=TMP)
+    gen, pcb = Path(d) / "gen.py", Path(d) / "b.kicad_pcb"
+    gen.write_text(TAP, encoding="utf-8")
+    for x, want in ((22, False), (35, True)):
+        rc, out, err = kpy(gen, pcb, str(x))
+        check(pcb.is_file(), "시험 보드 생성 실패: %s" % tail(out, err))
+        rc, out, err = kpy(SCRIPTS / "layout.py", "check", pcb)
+        check(rc in (0, 1) and ("C1(100nF)" in out) == want, "C1 x=%d: 위반 %s 기대: %s" % (x, want, tail(out, err)))
+
+
 # 7. order.py 결과 폴더는 한 번만 만들어 bom_xlsx 항목이 씀. 만들지 못하면 order 항목이 실패로 잡히므로 bom_xlsx 는 건너뜀
 def order_dir():
     if "order" not in CACHE:
@@ -353,7 +385,7 @@ CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN,
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
          ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
          ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch),
-         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane)]
+         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap)]
 
 
 # 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수
