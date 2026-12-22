@@ -295,6 +295,11 @@ def part(ref, value, lib, x, y, pads):
 part("U1", "PHY", ("Lib", "QFN"), 50, 30, [("VDDA", 0), ("GND", 2)])
 part("J1", "RJ45", ("Lib", "RJ45_X"), 10, 30, [("VDDA", 0), ("GND", 10)])
 part("C1", "100nF", ("Lib", "C"), float(sys.argv[2]), 30, [("VDDA", 0), ("GND", 1.6)])
+for n in ["GA"] + ["G%d" % i for i in range(6)]:
+    nets[n] = pcbnew.NETINFO_ITEM(b, n); b.Add(nets[n])
+for i in range(6): part("Q%d" % (i + 1), "FET", ("Lib", "TDSON-8"), 5 + 4 * i, 5, [("GND", 0), ("GND", 0.5), ("GND", 1), ("G%d" % i, 1.5)])
+part("R1", "10", ("Lib", "R"), 40, 5, [("G0", 0), ("GA", 1.6)])  # 게이트 저항 건너도 세어야 6개
+part("U2", "DRV", ("Lib", "QFN"), float(sys.argv[2]) - 7, 12, [("GA", 0)] + [("G%d" % i, i) for i in range(1, 6)])
 part("J2", "LCD", ("Lib", "FPC"), 10, 50, [("VDDA", 0), ("GND", 10)])
 for i in (2, 3): part("C%d" % i, "100nF", ("Lib", "C"), 22, 46 + 2 * i, [("VDDA", 0), ("GND", 1.6)])
 pcbnew.SaveBoard(sys.argv[1], b)
@@ -304,6 +309,7 @@ sys.stdout.flush(); os._exit(0)
 
 def t_tap():
     # 6-9) RJ45 센터탭 커패시터: 잭 몸체 옆이면 IC 핀에서 멀어도 통과, 잭에서도 멀면 디커플링 위반
+    #      3상 게이트 드라이버 U2: MOSFET 줄 가운데(x=15)면 통과, 줄 밖(x=28)이면 위반
     d = tempfile.mkdtemp(dir=TMP)
     gen, pcb = Path(d) / "gen.py", Path(d) / "b.kicad_pcb"
     gen.write_text(TAP, encoding="utf-8")
@@ -312,6 +318,7 @@ def t_tap():
         check(pcb.is_file(), "시험 보드 생성 실패: %s" % tail(out, err))
         rc, out, err = kpy(SCRIPTS / "layout.py", "check", pcb)
         check(rc in (0, 1) and ("C1(100nF)" in out) == want, "C1 x=%d: 위반 %s 기대: %s" % (x, want, tail(out, err)))
+        check(("U2(DRV)" in out) == want and ("커넥터 J1 몸체에서" in out) == want, "U2 x=%d: 위반 %s 기대: %s" % (x - 7, want, tail(out, err)))
         # 다른 커넥터 옆은 하나까지만 커넥터 몫, 둘째는 위반
         check(sum("C%d(100nF)" % i in out for i in (2, 3)) == 1, "J2 옆 커패시터 2개 중 1개만 위반 기대: %s" % tail(out, err))
 

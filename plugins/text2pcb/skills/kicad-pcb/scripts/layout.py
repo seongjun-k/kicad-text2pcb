@@ -3,7 +3,7 @@
 #       "$KPY" layout.py silk  <board.kicad_pcb> [--size 1.0] [--role SW1=RESET --role J2=UART ...] [--keep U1,J2]
 #       "$KPY" layout.py pins  <board.kicad_pcb> J2 J3 ... [--back] [--size 1.0] [--name J3.20=EN ...]
 #       "$KPY" layout.py --selftest        (pcbnew 없이 도는 자체 점검)
-#   check  배치(꽂거나 누르는 부품은 가장자리, 버튼은 한 변, 디커플링 거리, 장착 구멍 여유, 회전, 면적 사용률)와
+#   check  배치(꽂거나 누르는 부품은 가장자리, 버튼은 한 변, 디커플링 거리, 3상 게이트 드라이버 위치, 장착 구멍 여유, 회전, 면적 사용률)와
 #          실크(패드 덮음, 부품 밑, 겹침, 보드 밖, 다른 부품과 헷갈림, 글자 규격, 180° 글자) 위반 목록.
 #          위반마다 이유 문장이 붙고, 같은 종류는 개수 한 줄 + 처음 10개만 보임
 #          종료 코드 0 위반 없음 / 1 위반 / 2 실행 못 함(사용법 오류, 보드 못 엶)
@@ -20,6 +20,7 @@
 # silk, pins 는 저장할 때 바로 전 파일을 X.kicad_pcb.bak 으로 남긴다
 # 설계값은 design-defaults.json 에 있고, 보드 파일과 같은 폴더의 design-rules.json 이 있으면 최상위 키 단위로 덮어씀
 import sys, os, re, math, json, shutil
+from gate import POWER_FET
 
 try:
     import pcbnew
@@ -192,7 +193,31 @@ def check(b):
             if d > K["decap_max_mm"] and own:
                 served.add(own)
             elif d > K["decap_max_mm"]:
-                bad.append(("배치 디커플링", "%s(%s): %s 전원 핀(%s)에서 %.1fmm, %.1fmm 안이어야 전원 잡음을 막음" % (f.GetReference(), f.GetValue(), p.GetParentFootprint().GetReference(), p.GetNumber(), d, K["decap_max_mm"])))
+                con = min(((dist(o, x, y), r) for r, o, nets in conns if pw[0].GetNetname() in nets), default=None)  # 센터탭 커패시터를 IC 것으로 오해해 위반을 넘기는 것을 막음
+                bad.append(("배치 디커플링", "%s(%s): %s 전원 핀(%s)에서 %.1fmm%s, %.1fmm 안이어야 전원 잡음을 막음" % (f.GetReference(), f.GetValue(), p.GetParentFootprint().GetReference(), p.GetNumber(), d, ", 커넥터 %s 몸체에서 %.1fmm" % con[::-1] if con else "", K["decap_max_mm"])))
+    # 3상 게이트 드라이버: IC 하나가 전력 MOSFET 6개 이상의 게이트를 몰면(게이트 저항 하나 건너 포함) MOSFET 줄의 가운데에 있어야 함
+    # (통과한 보드 2개는 정가운데, 줄 밖 10mm 에 둔 보드는 게이트선이 서로 엇갈려 9개를 못 이음. 2026-12-22 확인)
+    gates = {}  # 넷 → 그 넷이 여는 MOSFET
+    for f in fps:
+        if re.match(r"^Q\d", f.GetReference()) and POWER_FET.search(f.GetFPIDAsString()):
+            g = "1" if re.search(r"D2PAK|TO-", f.GetFPIDAsString()) else "4"
+            for p in f.Pads():
+                if p.GetNumber() in (g, "G") and p.GetNetname():
+                    gates.setdefault(p.GetNetname(), {})[f.GetReference()] = f
+    direct = dict(gates)
+    for f in fps:
+        ends = [p.GetNetname() for p in f.Pads()] if f.GetReference().startswith("R") else []
+        for a, c in (ends, ends[::-1]) if len(ends) == 2 else ():
+            if a in direct and "GND" not in c.upper() and not power.match(c.lstrip("/").upper()):
+                gates[c] = {**gates.get(c, {}), **direct[a]}
+    for f in fps:
+        q = {r: o for p in f.Pads() for r, o in gates.get(p.GetNetname(), {}).items()} if re.match(r"^U\d", f.GetReference()) else {}
+        if len(q) >= 6:
+            pos = [[mm(v) for v in o.GetPosition()] for o in q.values()]
+            k = max((0, 1), key=lambda i: max(v[i] for v in pos) - min(v[i] for v in pos))
+            lo, hi, at = min(v[k] for v in pos), max(v[k] for v in pos), mm(f.GetPosition()[k])
+            if abs(at - (lo + hi) / 2) > (hi - lo) / 4:
+                bad.append(("배치 게이트 드라이버", "%s(%s): %s=%.1f, MOSFET %d개 줄(%.1f~%.1f)의 가운데 %.1f 근처(±%.1f)여야 세 상의 게이트선이 서로 엇갈리지 않음" % (f.GetReference(), f.GetValue(), "xy"[k], at, len(q), lo, hi, (lo + hi) / 2, (hi - lo) / 4)))
     # 레귤레이터: 패드 6개 이하 U 중 GND 와 전원 넷 둘 이상에 걸린 것, 전원 넷마다 값과 상관없이 가장 가까운 커패시터
     caps = [(c, q) for c in fps if c.GetReference().startswith("C") and len(c.Pads()) == 2 and any("GND" in q.GetNetname().upper() for q in c.Pads()) for q in c.Pads()]
     for f in fps:
