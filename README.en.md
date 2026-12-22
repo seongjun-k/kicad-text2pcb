@@ -119,6 +119,7 @@ Manufacturing: JLCPCB assembly, 0603, Basic parts first
 | `routegen.py` | Draft 45° paths for every unrouted connection (plan.json): pattern candidates, vias, grid maze search (A*), rip-up and redraw of blocking connections, zone-net fanout, GND stitching vias next to signal vias. Lists the connections it could not make with the nets that block them |
 | `route.py` | Check a routing plan (JSON) for 45° and clearance, batch insert tracks and vias, then check unconnected items per net (open board or file) |
 | `zonestitch.py` | After a zone fill, plan vias (stitch.json) that join cut-off pieces (islands) of a zone net to the main pour on another layer where they overlap, and list the pads it could not join |
+| `current.py` | For a high-current path (net:from:to:amps): resistance, where the current crowds, current per via, estimated heating. Fails when it gets too hot or is not connected |
 | `review.py` | Pre-order electrical and fab review with the kicad-happy analyzers, release verdict summary |
 | `gate.py` | Release verdict in one command: ERC, DRC, unconnected, body overlap, outside outline, 3D models, placement, routing angle, diff-pair length difference, impedance, pin-pad numbers. Areas it could not check are marked "검사 없음" (not checked) |
 | `impedance.py`, `boardcheck.py` | Diff-pair width and gap calculation; routing angle, diff-pair length difference and impedance measured on the finished board |

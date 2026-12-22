@@ -40,8 +40,11 @@ Outer-layer width in mm (IPC-2221, one layer, still air). Parallel layers add up
 3. Gate traces: 0.5 mm (20 mil) or wider, short. Run each high-side gate next to its switch-node sense trace, each low-side gate next to its source return.
 4. Shunt sense: two parallel traces from the inner edges of the shunt pads straight to the amplifier, nothing else on them, no via to the GND plane on the way. Filter parts at the amplifier. If both ends share a net name with power copper, use a net tie (`NetTie:NetTie-2_SMD_Pad0.5mm`) so that the sense line cannot merge into the pour.
 5. Then logic signals.
+6. **Measure the paths** after the last zone fill: `"$KPY" scripts/current.py $P.kicad_pcb --path "PH_A:Q1,Q2:J3:35" --path "+BATT:J1:Q1:24" ...`, one `--path net:from:to:A(RMS)` for every phase (both FETs → motor pad), battery → each high-side FET, low-side FET → shunt, shunt → battery return. For a sine peak I the phase carries 0.71 x I RMS and each FET, its battery feed and its return at most about 0.48 x I. Add `--oz 2,0.5,0.5,2` when the order uses 2 oz. It prints the resistance, where the current crowds, the worst via, and fails when all paths together heat the copper above `--rise` (20 °C).
+   - DRC, gate.py and zonestitch.py accept any connection: in a showcase run one signal trace separated a high-side FET's drain copper from its via field, a single via was left to carry 24 A, and every check passed.
+   - Compare the three phases with each other: the same path should have a similar resistance in all three. A phase several times higher has a cut pour; open the printed spot with `render.py --box` and move the trace that cuts it. Then run it again.
 - Ground: one unbroken inner GND plane. Separate power and logic by placement, not by a cut; shunt returns meet the plane at one area.
 - Exposed pads: 0.2 mm holes in 0.5 mm vias under the pad, solid to the GND plane and the back pour.
 
 ## 5. Report
-Give a table: path, RMS and peak current, narrowest copper width and layer count, vias at each layer change, calculated rise. State what was assumed for continuous current and cooling, and that thermal and switching behaviour were not measured on hardware.
+Give a table from `current.py`: path, RMS and peak current, resistance, loss, worst via, calculated rise. State what was assumed for continuous current and cooling, and that thermal and switching behaviour were not measured on hardware.

@@ -252,6 +252,15 @@ def t_zonestitch():
     check(rc == 0 and "GND: 미연결 0" in out, "stitch.json 삽입 종료 코드 %d, 'GND: 미연결 0' 없음: %s" % (rc, tail(out, err)))
 
 
+def t_current():
+    # 6-7) 트랙 하나로 이어진 넷: 0.1A 는 통과(저항 출력), 100A 는 온도 초과, 트랙을 지우면 이어지지 않음
+    net, pads, _ = target()
+    spec = "%s:%s:%s:" % (net, *(p.replace(":", ".") for p in pads))
+    for pro, amps, want, text in ((project(), "0.1", 0, "PASS"), (project(), "100", 1, "FAIL 경로"), (project(net), "0.1", 1, "이어지지 않음")):
+        rc, out, err = kpy(SCRIPTS / "current.py", pro.with_suffix(".kicad_pcb"), "--path", spec + amps)
+        check(rc == want and text in out, "%s A 종료 코드 %d (%d 기대), '%s' 없음: %s" % (amps, rc, want, text, tail(out, err)))
+
+
 # 7. order.py 결과 폴더는 한 번만 만들어 bom_xlsx 항목이 씀. 만들지 못하면 order 항목이 실패로 잡히므로 bom_xlsx 는 건너뜀
 def order_dir():
     if "order" not in CACHE:
@@ -324,7 +333,8 @@ XL, REN = ("openpyxl",), ("pypdfium2", "PIL")
 CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN, t_doctor), ("통합 drc.py", KCE, t_drc),
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
          ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
-         ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch)]
+         ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch),
+         ("통합 current.py", KCE, t_current)]
 
 
 # 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수
