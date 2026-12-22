@@ -39,7 +39,10 @@ SILK = (pcbnew.F_SilkS, pcbnew.B_SilkS) if pcbnew else ()
 
 # 1. 설계값
 def merge(base, over):  # 최상위 키 덮어쓰기만, "_" 로 시작하는 키(설명)는 무시
-    return {**base, **{k: v for k, v in over.items() if not k.startswith("_")}}
+    out = {**base, **{k: v for k, v in over.items() if not k.startswith("_")}}
+    if "diffpair_rules" in base and "diffpair_rules" in over:  # 보드 항목을 먼저 보고, 적지 않은 쌍에는 기본 항목을 계속 씀
+        out["diffpair_rules"] = {**over["diffpair_rules"], **{k: v for k, v in base["diffpair_rules"].items() if k not in over["diffpair_rules"]}}
+    return out
 
 
 def load_cfg(board_dir):  # 기본값 + 프로젝트 폴더의 design-rules.json. 읽지 못하면 ValueError
@@ -193,8 +196,9 @@ def check(b):
             if d > K["decap_max_mm"] and own:
                 served.add(own)
             elif d > K["decap_max_mm"]:
+                bga = " (BGA 는 뒷면에서 전원 볼 바로 아래에 둠, 한도를 늘리지 말 것: packs/bga.md)" if "BGA" in p.GetParentFootprint().GetFPIDAsString().upper() else ""
                 con = min(((dist(o, x, y), r) for r, o, nets in conns if pw[0].GetNetname() in nets), default=None)  # 센터탭 커패시터를 IC 것으로 오해해 위반을 넘기는 것을 막음
-                bad.append(("배치 디커플링", "%s(%s): %s 전원 핀(%s)에서 %.1fmm%s, %.1fmm 안이어야 전원 잡음을 막음" % (f.GetReference(), f.GetValue(), p.GetParentFootprint().GetReference(), p.GetNumber(), d, ", 커넥터 %s 몸체에서 %.1fmm" % con[::-1] if con else "", K["decap_max_mm"])))
+                bad.append(("배치 디커플링", "%s(%s): %s 전원 핀(%s)에서 %.1fmm%s, %.1fmm 안이어야 전원 잡음을 막음%s" % (f.GetReference(), f.GetValue(), p.GetParentFootprint().GetReference(), p.GetNumber(), d, ", 커넥터 %s 몸체에서 %.1fmm" % con[::-1] if con else "", K["decap_max_mm"], bga)))
     # 3상 게이트 드라이버: IC 하나가 전력 MOSFET 6개 이상의 게이트를 몰면(게이트 저항 하나 건너 포함) MOSFET 줄의 가운데에 있어야 함
     # (통과한 보드 2개는 정가운데, 줄 밖 10mm 에 둔 보드는 게이트선이 서로 엇갈려 9개를 못 이음. 2026-12-22 확인)
     gates = {}  # 넷 → 그 넷이 여는 MOSFET

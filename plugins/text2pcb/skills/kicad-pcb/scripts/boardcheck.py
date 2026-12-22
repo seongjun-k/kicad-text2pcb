@@ -10,6 +10,8 @@
 #            목표(diffpair_z_ohm) ± 허용(diffpair_z_tol) 안인 길이 비율 z_frac. 패드에서 2mm 안(팬아웃)은 제외.
 #            패드-패드 경로가 Z_SHORT_MM 이하인 쌍은 재지 않고 통과(z_short)
 #            외층(F.Cu·B.Cu) 마이크로스트립만 계산하고, 스택업은 보드 파일의 stackup 절에서 읽음
+#            쌍마다 다른 목표는 diffpair_rules (이름 정규식 → z_ohm, skew_mm)
+#            기준면(4층 이상): 외층 선 바로 안쪽 층에 존 구리가 없는 가장 긴 연속 구간 ref_gap [mm] 과, GND 가 아닌 존 위를 지난 길이 ref_other
 #   pad_numbers  풋프린트별 패드 번호 목록 (번호 없는 패드 제외, 핀-패드 번호 검사용)
 #   back     뒷면에 놓인 부품 참조 목록 (gate.py 겹침 검사에서 앞뒷면 쌍을 빼는 데 씀)
 #   gnd_plane  존이 GND 하나뿐인 내층(기준면) 목록과, 그 층에 놓인 다른 넷 트랙의 넷별 길이 [mm]
@@ -169,6 +171,48 @@ def z_profile(segP, segN, pads, stack, target, tol, step=0.2, clear=2.0):
     return (good / tot, min(zs), max(zs)) if tot and zs else None
 
 
+# 4-1. 쌍 이름에 맞는 (목표 임피던스, 길이차 한도). diffpair_rules 의 첫 일치 항목, 없는 값은 공통값
+def pair_rule(base, K):
+    r = next((v for k, v in K["diffpair_rules"].items() if re.search(k, base.upper())), {})
+    return r.get("z_ohm", K["diffpair_z_ohm"]), r.get("skew_mm", K["diffpair_skew_mm"])
+
+
+# 4-2. 기준면 표본. segs = [(층, x1, y1, x2, y2)], under(층, x, y) → 바로 안쪽 층의 존 넷 이름, 구리가 없으면 None, 외층이 아니면 ""
+#      → (구리 없는 최장 연속 길이, 그 끝 좌표, {GND 아닌 넷: 길이}). shortcut: 세그먼트를 넘어 이어지는 빈 구간은 따로 셈, 꺾인 곳에서 놓치면 합칠 것
+def ref_profile(segs, under, step=0.1):
+    gap, at, other = 0.0, None, collections.defaultdict(float)
+    for layer, x1, y1, x2, y2 in segs:
+        n = max(1, int(math.hypot(x2 - x1, y2 - y1) / step))
+        d = math.hypot(x2 - x1, y2 - y1) / n
+        run = 0.0
+        for i in range(n):
+            x, y = x1 + (x2 - x1) * (i + 0.5) / n, y1 + (y2 - y1) * (i + 0.5) / n
+            net = under(layer, x, y)
+            run = run + d if net is None else 0.0
+            if run > gap:
+                gap, at = run, (round(x, 2), round(y, 2))
+            if net and not is_gnd(net):
+                other[net] += d
+    return round(gap, 2), at, {k: round(v, 1) for k, v in other.items()}
+
+
+def ref_under(b):  # 보드 → ref_profile 의 under. 4층 미만이거나 안쪽 층에 존이 없으면 None
+    cu = list(b.GetEnabledLayers().CuStack())
+    if len(cu) < 4:
+        return None
+    fills = {name: [(z.GetNetname(), pcbnew.SHAPE_POLY_SET(z.GetFilledPolysList(l))) for z in b.Zones() if not z.GetIsRuleArea() and z.IsOnLayer(l)]
+             for name, l in ((b.GetLayerName(cu[0]), cu[1]), (b.GetLayerName(cu[-1]), cu[-2]))}
+    if not all(fills.values()):
+        return None
+
+    def under(layer, x, y):
+        if layer not in fills:
+            return ""
+        q = pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
+        return next((n for n, ps in fills[layer] if ps.Contains(q)), None)
+    return under
+
+
 # 5. 차동쌍 하나를 재는 함수. 양 끝은 두 넷에 모두 패드가 있는 부품 중 P 경로가 가장 긴 두 개
 def measure_pair(b, base, np_, nn, limit, stack, zt, ztol):
     nets = [(f, {p.GetNetname() for p in f.Pads()}) for f in b.GetFootprints()]  # FOOTPRINT 는 해시 안 됨
@@ -250,10 +294,16 @@ def run(path):
     assumed = not stack and b.GetCopperLayerCount() == 2
     if assumed:  # 2층은 보드 파일에 stackup 절이 없는 경우가 많아 JLC 기본 2층으로 보고 잼
         stack = {"F.Cu": STACK2_DEFAULT, "B.Cu": STACK2_DEFAULT}
-    pairs = []
+    pairs, under = [], ref_under(b)
     for base, pn, nn in diff_pair_nets(names):
-        pairs.append(dict(measure_pair(b, base, pn, nn, K["diffpair_skew_mm"], stack, K["diffpair_z_ohm"], K["diffpair_z_tol"]),
-                          z_stack_assumed=assumed))
+        zt, skew = pair_rule(base, K)
+        ref = {}
+        if under:
+            r = [ref_profile([(b.GetLayerName(t.GetLayer()), mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y))
+                              for t in tr if t.GetNetname() == n], under) for n in (pn, nn)]
+            w = max(r, key=lambda v: v[0])
+            ref = dict(ref_gap=w[0], ref_at=w[1], ref_limit=K["diffpair_ref_gap_mm"], ref_other={k: max(v[2].get(k, 0) for v in r) for v0 in r for k in v0[2]})
+        pairs.append(dict(measure_pair(b, base, pn, nn, skew, stack, zt, K["diffpair_z_tol"]), z_stack_assumed=assumed, **ref))
     # 실장 부품(SMD·스루홀 속성)인데 3D 모델 항목이 아예 없는 풋프린트. 장착 구멍처럼 속성 없는 것은 제외
     nomodel = sorted(f.GetReference() for f in b.GetFootprints()
                      if f.GetAttributes() & (pcbnew.FP_SMD | pcbnew.FP_THROUGH_HOLE) and len(f.Models()) == 0)
@@ -301,6 +351,16 @@ def selftest():
     assert z_profile(P, N, [], {}, 90, 0.10) is None
     f3, lo3, hi3 = z_profile(P, [("B.Cu", 0, 0.34, 20, 0.34, 0.17)], [], st, 90, 0.10)                  # 짝 선이 다른 층: 결합 없는 두 선
     assert abs(lo3 - 2 * impedance.microstrip(0.17, 0.1, 0.035, 4.4)[0]) < 1e-6 and lo3 == hi3, (f3, lo3)
+    K0 = json.load(open(layout.DEFAULTS, encoding="utf-8"))
+    want = {"USB_D": (90, 1.0), "USBA_SSRX": (90, 0.13), "PCIE_CLK_": (90, 0.13), "PERP0": (90, 0.13), "HDMI_D0_": (100, 0.15), "TMDS_CK_": (100, 0.15),
+            "ETH_TX": (100, 1.0), "ETH0_": (100, 1.0), "TRD0_": (100, 1.0)}
+    assert {k: pair_rule(k, K0) for k in want} == want, {k: pair_rule(k, K0) for k in want}
+    K1 = layout.merge(K0, {"diffpair_z_ohm": 85, "diffpair_rules": {"HDMI_CK": {"skew_mm": 0.3}}})
+    assert pair_rule("HDMI_CK_", K1) == (85, 0.3) and pair_rule("HDMI_D0_", K1) == (100, 0.15) and pair_rule("USB_D", K1) == (85, 1.0)
+    und = lambda l, x, y: "" if l != "F.Cu" else None if 4 < x < 6 else "GND" if x < 10 else "+5V"  # 4~6 은 끊김, 10 부터 전원 면
+    g, at, oth = ref_profile([("F.Cu", 0, 0, 15, 0), ("In2.Cu", 0, 0, 9, 0)], und)
+    assert abs(g - 2.0) < 0.11 and 5.8 < at[0] < 6 and abs(oth["+5V"] - 5) < 0.11 and list(oth) == ["+5V"], (g, at, oth)
+    assert ref_profile([("F.Cu", 0, 0, 3, 0)], und) == (0.0, None, {})
     print("boardcheck selftest 통과")
 
 

@@ -242,6 +242,13 @@ def check_geom(g, why):
             p["pair"], 100 * p["z_frac"], 100 * Z_FRAC_MIN, p["z_min"], p["z_max"]) for p in zbad]
         items += ["%s: 측정 못 함, %s" % (p["pair"], p.get("z_reason") or p.get("reason")) for p in ps if not p.get("z_measured")]
         out.append(judge("차동쌍 임피던스", len(ps), len(zd), len(zbad), note, items))
+        rd = [p for p in ps if "ref_gap" in p]  # 4층 이상에서만 잼
+        if rd:
+            cut = [p for p in rd if p["ref_gap"] > p["ref_limit"]]
+            pw = ["%s %s %.0fmm" % (p["pair"], k, v) for p in rd for k, v in p["ref_other"].items() if v > p["ref_limit"]]
+            items = ["%s: (%.1f, %.1f) 까지 %.1fmm 가 기준면 구리 없는 곳을 지남(한도 %.1f). 면의 틈을 피해 옮길 것 (packs/diffpair-usb.md)" % (
+                p["pair"], *p["ref_at"], p["ref_gap"], p["ref_limit"]) for p in cut]
+            out.append(judge("차동쌍 기준면", len(rd), len(rd), len(cut), "GND 아닌 면 기준: " + ", ".join(pw) + " (USB3, PCIe, HDMI 는 GND 위로)" if pw else "", items))
     return out
 
 
@@ -251,7 +258,7 @@ MAINS_OK = re.compile(r"상용 교류\s*[:：]\s*허용")  # design-spec.md 에 
 
 def applied_packs(layers, names, text):
     return [p for p, on in (("power-stage", bool(power_fets(text))), ("4layer", layers > 2), ("diffpair-usb", bool(diff_pairs(names))),
-                            ("rf-module", bool(re.search(r'\(footprint "RF_Module:', text))), ("ethernet", bool(re.search(r'\(footprint "[^"]*RJ45', text)))) if on]
+                            ("rf-module", bool(re.search(r'\(footprint "RF_Module:', text))), ("bga", bool(re.search(r'\(footprint "[^"]*BGA', text))), ("ethernet", bool(re.search(r'\(footprint "[^"]*RJ45', text)))) if on]
 
 
 # 15-2. 핀-패드 번호 대조: comps = [(참조, 핀 번호 목록, 보드 제외 여부)], pads = {참조: 패드 번호 목록}
@@ -305,7 +312,7 @@ def rule_changes(pro):
         try:
             over = json.loads(p.read_text(encoding="utf-8"))
             base = json.loads((Path(__file__).resolve().parent / "design-defaults.json").read_text(encoding="utf-8"))
-            out += ["%s %s→%s" % (k, base.get(k, "없음"), v) for k, v in over.items() if not k.startswith("_") and base.get(k) != v]
+            out += ["%s %s→%s" % (k, "추가" if k == "diffpair_rules" else base.get(k, "없음"), v) for k, v in over.items() if not k.startswith("_") and base.get(k) != v]
         except (ValueError, OSError, AttributeError) as e:
             out.append("design-rules.json 읽지 못함(%s)" % e)
     dru = pro.with_suffix(".kicad_dru")
