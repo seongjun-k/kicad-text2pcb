@@ -1,5 +1,5 @@
 # 회로도 정리 그리기: intent.json(전체 넷리스트) + style.json(배치·전원 심볼·실선) → 빈 회로도에서 다시 그리고 검증
-# 사용: python schstyle.py <프로젝트 폴더> <intent.json> <style.json>
+# 사용: python schstyle.py <프로젝트 폴더> <intent.json> <style.json> [--force]
 #       python schstyle.py --selftest
 #   style.json = {"paper":"A4",
 #                 "place":{"U1":[152.4,88.9,0], ...},            # REF: [x, y, 각도], 2.54 배수
@@ -21,6 +21,7 @@
 #                 "title":{"title":"...","date":"2026-12-05","rev":"1"}}
 #   나머지 넷은 sch apply 가 넷 라벨로 잇는다. 끝에 sch verify(전체 intent)·ERC 를 돌려 하나라도 실패하면 종료 코드 1
 #   wire·power 는 kce 넷 합침 검사 없이 그리고(약 3배 빠름), verify 가 어긋나면 검사를 켜고 한 번 더 그려 합친 단계를 kce 오류로 알림
+#   겹침이 있으면 목록만 내고 회로도를 바꾸지 않은 채 종료 코드 1 (부품 150개 보드에서 약 10초, 다 그리면 75초). --force 는 겹침을 두고 그림
 #   덮어쓰기 전 기존 회로도를 <이름>.kicad_sch.bak 으로 남긴다
 import sys, os, re, json, math, glob, shutil, subprocess, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -365,7 +366,7 @@ def blank_schematic(dst, name):
     open(dst, "w", encoding="utf-8").write(s.replace("blank", name))
 
 
-def main(proj, intent_path, style_path):
+def main(proj, intent_path, style_path, force=False):
     intent = json.load(open(intent_path, encoding="utf-8"))
     style = json.load(open(style_path, encoding="utf-8"))
     if slash_nets(intent):
@@ -390,7 +391,10 @@ def main(proj, intent_path, style_path):
             sys.exit("wires.%s: 쌍이 넷의 모든 핀을 잇지 않음 %s" % (n, nets[n]))
 
     shutil.copy(sch, sch + ".bak")
-    n = draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard=False)
+    n = draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard=False, force=force)
+    if n is None:
+        shutil.copy(sch + ".bak", sch)
+        sys.exit(print("그리지 않음(회로도는 그대로). 위 겹침을 고쳐 다시 실행하거나, 남겨도 되는 겹침이면 --force") or 1)
     ver = kce(proj, "sch", "verify", "--expect", intent_path)
     nc = None if ver.get("match") else nc_only(ver)
     if nc:  # 다시 그려도 같은 결과라 느린 재작도(넷 합침 검사)를 건너뜀
@@ -411,8 +415,8 @@ def main(proj, intent_path, style_path):
     sys.exit(0 if ok else 1)
 
 
-def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard):
-    """빈 회로도에서 다시 그리고 단계 수를 돌려주는 함수. guard=False 면 wire·power 의 넷 합침 검사를 끔"""
+def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard, force=True):
+    """빈 회로도에서 다시 그리고 단계 수를 돌려주는 함수. guard=False 면 wire·power 의 넷 합침 검사를 끔. force=False 면 겹침이 있을 때 그리지 않고 None"""
     # 1) 빈 회로도 → 배치 좌표 반영한 축소 intent 로 apply (전원·실선 넷 제외)
     blank_schematic(sch, name)
     red = dict(intent)
@@ -523,6 +527,9 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
         print("겹침 %d곳 (style.json 의 place·stubs·fields·texts 로 직접 옮길 것):" % len(clash))
         for c in clash:
             print("  겹침: " + c)
+        if not force:
+            os.remove(tmp)
+            return None
     # 4) 그리기. kce run 은 단계마다 회로도 전체를 복사하므로, 좌표만 쓰는 선과 전원 심볼은 빈 회로도에 먼저 그리고 부품을 얹음
     #    (부품 118개, 293단계 보드 전체 117초 → 52초, 2026-12-22 측정)
     first = [] if guard else [t for t in steps if t[:2] in (["sch", "wire"], ["sch", "power"])]
@@ -538,8 +545,8 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
-    elif len(sys.argv) == 4:
-        main(*sys.argv[1:])
+    elif len(sys.argv) - ("--force" in sys.argv) == 4:
+        main(*[a for a in sys.argv[1:] if a != "--force"], force="--force" in sys.argv)
     else:
         print(open(__file__, encoding="utf-8").read().split("\nimport")[0])
         sys.exit(1)

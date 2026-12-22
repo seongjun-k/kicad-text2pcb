@@ -23,7 +23,7 @@ Format of `kce --json info schema netlist-intent`:
 - The apply above is for net verification. Redraw the schematic shown to people in section 2 (with apply alone every net is a label and parts are scattered).
 
 ## 2. Schematic tidying = sch-style.json + `schstyle.py` (intent.json is the net authority, style only sets appearance)
-`python scripts/schstyle.py $P $P/intent.json $P/sch-style.json` → redraws from an empty schematic and runs `sch verify` (full intent); exit code 1 unless match and ERC 0. If verify mismatches, it redraws once with kce's per-step net-merge check on, so a `kce run 실패` message names the step that merged nets. Format: first-line comment of the script; example: `scripts/sch-style.example.json` (ESP32-C3 temperature/humidity board).
+`python scripts/schstyle.py $P $P/intent.json $P/sch-style.json` → redraws from an empty schematic and runs `sch verify` (full intent); exit code 1 unless match and ERC 0. If anything overlaps it prints the `겹침:` list and stops before drawing, with the schematic unchanged: fix all listed places in one edit and run again (about 10 s instead of 75 s on a 150-part board). Add `--force` only for overlaps you decided to leave. If verify mismatches, it redraws once with kce's per-step net-merge check on, so a `kce run 실패` message names the step that merged nets. Format: first-line comment of the script; example: `scripts/sch-style.example.json` (ESP32-C3 temperature/humidity board).
 Write each symbol's coordinates once, as `at` (plus `angle`) in intent.json. `place` in the style is optional: it overrides `at` only for the refs it lists, so use it for the few parts you move while tidying, not as a second full coordinate list.
 
 **Schematic rules** (user-confirmed, 2026-12-05):
