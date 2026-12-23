@@ -568,6 +568,8 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     for fpin in style.get("pwr_flags", []):
         net, q = pnet.get(fpin), pins.get(fpin)
         if net is None or q is None or not spots.get(net):
+            if not guard:
+                print("PWR_FLAG %s: 놓지 못함. 전원 심볼이 있는 넷의 핀에만 놓으므로 그 넷을 style.json 의 power 에 넣을 것 (예: \"LM_RTN\":\"power:GNDREF\")" % fpin)
             continue
         best = None
         for spin, ex, ey, lib in sorted(spots[net], key=lambda t: math.hypot(pins[t[0]]["x"] - q["x"], pins[t[0]]["y"] - q["y"])):

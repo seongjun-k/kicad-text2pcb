@@ -804,6 +804,25 @@ def kce(pro, *args):  # kce --json 호출: (종료 코드, JSON 또는 None, 마
     return r.returncode, js, kpaths.kce_error(r.stdout, r.stderr, r.returncode)[:200]
 
 
+def apply_steps(pro, steps):  # place.json 의 steps 를 보드에 적용하고 오류 문구를 돌려주는 함수. kce run 은 단계마다 보드를 다시 열어 느리므로 이동은 pcb batch 로 한 번에 함
+    moves, rest = [], []
+    for s in steps:
+        if s[:2] != ["pcb", "move"]:
+            rest.append({"args": s})
+            continue
+        x, y = s[4].split(",")
+        moves.append({"action": "move_fp", "ref": s[2], "x": float(x), "y": float(y), **({"rotation": float(s[6])} if len(s) > 6 else {})})
+    with tempfile.TemporaryDirectory() as d:
+        for cmd, data, n in ((("run",), {"version": 1, "steps": rest}, len(rest)), (("pcb", "batch"), moves, len(moves))):
+            if n:
+                f = os.path.join(d, "a.json")
+                open(f, "w", encoding="utf-8").write(json.dumps(data))
+                r, js, msg = kce(pro, *cmd, f)
+                if r:
+                    return "kce %s 실패: %s" % (" ".join(cmd), msg)
+    return ""
+
+
 def parse(a):  # (프로젝트 경로, 옵션 dict). 사용법 오류는 ValueError
     o = dict(size=None, at=(100.0, 100.0), holes=4, edge={}, dry=False, keep=frozenset(), keep_outline=False)
     path, i = None, 0
@@ -913,9 +932,9 @@ def main(a):
         if plan["rest"]:
             todo.append("앵커 없는 부품 %s: 적용 뒤 kce pcb place grid --only-unplaced --refs ... 와 pcb legalize --refs ..." % ", ".join(plan["rest"]))
     else:
-        r, js, msg = kce(pro, "run", pj)
-        if r:
-            die("실행 못 함: kce run 실패: %s" % msg)
+        msg = apply_steps(pro, plan["steps"])
+        if msg:
+            die("실행 못 함: %s" % msg)
         print("6) 적용 완료: %s (명령 %d개)" % (pj, len(plan["steps"])))
         if plan["rest"]:  # 앵커 없는 부품은 남은 빈 곳에 채우고 겹침 해소
             refs = ",".join(plan["rest"])

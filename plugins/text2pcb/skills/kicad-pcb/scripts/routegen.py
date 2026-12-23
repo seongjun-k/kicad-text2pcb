@@ -1484,9 +1484,11 @@ def run(argv):
     runs = placement_runs(path, (sorted((f.GetReference(), f.GetPosition().x, f.GetPosition().y, f.GetOrientationDegrees(), f.IsFlipped())
                                         for f in b.GetFootprints()),
                                  sorted((t.GetNetname(), t.GetLayer(), t.GetStart().x, t.GetStart().y, t.GetEnd().x, t.GetEnd().y)
-                                        for t in b.GetTracks()), opts))
+                                        for t in b.GetTracks()),
+                                 sorted((p.GetParentFootprint().GetReference(), p.GetNumber(), p.GetNetname()) for p in b.GetPads()),
+                                 sorted((z.GetNetname(), str(list(z.GetLayerSet().Seq())), z.Outline().Area()) for z in b.Zones()), opts))
     if runs >= 2:
-        print("같은 보드(배치, 트랙, 비아)와 같은 옵션으로 %d번째 실행: 결과가 앞과 같음(뜯어 다시 그리기 시간 상한에 걸린 경우만 다를 수 있음). "
+        print("같은 보드(배치, 넷, 트랙, 비아, 존)와 같은 옵션으로 %d번째 실행: 결과가 앞과 같음(뜯어 다시 그리기 시간 상한에 걸린 경우만 다를 수 있음). "
               "남은 연결은 plan 의 rip 으로 막는 선을 지우며 손으로 잇거나, 막는 부품을 옮긴 뒤 다시 실행" % runs)
     mm = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
     to = pcbnew.ToMM

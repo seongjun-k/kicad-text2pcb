@@ -17,7 +17,7 @@ SCREEN_MAX = 26    # [줄] 화면 상한
 MODEL_FIX = "라이브러리에 STEP 이 없으면 다른 풋프린트, 또는 KiCad demos 폴더의 같은 이름 STEP 을 프로젝트 3d/ 로 복사 후 kce pcb model set"
 KCE = shutil.which("kce")  # 없으면 kce 검사는 SKIPPED
 REPORT_LANG = "최종 보고는 사용자가 처음 요청한 언어로 작성 (이 파일들의 언어가 아님)"
-RUN_TIMEOUT = 300  # [s] 외부 명령 하나의 제한 시간 (임의 값, 큰 보드에서 확인 후 조정 필요)
+RUN_TIMEOUT = 900  # [s] 외부 명령 하나의 제한 시간 (229부품 보드의 전류 경로 20개가 298초, 2026-12-24 측정)
 
 
 # 1. 검사 결과 한 건을 만드는 함수. target 대상 / checked 검사함 / excluded 제외 / violations 위반, 셀 수 없는 검사는 None

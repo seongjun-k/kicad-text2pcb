@@ -8,7 +8,7 @@
   jlc --each <검색어> <검색어>...  인자 하나를 검색어 하나로 보고 동시에 조회(JLC_THREADS 개씩), "== 검색어" 아래 입력 순서대로 출력
                                  예) parts.py jlc --each "1N4007 DO-41" "16MHz HC-49US" L7805CV
   bomdata <bom.csv> -o <json>    BOM CSV(kce 형식, 열 "LCSC Part #")의 LCSC 번호별 품번·등급·재고·단가(USD)를 JSON 으로 저장
-  ds    <품번> [--out DIR]       데이터시트 PDF 다운로드: 라이브러리 URL → JLCPCB → DigiKey (기본 저장: 부품 DB의 datasheets/)
+  ds    <품번 또는 C번호> [--out DIR]  데이터시트 PDF 다운로드: 라이브러리 URL → JLCPCB → DigiKey (기본 저장: 부품 DB의 datasheets/)
                                  예) parts.py ds TPS62130
   price <품번>                   Octopart 유통사별 재고·가격 요약 (Orca 브라우저 필요, 없으면 건너뜀)
   card  <품번> [--sym LIB:SYM]   부품 DB에 카드 생성(라이브러리·JLC·데이터시트 자동 채움). 이미 있으면 경로만 출력
@@ -568,7 +568,13 @@ if __name__ == "__main__":
         sys.exit(bomdata(rest[0], rest[rest.index("-o") + 1]))
     elif cmd == "ds":
         out = Path(rest[rest.index("--out") + 1]) if "--out" in rest else db_root() / "datasheets"
-        f, url = get_datasheet(rest[0], out)
+        mpn = rest[0]
+        if re.fullmatch(r"C\d+", mpn):  # LCSC 번호는 데이터시트 검색에 안 걸리므로 품번으로 바꿈
+            c = lcsc_info(mpn)
+            if c:
+                mpn = c["mfr"]
+                print("%s = %s" % (rest[0], mpn))
+        f, url = get_datasheet(mpn, out)
         print(f if f else "다운로드 실패", url)
     elif cmd == "price":
         print(octopart_summary(rest[0]) or "건너뜀(Orca 없음): Octopart 가격 비교")

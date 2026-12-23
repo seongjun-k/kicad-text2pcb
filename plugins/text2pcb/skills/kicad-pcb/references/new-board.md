@@ -23,6 +23,7 @@ Files to read per step: step 2 `schematic.md`, step 4 `placement.md`, step 7 `si
      {"args":["pcb","move","U1","--at","120,108","--rotation","90"]},
      {"args":["pcb","hole","--at","103.5,103.5","--drill","3.2"]}]}
    ```
+   More than about 20 moves: `kce --json -p $P pcb batch moves.json` with `[{"action":"move_fp","ref":"U1","x":120,"y":108,"rotation":90}, ...]`. `kce run` reopens the board for every step (60 moves: 34 s, batch: 2 s) and ran past two minutes on a 229-part board.
    Check: `kce --json -p $P pcb score` (overlap·HPWL); absolute pad coordinates·nets: `kce --json -p $P pcb footprint U1`.
    Placement rules are in `placement.md` (do not break them because routing would be easier; if tangled, change the pin assignment).
    After placement, `"$KPY" layout.py check <board>` with 0 "배치" violations → eyeball one 2D render → routing.
