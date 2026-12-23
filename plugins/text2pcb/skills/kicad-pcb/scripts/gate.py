@@ -403,11 +403,22 @@ def check_current(pcb, text):
     return [judge(name, n, n - len(left), len(left) + rc, last[-1] if last and not rc else "", items)]
 
 
+# 15-6. 넷 클래스 패턴이 Git Bash 경로 변환으로 'E:/Git/VIN' 처럼 바뀌었는지 보는 검사. 그런 패턴은 어떤 넷에도 안 맞아 배선 폭과 간격 규칙이 조용히 빠짐
+def check_netclass(pro):
+    try:
+        pats = [x["pattern"] for x in json.loads(pro.read_text(encoding="utf-8")).get("net_settings", {}).get("netclass_patterns") or []]
+    except (ValueError, OSError, KeyError) as e:
+        return res("넷 클래스 이름", SKIP, reason="프로젝트 파일 읽지 못함(%s)" % e)
+    bad = [p for p in pats if re.match(r"[A-Za-z]:[/\\]", p)]
+    return res("넷 클래스 이름", FAIL if bad else PASS, len(pats), len(pats), 0, len(bad), "",
+               ["'%s' 는 넷이 아니라 경로: .kicad_pro 의 netclass_patterns 에서 지우고 MSYS_NO_PATHCONV=1 로 다시 assign" % p for p in bad])
+
+
 # 16. 전체 실행: 검사 목록, 검사 없음 구간, 지표를 (checks, zones, values) 로 돌려주는 함수
 def run_all(pro):
     pcb, sch = pro.with_suffix(".kicad_pcb"), pro.with_suffix(".kicad_sch")
     layers, nfp, names = board_facts(pcb)
-    checks, values = [check_erc(sch)], {}
+    checks, values = [check_erc(sch), check_netclass(pro)], {}
     g, why = board_geom(pcb)
     d, u, unconn = check_drc(pcb, nfp)
     checks += [d, u]
@@ -471,6 +482,13 @@ def render(name, checks, zones, word, packs=(), changes=()):
 
 
 def selftest():
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "a.kicad_pro"
+        for pats, st in (([], PASS), (["/USB_*", "+5V"], PASS), (["/USB_*", "E:/Git/+5V"], FAIL)):
+            f.write_text(json.dumps({"net_settings": {"netclass_patterns": [{"pattern": p, "netclass": "P"} for p in pats]}}), encoding="utf-8")
+            assert check_netclass(f)["status"] == st
+        f.write_text('{"net_settings": {"netclass_patterns": null}}', encoding="utf-8")
+        assert check_netclass(f)["status"] == PASS
     mk = lambda *st: [res("x", s) for s in st]
     assert verdict(mk(PASS, PASS)) == ("통과", 0)
     assert verdict(mk(PASS, PASS), ["z"]) == ("통과(검사 없음 구간 있음)", 0)

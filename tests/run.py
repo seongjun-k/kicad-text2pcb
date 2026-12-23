@@ -148,7 +148,7 @@ def run_gate(pro):
 def t_gate():
     checks = run_gate(project())
     names = [c["name"] for c in checks]
-    check(len(names) == 10 and len(set(names)) == 10, "검사 이름 10개 아님(차동쌍 없는 보드): %s" % names)
+    check(len(names) == 11 and len(set(names)) == 11, "검사 이름 11개 아님(차동쌍 없는 보드): %s" % names)
     check(checks[-2]["name"] == "배선 각도" and checks[-2]["status"] != "SKIPPED", "boardcheck.py 가 돌지 않음: %s" % checks[-2])
     check(checks[-1]["name"] == "핀-패드 번호" and checks[-1]["status"] == "PASS", "핀-패드 번호 검사 이상: %s" % checks[-1])
     check(all(c["status"] in STATUS for c in checks), "정해진 값 밖의 상태: %s" % [c["status"] for c in checks])
