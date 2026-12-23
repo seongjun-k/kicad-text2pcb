@@ -53,8 +53,8 @@ def shift(b, x, y):
     return (b[0] + x, b[1] + y, b[2] + x, b[3] + y)
 
 
-# 2. 보드 파일에서 풋프린트 F.Fab 선의 범위(원점 기준, 현재 회전 반영)를 읽는 함수. 없으면 None
-def fab_box(text, ref, rot):
+# 2. 보드 파일에서 풋프린트 하나의 글을 잘라 내는 함수. 없으면 None
+def fp_text(text, ref):
     i = text.find('(property "Reference" "%s"' % ref)
     s = text.rfind("(footprint ", 0, i) if i >= 0 else -1
     if s < 0:
@@ -71,14 +71,32 @@ def fab_box(text, ref, rot):
             if depth == 0:
                 break
         j += 1
+    return text[s:j]
+
+
+# 2-1. 풋프린트 F.Fab 선의 범위(원점 기준, 현재 회전 반영)를 읽는 함수. 없으면 None
+def fab_box(text, ref, rot):
     pts = []
-    for m in re.finditer(r'\(fp_(?:line|rect)\s+\(start ([-\d.]+) ([-\d.]+)\)\s+\(end ([-\d.]+) ([-\d.]+)\)(?:(?!\(fp_).)*?\(layer "F\.Fab"\)', text[s:j], re.S):
+    for m in re.finditer(r'\(fp_(?:line|rect)\s+\(start ([-\d.]+) ([-\d.]+)\)\s+\(end ([-\d.]+) ([-\d.]+)\)(?:(?!\(fp_).)*?\(layer "F\.Fab"\)', fp_text(text, ref) or "", re.S):
         v = [float(g) for g in m.groups()]
         pts += [(v[0], v[1]), (v[2], v[3])]
     if not pts:
         return None
     b = (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
     return rot_box(b, round(rot / 90) % 4)
+
+
+# 2-2. 커넥터 풋프린트의 "PCB Edge" 선(제조사가 정한 보드 끝, 원점 기준, 현재 회전 반영)을 납작한 상자로 읽는 함수. 선이 하나로 분명하지 않으면 None
+def edge_line(text, ref, rot):
+    t = fp_text(text, ref) or ""
+    if not re.search(r'\(fp_text user "[^"]*PCB edge[^"]*"(?:(?!\(fp_).)*?\(layer "Dwgs\.User"', t, re.S | re.I):
+        return None
+    ls = [[float(g) for g in m.groups()] for m in re.finditer(r'\(fp_line\s+\(start ([-\d.]+) ([-\d.]+)\)\s+\(end ([-\d.]+) ([-\d.]+)\)(?:(?!\(fp_).)*?\(layer "Dwgs\.User"\)', t, re.S)]
+    ls = [v for v in ls if math.dist(v[:2], v[2:]) > 3 and min(abs(v[0] - v[2]), abs(v[1] - v[3])) < 0.01]
+    if len(ls) != 1:
+        return None
+    a, b, c, d = ls[0]
+    return rot_box((min(a, c), min(b, d), max(a, c), max(b, d)), round(rot / 90) % 4)
 
 
 # 3. 풋프린트 하나(kce pcb footprint JSON)를 계산용 부품으로 바꾸는 함수. 좌표는 모두 원점 기준 오프셋(현재 회전 상태)
@@ -93,7 +111,7 @@ def antenna_dir(court, pbox, need):  # 코트야드가 패드 범위보다 가�
     return i if ext[i] > need else None
 
 
-def make_part(j, K, fab=None):
+def make_part(j, K, fab=None, lip=None):
     x, y = j["x"], j["y"]
     c = j["courtyard"]
     pads = [dict(n=p["number"], net="" if p["net"].startswith("unconnected-") else p["net"], dx=p["x"] - x, dy=p["y"] - y, w=p["size"][0], h=p["size"][1])
@@ -104,6 +122,10 @@ def make_part(j, K, fab=None):
              hole=bool(re.match(r"^H\d", ref) or "MountingHole" in fpid), rf=fpid.startswith("RF_Module:"))
     if p["rf"] and pads:
         p["ant"] = antenna_dir(p["court"], pads_box(pads), K["rf_ant_min_mm"])
+    if lip:  # 보드 변에 맞출 상자: 코트야드의 입구 쪽 변을 "PCB Edge" 선으로 바꾼 것. 그 선 바깥은 보드 밖으로 나가는 것이 맞음
+        c, k = list(p["court"]), 1 if lip[2] - lip[0] > lip[3] - lip[1] else 0
+        c[k if abs(lip[k] - c[k]) < abs(lip[k] - c[k + 2]) else k + 2] = lip[k]
+        p["flush"] = tuple(c)
     return p
 
 
@@ -116,7 +138,7 @@ def at(p, x, y, rot):
         dx, dy = rot_off(q["dx"], q["dy"], k)
         w, h = (q["h"], q["w"]) if k % 2 else (q["w"], q["h"])
         pads.append((q["net"], q["n"], x + dx, y + dy, w, h))
-    solid, obst = court, [court]
+    solid, obst = shift(rot_box(p["flush"], k), x, y) if p.get("flush") else court, [court]
     if p["rf"] and pads:  # RF 모듈: 코트야드는 안테나 금지영역까지 덮으므로 몸체+패드를 몸체로 보고, 금지영역은 따로 장애물
         pb = (min(q[2] - q[4] / 2 for q in pads), min(q[3] - q[5] / 2 for q in pads), max(q[2] + q[4] / 2 for q in pads), max(q[3] + q[5] / 2 for q in pads))
         solid = union(shift(rot_box(p["body"], k), x, y), pb) if p["body"] else pb
@@ -356,7 +378,10 @@ def along(p, side):  # 변 side 에 붙였을 때 변을 따라 차지하는 길
     return (c[2] - c[0]) if side in ("top", "bottom") else (c[3] - c[1])
 
 
-def edge_xy(c, side, pos, B):  # 상자 c(원점 기준)를 변에 붙이고 변을 따라 pos 에 중심을 둔 원점 좌표. 법선 방향은 안쪽으로 격자에 맞춤
+def edge_xy(c, side, pos, B, exact=False):  # 상자 c(원점 기준)를 변에 붙이고 변을 따라 pos 에 중심을 둔 원점 좌표. 법선 방향은 안쪽으로 격자에 맞춤(exact 면 격자 없이 딱 붙임)
+    if exact:
+        x, y = snap(pos - (c[0] + c[2]) / 2), snap(pos - (c[1] + c[3]) / 2)
+        return {"top": (x, round(B[1] - c[1], 4)), "bottom": (x, round(B[3] - c[3], 4)), "left": (round(B[0] - c[0], 4), y), "right": (round(B[2] - c[2], 4), y)}[side]
     if side == "top":
         return snap(pos - (c[0] + c[2]) / 2), snap(B[1] - c[1], "ceil")
     if side == "bottom":
@@ -372,7 +397,7 @@ def edge_try(p, rot, side, centre, flush, occ, B, holes, K, span):
     c = rot_box(flush, k)
     for s in range(int(span / GRID) + 1):
         for d in ((0,) if s == 0 else (s * GRID, -s * GRID)):
-            x, y = edge_xy(c, side, centre + d, B)
+            x, y = edge_xy(c, side, centre + d, B, bool(p.get("flush")))
             pz = at(p, x, y, rot)
             if legal(pz, occ, B, holes, K, 0):
                 return pz
@@ -491,7 +516,7 @@ def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), 
         rots = {r: edge_rot(parts[r], s) for r in refs}
         lo, hi = (B[0], B[2]) if s in ("top", "bottom") else (B[1], B[3])
         for r, c in zip(refs, spread([along(parts[r], s) for r in refs], lo, hi)):
-            court = grow(parts[r]["court"], K["edge_inset_mm"]) if layout.inset_part(r, parts[r]["fpid"]) else parts[r]["court"]
+            court = grow(parts[r]["court"], K["edge_inset_mm"]) if layout.inset_part(r, parts[r]["fpid"]) else parts[r].get("flush") or parts[r]["court"]
             pz = edge_try(parts[r], rots[r], s, c, court, occ, B, holes, K, hi - lo)
             if pz:
                 put(pz)
@@ -646,6 +671,14 @@ def selftest():
            mk("C3", "Capacitor_SMD:C_0805", 0, 0, 3, 1.5, [("1", "+3V3", -0.75, 0, 0.8, 0.9), ("2", "GND", 0.75, 0, 0.8, 0.9)], val="10uF"),
            mk("R1", "Resistor_SMD:R_0603", 0, 0, 3, 1.5, [("1", "/S3", -0.75, 0, 0.8, 0.9), ("2", "/RX", 0.75, 0, 0.8, 0.9)], val="10k"),
            mk("R2", "Resistor_SMD:R_0603", 0, 0, 3, 1.5, [("1", "/RX", -0.75, 0, 0.8, 0.9), ("2", "GND", 0.75, 0, 0.8, 0.9)], val="1k")]
+    # 끝선: 0도에서 아래쪽 y=3.67 에 선, 코트야드는 y=5 까지
+    lt = '(footprint "U" (property "Reference" "J7") (fp_text user "PCB Edge" (at 0 3) (layer "Dwgs.User")) (fp_line (start -5 3.67) (end 5 3.67) (stroke (width 0.1)) (layer "Dwgs.User")))'
+    assert edge_line(lt, "J7", 0) == (-5, 3.67, 5, 3.67) and edge_line(lt, "J7", 90)[0] == edge_line(lt, "J7", 90)[2] and edge_line(lt.replace("PCB Edge", "note"), "J7", 0) is None
+    uj = make_part(mk("J7", "Connector_USB:USB_C", 0, 0, 10, 10, [("A4", "+5V", 0, -4, 1, 1)]), K, lip=(-5, 3.67, 5, 3.67))
+    assert uj["flush"] == (-5, -5, 5, 3.67)
+    for sd, want in (("bottom", (120, 145 - 3.67)), ("right", (145 - 3.67, 120))):
+        z = edge_try(uj, edge_rot(uj, sd), sd, 120, uj["flush"], [], (100, 100, 145, 145), [], K, 45)
+        assert z and math.dist((z["x"], z["y"]), want) < 0.01, (sd, z and (z["x"], z["y"]))
     parts = {f["reference"]: make_part(f, K) for f in fps}
     cl = classify(parts, K)
     assert cl == {"hole": ["H1"], "rf": ["U1"], "edge": ["J1", "J3", "SW1"], "ic": ["U2", "U3"], "sat": ["C1", "C2", "C3", "R1", "R2"]}, cl
@@ -832,7 +865,7 @@ def load_parts(pro, K):  # kce 로 풋프린트를 읽어 {ref: 부품}. 실패�
     parts = {}
     for r, st in zip(refs, js["steps"]):
         j = st["result"]
-        parts[r] = make_part(j, K, fab_box(text, r, j["rotation"]) if j["fpid"].startswith("RF_Module:") or "Horizontal" in j["fpid"] else None)
+        parts[r] = make_part(j, K, fab_box(text, r, j["rotation"]) if j["fpid"].startswith("RF_Module:") or "Horizontal" in j["fpid"] else None, edge_line(text, r, j["rotation"]))
     return parts
 
 

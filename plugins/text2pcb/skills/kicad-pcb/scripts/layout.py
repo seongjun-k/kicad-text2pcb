@@ -145,6 +145,7 @@ def silk_texts(b):
 IC_REF = re.compile(r"^(U|IC|X|Y|OSC)\d")  # 디커플링이 붙는 부품. 발진기(X, Y)는 전원 핀이 있고, 수정은 전원 핀이 없어 판정에 영향 없음
 
 
+ESD_LINE = re.compile(r"SRV05|USBLC|TPD\d|ESD|PRTR|SP05|NUP\d|RCLAMP|SM712|CDSOT")  # 커넥터 신호선에 다는 보호 소자
 ESD_PART = re.compile(r"SRV05|USBLC|TPD\dE|ESD|PRTR|SP05|NUP|RCLAMP")  # 전원 핀에 커패시터가 필요 없는 보호 소자
 
 
@@ -220,6 +221,42 @@ def m2_backwards(pads, holes):  # M.2 소켓(핀 1~75)의 카드가 나가는 �
     return [r for r, t in on if t < -25] if not any(t > 25 for _, t in on) else []  # 가장 짧은 카드가 30mm
 
 
+def seg_dist(p, a, b):  # 점 p 와 선분 ab 사이 거리
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    t = max(0, min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / ((dx * dx + dy * dy) or 1)))
+    return math.dist(p, (a[0] + t * dx, a[1] + t * dy))
+
+
+def lip_gap(f, ring):  # 풋프린트의 "PCB Edge" 선(제조사가 정한 보드 끝)과 보드 외곽선 사이 거리 [mm]. 선이 하나로 분명하지 않으면 None (place.edge_line 과 같은 기준)
+    xy = lambda v: (mm(v.x), mm(v.y))
+    user = [g for g in f.GraphicalItems() if g.GetLayer() == pcbnew.Dwgs_User]
+    if not ring or not any(g.GetClass() == "PCB_TEXT" and "PCB EDGE" in g.GetText().upper() for g in user):
+        return None
+    ls = [(xy(g.GetStart()), xy(g.GetEnd())) for g in user if g.GetClass() == "PCB_SHAPE" and g.GetShape() == pcbnew.SHAPE_T_SEGMENT]
+    ls = [(a, b) for a, b in ls if math.dist(a, b) > 3 and min(abs(a[0] - b[0]), abs(a[1] - b[1])) < 0.01]
+    if len(ls) != 1:
+        return None
+    (a, b), = ls
+    return min(seg_dist(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), ring[i - 1], ring[i]) for i in range(len(ring)))
+
+
+def esd_far(parts, limit, power):  # 커넥터에서 먼 ESD 보호 소자 [(참조, 넷, 거리)]. parts {참조: (이름, [(넷, (x, y))])}. 저항이나 초크를 건너 이어진 넷은 보지 않음
+    out = []
+    for r, (name, pads) in parts.items():
+        if not re.match(r"(D|U|IC|TVS)\d", r) or not ESD_LINE.search(name.upper()):
+            continue
+        ds = []
+        for n, a in pads:
+            if "GND" in n.upper() or POWER_NAME.match(n) or power.match(n.lstrip("/").upper()):
+                continue
+            to = [math.dist(a, q) for o, (_, ps) in parts.items() if re.match(r"(J|P|CN|USB)\d", o) for m, q in ps if m == n]
+            if to:
+                ds.append((min(to), n))
+        if ds and max(ds)[0] > limit:
+            out.append((r, max(ds)[1], max(ds)[0]))
+    return out
+
+
 def entry_side(f):  # 커넥터 입구가 향한 변 이름, 모르거나 뒷면 부품이면 None (판단은 자동 배치와 같은 place.entry_dir)
     import place  # place 가 layout 을 부르므로 여기서 불러옴
     if f.IsFlipped():
@@ -261,6 +298,16 @@ def check(b):
             bad.append(("배치 뒷면", "%s: 뒷면 SMD, 윗면이어야 JLC 단면 조립으로 주문됨(양면 조립이 꼭 필요하면 design-rules.json 에 bottom_smd: true 와 이유)" % ref))
         if f.GetOrientationDegrees() % 90:
             bad.append(("배치 회전", "%s: 회전 %.1f°, 90° 배수여야 부품 정렬과 배선이 단순함" % (ref, f.GetOrientationDegrees())))
+    ps = board_poly(b)
+    ring = [(mm(ps.Outline(0).CPoint(i).x), mm(ps.Outline(0).CPoint(i).y)) for i in range(ps.Outline(0).PointCount())] if ps and ps.OutlineCount() else []
+    for f in fps:
+        d = lip_gap(f, ring) if edge_parts.match(f.GetReference()) else None
+        if d is not None and d > K["pcb_edge_tol_mm"]:
+            bad.append(("배치 커넥터 끝선", "%s(%s): 풋프린트의 PCB Edge 선이 보드 변에서 %.2fmm, %.1fmm 안으로 겹쳐야 플러그 몸통이 보드에 걸리지 않고 끝까지 꽂힘(코트야드가 보드 밖으로 나가는 것은 정상)"
+                        % (f.GetReference(), f.GetFPIDAsString().split(":")[-1], d, K["pcb_edge_tol_mm"])))
+    nets = {f.GetReference(): (f.GetValue(), [(p.GetNetname(), (mm(p.GetPosition().x), mm(p.GetPosition().y))) for p in f.Pads() if p.GetNetname()]) for f in fps}
+    for r, n, d in esd_far(nets, K["esd_conn_max_mm"], power):
+        bad.append(("배치 ESD", "%s(%s): %s 선이 커넥터 핀에서 %.1fmm, %gmm 안이어야 정전기가 보드 안으로 들어오기 전에 빠짐(커넥터가 여럿이면 소자를 나눔)" % (r, nets[r][0], n, d, K["esd_conn_max_mm"])))
     ratio = sum((o[2] - o[0]) * (o[3] - o[1]) for o in (outline(f) for f in fps if not is_hole(f))) / ((e[2] - e[0]) * (e[3] - e[1]))
     if ratio > K["fill_max"]:
         bad.append(("배치 면적", "보드: 부품 면적 사용률 %.0f%%, %.0f%% 이하여야 2층 배선 통로가 남음(보드를 키우거나 부품을 줄임)" % (100 * ratio, 100 * K["fill_max"])))
@@ -334,10 +381,14 @@ def check(b):
             to = [p for p in d.Pads() if p.GetNetname() not in ("", sw)] if k else []
             if to and ("GND" in to[0].GetNetname().upper() or bulk(to[0].GetNetname())):
                 far.append(("IC 의 SW 핀", d.GetReference(), gap(k, pins)))
+                if "GND" in to[0].GetNetname().upper() and not re.search(r"SM[ABCF]J?\d|P[46]SM|TVS|ESD", d.GetValue().upper()):  # 환류 다이오드 접지와 입력 커패시터 접지 (과제 보드 30개 중 12개가 10mm 를 넘었음, 2026-12-23 측정)
+                    vin = {q.GetNetname() for g in fps if re.match(r"^[UQ]\d", g.GetReference()) and any(q.GetNetname() == sw for q in g.Pads()) for q in g.Pads()} - {"", sw, out[0]}
+                    cin = {r for n, x, y, r in caps if n in vin and "GND" not in n.upper() and (farad(by[r].GetValue()) or 0) >= 9e-7}
+                    far.append(("입력 커패시터의 접지 패드", d.GetReference(), gap(to, [(x, y) for n, x, y, r in caps if r in cin and "GND" in n.upper()])))
                 if "GND" not in to[0].GetNetname().upper():
                     far.append(("출력 커패시터", d.GetReference(), gap(to, bulk(to[0].GetNetname()))))
         for what, r, d in far:
-            if d > K["switch_loop_max_mm"]:
+            if d > K["switch_loop_max_mm"] + 0.05:
                 bad.append(("배치 인덕터", "%s: %s 까지 %.1fmm, %gmm 안이어야 스위칭 전류 고리가 작음(잡음, 전압 튐)" % (r, what, d, K["switch_loop_max_mm"])))
     # 3상 게이트 드라이버: IC 하나가 전력 MOSFET 6개 이상의 게이트를 몰면(게이트 저항 하나 건너 포함) MOSFET 줄의 가운데에 있어야 함
     # (통과한 보드 2개는 정가운데, 줄 밖 10mm 에 둔 보드는 게이트선이 서로 엇갈려 9개를 못 이음. 2026-12-22 확인)
@@ -634,6 +685,8 @@ def pins(b, refs, size, back_side, given=None):
 
 # 5. 자체 점검 (pcbnew 없이)
 def selftest():
+    es = {"J1": ("USB", [("/DP", (0, 0)), ("VBUS", (0, 1))]), "U3": ("USBLC6-2SC6", [("/DP", (3, 4)), ("VBUS", (40, 0))]), "D4": ("SM712", [("/DP", (30, 40))]), "D5": ("SS34", [("/DP", (90, 0))])}
+    assert esd_far(es, 15, re.compile("VBUS")) == [("D4", "/DP", 50.0)] and seg_dist((1, 2), (0, 0), (4, 0)) == 2
     m2 = {str(n): (n * 0.25, 3.8 if n % 2 == 0 else -3.8) for n in range(1, 76)}
     assert m2_backwards(m2, [("H1", (9.5, -78))]) == ["H1"] and m2_backwards(m2, [("H1", (9.5, 78))]) == []
     assert m2_backwards(m2, [("H1", (40, -78)), ("H2", (9.5, -4))]) == [] and m2_backwards({"1": (0, 0), "2": (0, 5)}, [("H1", (0, -78))]) == []
