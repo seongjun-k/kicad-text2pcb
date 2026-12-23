@@ -228,9 +228,17 @@ def seg_dist(p, a, b):  # 점 p 와 선분 ab 사이 거리
 
 
 def lip_gap(f, ring):  # 풋프린트의 "PCB Edge" 선(제조사가 정한 보드 끝)과 보드 외곽선 사이 거리 [mm]. 선이 하나로 분명하지 않으면 None (place.edge_line 과 같은 기준)
+    import place
     xy = lambda v: (mm(v.x), mm(v.y))
+    m = place.EDGE_OFF.search(f.GetFPIDAsString())
+    pins = [xy(p.GetFPRelativePosition()) for p in f.Pads() if re.fullmatch(r"[1-9]\d*", p.GetNumber())]
+    if ring and m and pins and not f.IsFlipped():
+        x, y, t = sum(p[0] for p in pins) / len(pins), max(p[1] for p in pins) + float(m[1]), f.GetOrientation().AsRadians()
+        o = xy(f.GetPosition())
+        q = (o[0] + x * math.cos(t) + y * math.sin(t), o[1] - x * math.sin(t) + y * math.cos(t))
+        return min(seg_dist(q, ring[i - 1], ring[i]) for i in range(len(ring)))
     user = [g for g in f.GraphicalItems() if g.GetLayer() == pcbnew.Dwgs_User]
-    if not ring or not any(g.GetClass() == "PCB_TEXT" and "PCB EDGE" in g.GetText().upper() for g in user):
+    if not ring or not any(g.GetClass() == "PCB_TEXT" and ("PCB EDGE" in g.GetText().upper() or g.GetText().upper() == "BOARD EDGE") for g in user):
         return None
     ls = [(xy(g.GetStart()), xy(g.GetEnd())) for g in user if g.GetClass() == "PCB_SHAPE" and g.GetShape() == pcbnew.SHAPE_T_SEGMENT]
     ls = [(a, b) for a, b in ls if math.dist(a, b) > 3 and min(abs(a[0] - b[0]), abs(a[1] - b[1])) < 0.01]

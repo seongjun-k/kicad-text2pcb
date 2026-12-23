@@ -87,9 +87,18 @@ def fab_box(text, ref, rot):
 
 
 # 2-2. 커넥터 풋프린트의 "PCB Edge" 선(제조사가 정한 보드 끝, 원점 기준, 현재 회전 반영)을 납작한 상자로 읽는 함수. 선이 하나로 분명하지 않으면 None
+#      D-sub 는 선 대신 이름(EdgePinOffset7.70mm)에 있음: 원점 기준 아래쪽(+y) 마지막 핀 줄에서 그만큼 떨어진 곳
+EDGE_OFF = re.compile(r"EdgePinOffset([\d.]+)mm")
+
+
 def edge_line(text, ref, rot):
     t = fp_text(text, ref) or ""
-    if not re.search(r'\(fp_text user "[^"]*PCB edge[^"]*"(?:(?!\(fp_).)*?\(layer "Dwgs\.User"', t, re.S | re.I):
+    m = EDGE_OFF.search(t.split("\n", 1)[0])
+    pins = [(float(x), float(y)) for x, y in re.findall(r'\(pad "[1-9]\d*" [^()]*\(at ([-\d.]+) ([-\d.]+)', t)]
+    if m and pins:
+        y = max(p[1] for p in pins) + float(m[1])
+        return rot_box((min(p[0] for p in pins), y, max(p[0] for p in pins), y), round(rot / 90) % 4)
+    if not re.search(r'\(fp_text user "(?:[^"]*PCB edge[^"]*|board edge)"(?:(?!\(fp_).)*?\(layer "Dwgs\.User"', t, re.S | re.I):
         return None
     ls = [[float(g) for g in m.groups()] for m in re.finditer(r'\(fp_line\s+\(start ([-\d.]+) ([-\d.]+)\)\s+\(end ([-\d.]+) ([-\d.]+)\)(?:(?!\(fp_).)*?\(layer "Dwgs\.User"\)', t, re.S)]
     ls = [v for v in ls if math.dist(v[:2], v[2:]) > 3 and min(abs(v[0] - v[2]), abs(v[1] - v[3])) < 0.01]
@@ -675,6 +684,8 @@ def selftest():
     # 끝선: 0도에서 아래쪽 y=3.67 에 선, 코트야드는 y=5 까지
     lt = '(footprint "U" (property "Reference" "J7") (fp_text user "PCB Edge" (at 0 3) (layer "Dwgs.User")) (fp_line (start -5 3.67) (end 5 3.67) (stroke (width 0.1)) (layer "Dwgs.User")))'
     assert edge_line(lt, "J7", 0) == (-5, 3.67, 5, 3.67) and edge_line(lt, "J7", 90)[0] == edge_line(lt, "J7", 90)[2] and edge_line(lt.replace("PCB Edge", "note"), "J7", 0) is None
+    ds = '(footprint "Connector_Dsub:DSUB-9_EdgePinOffset7.70mm_Housed"\n(property "Reference" "J4" (at 0 0))\n(pad "1" thru_hole rect (at 0 0) (size 1.6 1.6))\n(pad "6" thru_hole circle (at -1.385 2.84 90) (size 1.6 1.6))\n(pad "SH" thru_hole circle (at 5 9) (size 4 4)))'
+    assert edge_line(ds, "J4", 0) == (-1.385, 10.54, 0, 10.54), edge_line(ds, "J4", 0)
     uj = make_part(mk("J7", "Connector_USB:USB_C", 0, 0, 10, 10, [("A4", "+5V", 0, -4, 1, 1)]), K, lip=(-5, 3.67, 5, 3.67))
     assert uj["flush"] == (-5, -5, 5, 3.67)
     for sd, want in (("bottom", (120, 145 - 3.67)), ("right", (145 - 3.67, 120))):
