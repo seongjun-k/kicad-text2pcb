@@ -175,8 +175,8 @@ def check(b):
         s = min(gaps, key=gaps.get)
         if edge_parts.match(ref):
             side[ref] = s
-            if gaps[s] > K["edge_gap_mm"]:
-                bad.append(("배치 가장자리", "%s: 가장자리에서 %.1fmm(가까운 변 %s), %.1fmm 안이어야 꽂거나 누를 수 있음" % (ref, gaps[s], s, K["edge_gap_mm"])))
+            if gaps[s] > K["edge_gap_mm"] + 0.005:  # 1.00mm 로 놓은 부품이 반올림으로 걸리지 않게 함
+                bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), %.1fmm 안이어야 꽂거나 누를 수 있음" % (ref, gaps[s], s, K["edge_gap_mm"])))
             elif gaps[s] < K["edge_inset_mm"] - 1e-6 and inset_part(ref, f.GetFPIDAsString()):
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), 버튼과 핀 헤더는 %.1fmm 이상 안쪽이어야 기판 분리 때 손상되지 않음" % (ref, gaps[s], s, K["edge_inset_mm"])))
             else:
@@ -196,6 +196,7 @@ def check(b):
     if len(sw) > 1:
         bad.append(("배치 버튼", "버튼: 여러 변에 흩어짐(%s), 한 변에 나란히 있어야 조작 위치가 일정함" % ", ".join("%s=%s" % kv for kv in sorted(side.items()) if kv[0].startswith("SW"))))
     ics = [p for f in fps if IC_REF.match(f.GetReference()) for p in f.Pads()]
+    fet_pads = [p for f in fps if re.match(r"^Q\d", f.GetReference()) and POWER_FET.search(f.GetFPIDAsString()) for p in f.Pads()]
     # RJ45 센터탭 커패시터는 IC 핀 대신 잭 몸체까지의 거리로 봄 (핀이 몸체 안쪽이라 핀 기준 거리는 못 맞춤)
     jacks = [(outline(f), {p.GetNetname() for p in f.Pads()}) for f in fps if "RJ45" in f.GetFPIDAsString()]
     # 그 밖의 커넥터(LCD, SD, 센서)는 전원 넷마다 옆에 둔 커패시터 하나를 그 커넥터 몫으로 봄 (여럿 허용하면 IC 커패시터가 커넥터 옆에 몰려도 통과함)
@@ -212,6 +213,8 @@ def check(b):
         if pins:
             x, y = mm(pw[0].GetPosition().x), mm(pw[0].GetPosition().y)
             if any(pw[0].GetNetname() in nets and dist(o, x, y) <= K["decap_max_mm"] for o, nets in jacks):
+                continue
+            if any(p.GetNetname() == pw[0].GetNetname() and dist(box(p.GetBoundingBox()), x, y) <= K["decap_max_mm"] for p in fet_pads):  # 하프브리지 커패시터는 IC 대신 MOSFET 옆이 제자리
                 continue
             p = min(pins, key=lambda p: dist(box(p.GetBoundingBox()), x, y))
             d = dist(box(p.GetBoundingBox()), x, y)

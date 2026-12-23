@@ -332,7 +332,7 @@ def rule_changes(pro):
 
 
 # 15-6. 전력 MOSFET (참조 Q 로 시작, 방열 탭이 있는 패키지) 참조 목록을 보드 파일 글에서 찾는 함수
-POWER_FET = re.compile(r"TDSON|TSDSON|PowerPAK|LFPAK|PQFN|PowerDI|VSONP|D2PAK|TO-(?:220|247|25[12]|263)")
+POWER_FET = re.compile(r"TDSON|TSDSON|PowerPAK|LFPAK|PQFN|PowerDI|PowerFLAT|DualPower|NexFET|VSONP|D2PAK|TO-(?:220|247|25[12]|263)")
 
 
 def power_fets(text):
