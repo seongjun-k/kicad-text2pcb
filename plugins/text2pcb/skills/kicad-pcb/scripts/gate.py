@@ -344,7 +344,32 @@ def power_fets(text):
     return sorted(out)
 
 
-# 15-7. 전류 경로: 전력 MOSFET 이 있으면 current.json 의 경로로 current.py 를 다시 돌림. 경로에 안 든 MOSFET 도 위반
+# 15-6-1. 스위칭 전원의 전원 쪽 넷: 인덕터(L) 한쪽이 전원 이름 넷이고 다른 쪽이 U 나 Q 에 닿은 이름 없는 넷.
+#         둘 다 전원 이름이 아니면(/BUCK_OUT) uH 인덕터에서 접지로 가는 커패시터가 한쪽에만 있을 때 그쪽. 비드(FB)와 RF 인덕터는 해당 없음
+POWER_NAME = re.compile(r"/?(?:\+|VCC|VDD|VBUS|VIN|VBAT|VSYS|\d+V\d*)", re.I)
+
+
+def supplies(text):
+    nets, caps, coils = set(), set(), []
+    for b in re.split(r'\n\s*(?=\(footprint ")', text)[1:]:
+        ref = re.search(r'\(property "Reference" "([^"]*)"', b)
+        got = set(re.findall(r'\(net (?:\d+ )?"([^"]+)"\)', re.split(r"\n\t\)", b)[0]))  # 마지막 부품 뒤에 이어지는 배선과 존의 넷은 뺌
+        ref = ref.group(1) if ref else ""
+        if re.match(r"[UQ]\d", ref):
+            nets |= got
+        elif re.match(r"C\d", ref) and any("GND" in n.upper() for n in got):
+            caps |= got
+        elif re.match(r"L\d", ref) and len(got) == 2:
+            coils.append((got, re.search(r'\(property "Value" "[^"]*\d\s*[uµμ]H?\b', b)))
+    out = set()
+    for got, micro in coils:
+        a = [n for n in got if POWER_NAME.match(n)] or [n for n in got if micro and n in caps]
+        if len(a) == 1 and (got - set(a)) <= nets:
+            out.add(a[0])
+    return sorted(out)
+
+
+# 15-7. 전류 경로: 전력 MOSFET 이나 스위칭 전원이 있으면 current.json 의 경로로 current.py 를 다시 돌림. 경로에 안 든 MOSFET 과 전원 넷도 위반
 #       (선 하나가 전력 존을 잘라 비아 하나에 24A 가 몰린 보드를 다른 검사가 모두 통과시킴)
 def fets_left(fets, paths):
     used = {r.strip().partition(".")[0] for p in paths for side in p.rsplit(":", 3)[1:3] for r in side.split(",")}
@@ -352,19 +377,20 @@ def fets_left(fets, paths):
 
 
 def check_current(pcb, text):
-    fets, name = power_fets(text), "전류 경로"
-    if not fets:
+    fets, rails, name = power_fets(text), supplies(text), "전류 경로"
+    if not fets and not rails:
         return []
+    n = len(fets) + len(rails)
     try:
         a = json.loads((pcb.parent / "current.json").read_text(encoding="utf-8"))
-        left = fets_left(fets, a["path"])
+        left = fets_left(fets, a["path"]) + [r for r in rails if r.lstrip("/") not in {p.rsplit(":", 3)[0].lstrip("/") for p in a["path"]}]
     except (OSError, ValueError, KeyError, TypeError):
-        return [judge(name, len(fets), len(fets), len(fets), "", ["current.py 를 돌린 기록 없음 (packs/power-stage.md 4절 6번)"])]
+        return [judge(name, n, n, n, "", ["current.py 를 돌린 기록 없음: %s (packs/power.md, 모터 드라이버는 packs/power-stage.md 4절 6번)" % ", ".join(fets + rails)])]
     py, _ = kpaths.locate("python")
     if not py:
         return [res(name, SKIP, reason="KiCad 내장 Python 을 찾지 못함")]
     cmd = [str(py), str(Path(__file__).with_name("current.py")), str(pcb)] + [x for p in a["path"] for x in ("--path", p)]
-    cmd += [x for k in ("oz", "rise", "grid") if a.get(k) is not None for x in ("--" + k, str(a[k]))]
+    cmd += [x for k in ("oz", "rise", "drop", "grid") if a.get(k) is not None for x in ("--" + k, str(a[k]))]
     try:
         rc, out, err = sh(cmd)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -372,8 +398,8 @@ def check_current(pcb, text):
     if rc not in (0, 1):
         return [res(name, SKIP, reason="current.py 실패: %s" % ((err or out).strip().splitlines() or ["출력 없음"])[-1][:80])]
     last = [x.strip() for x in out.splitlines() if "FAIL" in x or x.startswith("PASS")]
-    items = (["경로에 없는 MOSFET: " + ", ".join(left)] if left else []) + (last if rc else [])
-    return [judge(name, len(fets), len(fets) - len(left), len(left) + rc, last[-1] if last and not rc else "", items)]
+    items = (["경로에 없는 MOSFET 이나 전원 넷: " + ", ".join(left)] if left else []) + (last if rc else [])
+    return [judge(name, n, n - len(left), len(left) + rc, last[-1] if last and not rc else "", items)]
 
 
 # 16. 전체 실행: 검사 목록, 검사 없음 구간, 지표를 (checks, zones, values) 로 돌려주는 함수
@@ -472,6 +498,12 @@ def selftest():
     fp = '\n\t(footprint "%s"\n\t\t(property "Reference" "%s"'
     t = fp % ("Package_TO_SOT_SMD:TDSON-8-1", "Q2") + fp % ("Package_TO_SOT_SMD:SOT-23", "Q9") + fp % ("Package_TO_SOT_THT:TO-220-3_Vertical", "U1")
     assert power_fets(t) == ["Q2"] and applied_packs(2, [], t) == ["power-stage"]
+    part = lambda ref, *ns: '\n\t(footprint "L:X"\n\t\t(property "Reference" "%s")' % ref + "".join('\n\t\t(pad "1" smd rect (net "%s"))' % x for x in ns) + ")"
+    psu = part("U1", "+12V", "/SW5", "GND") + part("L1", "/SW5", "+5V") + part("L2", "+3V3", "+3V3_A") + part("L3", "/RF_IN", "/RF_OUT") + part("FB1", "/SW5", "+1V8")
+    buck = part("U1", "/SW") + part("C1", "/BUCK_OUT", "GND") + part("C2", "/SW", "/BST") + part("L1", "/SW", "/BUCK_OUT").replace('"L1")', '"L1")(property "Value" "15uH")')
+    buck += part("C9", "+5V", "GND") + '\n\t)\n\t(segment (net "/SW"))'
+    assert supplies(buck) == ["/BUCK_OUT"] and supplies(buck.replace("15uH", "47nH")) == []
+    assert supplies(psu) == ["+5V"], supplies(psu)  # 전원 필터 인덕터, RF 정합, 비드는 스위칭 전원이 아님
     assert fets_left(["Q1", "Q2", "Q3"], ["/PH_A:Q1,Q2.5:J3:35"]) == ["Q3"]
     with tempfile.TemporaryDirectory() as d:
         assert check_current(Path(d) / "b.kicad_pcb", t)[0]["status"] == FAIL and check_current(Path(d) / "b.kicad_pcb", "") == []

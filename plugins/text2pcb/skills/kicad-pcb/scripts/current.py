@@ -4,12 +4,13 @@
 #   --path   넷:출발 부품:도착 부품:전류[A RMS]. 부품은 쉼표로 여러 개, 패드 하나만이면 Q1.5 (넷 이름 앞 / 는 없어도 됨)
 #   --oz     구리 층별 두께 [oz], 위층부터. 없으면 보드 스택업, 그것도 없으면 바깥 1 / 안쪽 0.5
 #   --rise   허용 온도 상승 [°C] (기본 20). 준 경로가 모두 함께 흐를 때의 값으로 판정
-#   --grid   격자 한 칸 [mm] (기본 0.25, 칸이 아주 많은 넓은 면은 0.5). 이보다 좁은 틈과 목은 뭉개짐
+#   --drop   허용 전압 강하 [%] (기본 3). 이름에서 전압을 읽을 수 있는 넷(+5V, +3V3, +24V)만 판정
+#   --grid   격자 한 칸 [mm] (기본 0.25, 칸이 아주 많은 넓은 면은 0.5). 이보다 좁은 틈과 목은 뭉개짐. 두 칸보다 가는 트랙은 폭만큼 컨덕턴스를 줄여 따로 그림
 # 계산: 부품 패드는 같은 전위로 보고 격자 저항망을 풂(구리 60°C 비저항). 존은 파일에 저장된 채움을 씀 (먼저 kce pcb zone fill)
 # 온도: 위 손실을 열원으로 두고 기판을 얇은 판으로 풂(모든 넷 존의 구리와 FR4 로 퍼지고 양면 자연 대류로 식음). 부품 발열, 방열판, 바람은 넣지 않음
 #       FR4 위 1oz 트랙에서 IPC-2221 식보다 폭 0.5~3mm 에 약 1~2배 높게(안전 쪽으로) 나옴
 # 비아: 홀로 선 비아 기준 허용 전류(도금 단면을 IPC-2221 안쪽 도체 식에 넣음)와 비교해 참고로 알림. 넓은 동박 사이 비아는 더 견디므로 판정에는 쓰지 않음
-# 종료 코드: 0 허용 안 / 1 온도 상승 초과나 이어지지 않은 경로 / 2 실행 못 함 (numpy나 pcbnew 없음, 인자 오류)
+# 종료 코드: 0 허용 안 / 1 온도 상승이나 전압 강하 초과, 이어지지 않은 경로 / 2 실행 못 함 (numpy나 pcbnew 없음, 인자 오류)
 # 실행한 인자는 보드 폴더의 current.json 에 적어 두고, gate.py 가 같은 경로로 다시 돌림
 import sys, os, re, json, math, argparse
 
@@ -38,6 +39,29 @@ def die(msg):
 # 1. IPC-2221: 단면 [mm2] 의 도체가 온도 상승 dt [°C] 안에서 흘릴 수 있는 전류 [A]
 def ipc_amps(dt, area, outer):
     return (0.048 if outer else 0.024) * dt ** 0.44 * (area * 1550.0) ** 0.725
+
+
+# 1-1. 넷 이름에서 전압 [V] 을 읽는 함수 (+5V, +3V3, /24V_IN), 못 읽으면 None
+def volts(net):
+    m = re.match(r"/?\+?(\d+)(?:V(\d*)|\.(\d+)V)A?(?![A-Za-z0-9])", net.upper())
+    return float("%s.%s" % (m[1], m[2] or m[3] or 0)) if m else None
+
+
+# 1-2. 가는 트랙(폭 w [mm])을 가운데 선을 따라 한 칸 폭 계단으로 옮기는 함수. (칸 번호 y, x 배열, 컨덕턴스 비율)
+#      계단은 실제 길이보다 (|dx| + |dy|) / 길이 배 길므로 비율에 되돌려 넣음
+def stair(p, q, w, x0, y0, h):
+    (ax, ay), (bx, by) = [(math.floor((x - x0) / h), math.floor((y - y0) / h)) for x, y in (p, q)]
+    dx, dy, sx, sy = abs(bx - ax), abs(by - ay), 1 if bx >= ax else -1, 1 if by >= ay else -1
+    xs, ys, i, j = [ax], [ay], 0, 0
+    while i < dx or j < dy:
+        if j >= dy or (i < dx and (i + 0.5) * dy <= (j + 0.5) * dx):
+            i += 1
+        else:
+            j += 1
+        xs.append(ax + sx * i)
+        ys.append(ay + sy * j)
+    L = math.hypot(q[0] - p[0], q[1] - p[1])
+    return np.array(ys), np.array(xs), w / h * ((abs(q[0] - p[0]) + abs(q[1] - p[1])) / L if L else 1)
 
 
 # 2. 꺾은선 고리 목록(바깥선과 구멍)을 격자 칸 중심 기준 홀짝 규칙으로 채운 칸 배열을 만드는 함수
@@ -88,19 +112,22 @@ def pcg(A, B, G, leak, rhs, free, v):
 
 
 # 3-2. mask[층, y, x] 구리, thick 층 두께 [mm], src/dst 출발과 도착 칸, vias = [(칸 번호 배열 A, 칸 번호 배열 B, 컨덕턴스 [S])]
-#      (전체 저항 [Ω], 칸별 전류 밀도 [A/mm], 비아별 전류 [A], 층별 손실 비율, 비아 손실 비율, 칸별 손실 [W, 층 합]) 또는 이어지지 않으면 None. 모두 1A 기준
-def solve(mask, thick, src, dst, vias, h):
+#      (전체 저항 [Ω], 칸별 전위(출발 1, 도착 0), 칸별 전류 밀도 [A/mm], 비아별 전류 [A], 층별 손실 비율, 비아 손실 비율, 칸별 손실 [W, 층 합]) 또는 이어지지 않으면 None. 모두 1A 기준
+#      part[층, y, x] 는 칸이 가는 트랙뿐일 때의 컨덕턴스 비율 (없으면 모두 1)
+def solve(mask, thick, src, dst, vias, h, part=None):
     nl, ny, nx = mask.shape
+    part = np.ones(mask.shape) if part is None else part
     idx = np.full(mask.shape, -1)
     n = int(mask.sum())
     idx[mask] = np.arange(n)
     A, B, G = [], [], []
     for l in range(nl):
-        for a, b in ((idx[l, :, :-1], idx[l, :, 1:]), (idx[l, :-1, :], idx[l, 1:, :])):
+        f = part[l]
+        for a, b, u, v in ((idx[l, :, :-1], idx[l, :, 1:], f[:, :-1], f[:, 1:]), (idx[l, :-1, :], idx[l, 1:, :], f[:-1], f[1:])):
             ok = (a >= 0) & (b >= 0)
             A.append(a[ok])
             B.append(b[ok])
-            G.append(np.full(ok.sum(), thick[l] / RHO))
+            G.append(np.minimum(u, v)[ok] * thick[l] / RHO)
     horiz = np.concatenate([np.full(len(a), k % 2 == 0) for k, a in enumerate(A)])
     ne, owner = len(horiz), []
     for k, (ca, cb, g) in enumerate(vias):  # 비아 둘레 칸끼리 고르게 나눠 이음
@@ -131,7 +158,7 @@ def solve(mask, thick, src, dst, vias, h):
     loss = f * f / G
     layer = np.nonzero(mask)[0]
     iv = np.bincount(owner, f[ne:], len(vias)) if vias else np.zeros(0)
-    return (1 / total, grid(j), np.abs(iv), np.bincount(layer[A[:ne]], loss[:ne], nl) / loss.sum(),
+    return (1 / total, grid(v), grid(j) / part, np.abs(iv), np.bincount(layer[A[:ne]], loss[:ne], nl) / loss.sum(),
             loss[ne:].sum() / loss.sum(), grid(spread(loss)).sum(0))
 
 
@@ -187,13 +214,14 @@ def selftest():
     s, d = np.zeros_like(m), np.zeros_like(m)
     s[:, :, 0] = True
     d[:, :, -1] = True
-    R, j, _, _, _, q = solve(m, [t], s, d, [], h)
+    R, v, j, _, _, _, q = solve(m, [t], s, d, [], h)
     want = RHO * (159 * h) / (5.0 * t)
+    assert abs(v[0, 10, 40] - (1 - 40 / 159)) < 1e-3                 # 길이의 1/4 지점 전위: 같은 배선을 나눠 쓰는 부하의 강하를 더할 때 씀
     assert abs(q.sum() / R - 1) < 1e-3 and abs(R / want - 1) < 1e-3 and abs(j[0, 10, 80] - 0.2) < 1e-3, (R, want, j[0, 10, 80])
     # 2) 가운데를 1mm 로 조이면 저항이 늘고 가장 몰리는 자리가 목에 있음
     m2 = m.copy()
     m2[0, :8, 76:84] = m2[0, 12:, 76:84] = False
-    R2, j2 = solve(m2, [t], s, d, [], h)[:2]
+    R2, _, j2 = solve(m2, [t], s, d, [], h)[:3]
     sj = smooth(j2[0], m2[0], 2)
     y, x = np.unravel_index(sj.argmax(), sj.shape)
     assert R2 > R * 1.1 and 74 <= x <= 85 and 8 <= y < 12 and 0.8 < sj.max() < 1.3, (R2, x, y, sj.max())
@@ -204,9 +232,20 @@ def selftest():
     s3[0, :, 0] = True
     d3[1, :, -1] = True
     vias = [(np.array([yy * 160 + 80]), np.array([20 * 160 + yy * 160 + 80]), 1 / 6e-4) for yy in (3, 8, 12, 17)]
-    R3, _, iv, layers, vl, _ = solve(m3, [t, t], s3, d3, vias, h)
+    R3, _, _, iv, layers, vl, _ = solve(m3, [t, t], s3, d3, vias, h)
     assert abs(iv.sum() - 1) < 1e-3 and R3 > R and abs(layers.sum() + vl - 1) < 1e-6, (R3, iv, layers, vl)
     assert solve(m3, [t, t], s3, d3, [], h) is None
+    # 3-1) 두 칸보다 가는 0.2mm 트랙: 가로와 45도 모두 R = rho L / (w t) 와 10% 안
+    for q0 in ((30.1, 10.1), (20.1, 20.1)):
+        ys, xs, f = stair((0.1, 0.1), q0, 0.2, 0, 0, h)
+        m4, p4 = np.zeros((1, 90, 130), bool), np.ones((1, 90, 130))
+        m4[0, ys, xs], p4[0, ys, xs] = True, f
+        s4, d4 = np.zeros_like(m4), np.zeros_like(m4)
+        s4[0, ys[0], xs[0]] = d4[0, ys[-1], xs[-1]] = True
+        got = solve(m4, [t], s4, d4, [], h, p4)[0]
+        want = RHO * math.hypot(q0[0] - 0.1, q0[1] - 0.1) / (0.2 * t)
+        assert abs(got / want - 1) < 0.1, (q0, got, want)
+    assert [volts(n) for n in ("+5V", "+3V3", "/24V_IN", "+3.3VA", "+1V8", "/PH_A", "GND", "+BATT")] == [5, 3.3, 24, 3.3, 1.8, None, None, None], [volts(n) for n in ("/24V_IN", "+3.3VA")]
     # 4) 채우기: 구멍 뚫린 사각형 10 x 10, 구멍 4 x 4
     r = raster([[(0, 0), (10, 0), (10, 10), (0, 10)], [(3, 3), (7, 3), (7, 7), (3, 7)]], -1, -1, 48, 48, h)
     assert abs(r.sum() * h * h - 84) < 1.5 and not r[24, 24], r.sum() * h * h
@@ -230,6 +269,7 @@ def rings(poly):
 
 
 # 7. 보드에서 넷 하나의 구리를 격자로 옮기고 경로 하나를 풀어 결과 줄을 출력하고 c x c 칸씩 합친 손실 [W] 을 돌려주는 함수. 이어지지 않으면 None
+#    둘째 값은 (넷, 출발, 도착, 칸별 전압 강하 [V], 도착 칸)
 def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
     to = pcbnew.ToMM
     try:
@@ -266,7 +306,9 @@ def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
     for k, zn in filled:
         shapes[k] += rings(zn.GetFilledPolysList(lids[k]))
     tracks = [t for t in b.GetTracks() if t.GetNetname() == full]
-    for it in tracks + pads:
+    thin = [(t, to(t.GetWidth())) for t in tracks if t.Type() == pcbnew.PCB_TRACE_T and to(t.GetWidth()) < 2 * h]
+    fine = {id(t) for t, _ in thin}
+    for it in [t for t in tracks if id(t) not in fine] + pads:
         for k, l in enumerate(lids):
             if it.IsOnLayer(l):
                 shapes[k] += outline(it, k)
@@ -277,6 +319,13 @@ def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
     for k, L in enumerate(shapes):
         for g in L:
             mask[k] |= raster(g, x0, y0, nx, ny, h)
+    part = np.where(mask, 1.0, 0.0)
+    for t, w in thin:
+        k = lids.index(t.GetLayer())
+        ys, xs, f = stair((to(t.GetStart().x), to(t.GetStart().y)), (to(t.GetEnd().x), to(t.GetEnd().y)), w, x0, y0, h)
+        part[k, ys, xs] = np.maximum(part[k, ys, xs], min(f, 1))
+        mask[k, ys, xs] = True
+    part[~mask] = 1
     if c > 1 and mask.sum() > BIG:
         return path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx // c, ny // c, h * c, 1)
 
@@ -300,12 +349,12 @@ def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
         for (k1, c1), (k2, c2) in zip(on, on[1:]):
             vias.append((c1, c2, math.pi * drill * PLATING / (RHO * (zpos[k2] - zpos[k1]))))
             who.append(q)
-    got = solve(mask, thick, src, dst, vias, h)
+    got = solve(mask, thick, src, dst, vias, h, part)
     print("[%s] %s → %s, %g A (격자 %g mm)" % (full, frm, dest, amps, h))
     if got is None:
         print("  FAIL 구리로 이어지지 않음 (존 채움과 비아 확인)")
-        return None
-    R, j, iv, share, vshare, loss = got
+        return None, None
+    R, pot, j, iv, share, vshare, loss = got
     print("  저항 %.2f mΩ, 전압 강하 %.0f mV, 손실 %.2f W (비아 %.0f%%, %s)" % (
         R * 1e3, R * amps * 1e3, R * amps ** 2, vshare * 100, ", ".join("%s %.0f%%" % (x, s * 100) for x, s in zip(names, share) if s >= 0.005)))
     for k, name in enumerate(names):
@@ -323,7 +372,7 @@ def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
         top = max(per, key=lambda q: per[q] / lim[q])
         print("  비아 %d개, 가장 센 곳 (%.1f, %.1f) 드릴 %g 에 %.2f A (참고: 홀로 선 비아 허용 약 %.2f A%s)" % (
             n_via, *barrels[top], per[top], lim[top], ", 넘는 비아 %d개" % len(over) if over else ""))
-    return coarse(loss, c) * amps ** 2
+    return coarse(loss, c) * amps ** 2, (full, frm, dest, (1 - pot) * R * amps, dst)
 
 
 def main(argv):
@@ -332,6 +381,7 @@ def main(argv):
     ap.add_argument("--path", action="append", required=True)
     ap.add_argument("--oz")
     ap.add_argument("--rise", type=float, default=20)
+    ap.add_argument("--drop", type=float, default=3)
     ap.add_argument("--grid", type=float)
     a = ap.parse_args(argv)
     if np is None:
@@ -377,15 +427,22 @@ def main(argv):
         if cu:
             kt = kt + np.any(cu, 0) * board * K_CU * thick[k]
     kt = coarse(kt, c) / c ** 2
-    ok, total = True, 0
+    ok, total, runs = True, 0, []
     for s in a.path:
-        loss = path(b, pcbnew, s, names, thick, zpos, a.rise, *grid, 1 if a.grid else c)
+        loss, run = path(b, pcbnew, s, names, thick, zpos, a.rise, *grid, 1 if a.grid else c)
         if loss is None:
             ok = False
             continue
+        runs.append(run)
         t = heat(loss if loss.shape == kt.shape else coarse(loss, c), kt, c * h)
         print("  이 경로로 오르는 온도 최고 +%.0f°C" % t.max())
         total = total + t
+    for net, frm, dest, _, dst in runs:  # 같은 넷의 같은 출발에서 나간 경로는 배선을 나눠 쓰므로 강하를 더함
+        v, sag = volts(net), max(sum(r[3] for r in runs if r[:2] == (net, frm))[dst])
+        if v:
+            low = sag > v * a.drop / 100
+            print("%s 전압 강하 [%s] %s → %s: 함께 흐를 때 %.0f mV = %.1f%%, 허용 %g%%" % ("FAIL" if low else "PASS", net, frm, dest, sag * 1e3, sag / v * 100, a.drop))
+            ok = ok and not low
     if np.any(total):
         iy, ix = np.unravel_index(total.argmax(), total.shape)
         hot = total[iy, ix] > a.rise
@@ -393,7 +450,7 @@ def main(argv):
             "FAIL" if hot else "PASS", len(a.path), total[iy, ix], x0 + (ix + 0.5) * c * h, y0 + (iy + 0.5) * c * h, a.rise))
         ok = ok and not hot
     with open(os.path.join(os.path.dirname(os.path.abspath(a.board)), "current.json"), "w", encoding="utf-8") as f:
-        json.dump({"path": a.path, "oz": a.oz, "rise": a.rise, "grid": a.grid}, f, ensure_ascii=False, indent=1)
+        json.dump({"path": a.path, "oz": a.oz, "rise": a.rise, "drop": a.drop, "grid": a.grid}, f, ensure_ascii=False, indent=1)
     return 0 if ok else 1
 
 

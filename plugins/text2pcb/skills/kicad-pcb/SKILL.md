@@ -39,7 +39,7 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | Draft placement (outline, holes, edge parts, decoupling) | `python scripts/place.py $P --size W,H` |
 | Draft 45° paths for unrouted connections (closed board) | `scripts/routegen.py board --out plan.json` (`$KPY`) |
 | Many tracks/vias | `scripts/route.py plan.json` (45° check) |
-| Copper check of paths above about 5 A: resistance, crowding, via current, heating (closed board, zones filled) | `scripts/current.py board --path NET:FROM:TO:A` (`$KPY`), `packs/power-stage.md` section 4 |
+| Copper check of every converter output and high-current path: voltage drop, crowding, via current, heating (closed board, zones filled) | `scripts/current.py board --path NET:FROM:TO:A` (`$KPY`), `packs/power.md`, motor drivers `packs/power-stage.md` section 4 |
 | Join zone-net islands left after a pour fill (closed board) | `scripts/zonestitch.py board --out stitch.json` (`$KPY`) |
 | Copy one finished channel (placement, tracks, vias, zones) to its identical siblings (closed board) | `scripts/replicate.py board --src ... --anchor U11 --to U21` (`$KPY`) |
 | Open-board edits (delete vias/zones, reference text, flip) | `scripts/kp.py` |
