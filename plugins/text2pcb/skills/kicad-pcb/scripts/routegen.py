@@ -561,6 +561,35 @@ def bucket_hits(idx, l, t, r, bt, cell=PH_CELL):
     return sorted(hit)
 
 
+# 2-5-2. 점유 격자의 칸 값(막는 넷 집합). 칸마다 set 을 만들면 160x115mm 4층 보드에서 6.8GB 가 되어(2026-12-23 측정) 같은 집합은 하나를 함께 씀
+#        칸 번호 (i, j) 는 정수 i * ROW + j 하나로 둠
+ROW = 1 << 16
+_WITH = {}  # (집합 또는 None, 넷) → 넷을 더한 집합
+
+
+def with_net(s, n):
+    k = (s, n)
+    if k not in _WITH:
+        v = (s or frozenset()) | {n}
+        _WITH[k] = _WITH.setdefault(v, v)
+    return _WITH[k]
+
+
+# 2-5-2-1. 겹침 조정표의 칸 값 {넷: 개수} 도 같은 내용끼리 함께 씀. 돌려준 dict 는 고치지 않음
+_COUNTS, _STEP = {}, {}
+
+
+def with_count(e, n, d):
+    k = (id(e) if e else 0, n, d)  # _COUNTS 가 모두 붙들고 있어 id 가 재사용되지 않음
+    if k not in _STEP:
+        t = dict(e or {})
+        t[n] = t.get(n, 0) + d
+        if not t[n]:
+            del t[n]
+        _STEP[k] = _COUNTS.setdefault(frozenset(t.items()), t)
+    return _STEP[k]
+
+
 class Overlay:
     # 2-5-3. 기본 점유 격자(보드 항목) 위에 이번 plan 항목이 찍힌 칸만 따로 두는 격자 (회차마다 기본 격자 전체를 복사하지 않음)
     __slots__ = ("base", "top")
@@ -573,10 +602,7 @@ class Overlay:
         return self.base.get(k) if v is None else v
 
     def add(self, k, n):
-        v = self.top.get(k)
-        if v is None:
-            v = self.top[k] = set(self.base.get(k, ()))
-        v.add(n)
+        self.top[k] = with_net(self.get(k), n)
 
 
 def plan_hit(it, placed, clr_of):
@@ -674,7 +700,7 @@ class Nego:
             kind, n2, _, p, q, sw = it
             q, R, a = p if kind == "via" else q, w / 2 + max(ck, self.clr_of(n2)) + sw / 2, self.pitch
             self.stamp[k] = cell_runs(p, q, R, a)
-        return [(i, j) for i, j0, j1 in self.stamp[k] for j in range(j0, j1 + 1)]
+        return [c for i, j0, j1 in self.stamp[k] for c in range(i * ROW + j0, i * ROW + j1 + 1)]
 
     def mark(self, key, m, its, d):
         lay, w, ck = key
@@ -682,10 +708,9 @@ class Nego:
             if it[0] == "seg" and it[2] != lay:
                 continue
             for c in self.cells(w, ck, it):
-                e = m.setdefault(c, {})
-                e[it[1]] = e.get(it[1], 0) + d
-                if not e[it[1]]:
-                    del e[it[1]]
+                m[c] = with_count(m.get(c), it[1], d)
+                if not m[c]:
+                    del m[c]
 
     def put(self, k, its):  # 연결 k 의 경로 항목을 its 로 바꿈
         for key, m in self.maps.items():
@@ -712,11 +737,11 @@ class Nego:
         ms, vm, hist, pres = {l: self.map(l, w, ck) for l in layers}, [self.map(l, vd, ck) for l in self.cu], self.hist, self.pres
 
         def cell(lay, i, j):
-            e = ms[lay].get((i, j))
+            e = ms[lay].get(i * ROW + j)
             return ((len(e) - (net in e)) * pres if e else 0) + hist.get((lay, i, j), 0)
 
         def via(i, j):
-            return NEGO_VIA * pres * sum(len(e) - (net in e) for m in vm for e in (m.get((i, j)),) if e)
+            return NEGO_VIA * pres * sum(len(e) - (net in e) for m in vm for e in (m.get(i * ROW + j),) if e)
         return cell, lambda lay, pts: sum(cell(lay, i, j) for i, j in self.path_cells(pts)), via
 
 
@@ -774,7 +799,7 @@ def negotiate(order, route, nego, clr_of):
                 w, ck = round(r["width"], 4), clr_of(r["net"])
                 m = nego.map(r["layer"], w, ck)
                 for c in set(nego.path_cells(r["pts"])):
-                    e = m.get(c)
+                    e = m.get(c[0] * ROW + c[1])
                     if e and len(e) > (r["net"] in e):
                         nego.hist[(r["layer"],) + c] = nego.hist.get((r["layer"],) + c, 0) + NEGO_HIST
         nego.pres = min(nego.pres * NEGO_PRES[1], NEGO_PRES[2])
@@ -1694,7 +1719,7 @@ def run(argv):
                         x, y = i * pitch, j * pitch
                         if (pt_seg((x, y), sg[0], sg[1]) < sg[2] / 2 + R) if sg else \
                                 shp.Collide(pcbnew.SHAPE_CIRCLE(mm(x, y), nm(w / 2)), nm(R - w / 2)):
-                            cells.setdefault((i, j), set()).add(n2)
+                            cells[i * ROW + j] = with_net(cells.get(i * ROW + j), n2)
             for z in keepouts:
                 if z.IsOnLayer(lid):
                     bb = z.GetBoundingBox()
@@ -1702,7 +1727,7 @@ def run(argv):
                     for i in cell_range(to(bb.GetLeft()) - R, to(bb.GetRight()) + R):
                         for j in cell_range(to(bb.GetTop()) - R, to(bb.GetBottom()) + R):
                             if z.Outline().Collide(mm(i * pitch, j * pitch), nm(R)):
-                                cells.setdefault((i, j), set()).add("\0keepout")
+                                cells[i * ROW + j] = with_net(cells.get(i * ROW + j), "\0keepout")
             occ[k] = {"base": cells, "cells": None, "done": 0, "src": None}
         return occ[k]
 
@@ -1719,18 +1744,19 @@ def run(argv):
                 R = w / 2 + max(ck, clr_of(n2)) + MAZE_SLACK + sw / 2
                 q = p if kind == "via" else q
                 stamp_memo[k] = cell_runs(p, q, R, pitch)
-            for c in [(i, j) for i, j0, j1 in stamp_memo[k] for j in range(j0, j1 + 1)]:
-                cells.add(c, n2)
+            for i, j0, j1 in stamp_memo[k]:
+                for c in range(i * ROW + j0, i * ROW + j1 + 1):
+                    cells.add(c, n2)
         m["done"] = len(placed)
 
     def edge_blocked(w, i, j):  # 칸 중심이 외곽 밖이거나 외곽선과 (폭/2 + 외곽 간격) 안이면 True. 칸마다 한 번만 계산
-        k = (w, i, j)
-        if k not in edge_memo:
+        memo, k = edge_memo.setdefault(w, {}), i * ROW + j
+        if k not in memo:
             p = (i * pitch, j * pitch)
-            edge_memo[k] = bool((outlines and not any(inside(p, o) for o in outlines))
+            memo[k] = bool((outlines and not any(inside(p, o) for o in outlines))
                                 or any(pt_seg(p, e1, e2) < w / 2 + edge_clr + MAZE_SLACK
                                        for e1, e2 in near_edges(p[0], p[1], p[0], p[1], w / 2 + edge_clr + MAZE_SLACK)))
-        return edge_memo[k]
+        return memo[k]
 
     def maze_fn(net, w, a, la, b2, lb, layers, via_ok, blocked, placed, soft=None, nego=None, hw=NEGO_HW):
         ck, wk, vd = clr_of(net), round(w, 4), round(via_size(net)[0], 4)
@@ -1743,7 +1769,7 @@ def run(argv):
             smaps[lay] = m["cells"]
 
         def soft_cost(lay, i, j):
-            s = smaps[lay].get((i, j)) if soft is not None else None
+            s = smaps[lay].get(i * ROW + j) if soft is not None else None
             return (MAZE_SOFT if s and (len(s) > 1 or net not in s) else 0) + (MAZE_REF * pitch if lay == ref else 0)
         for lay in set(layers) | (set(cu_names) if via_ok else set()):
             for ww in ((wk,) if lay in layers else ()) + ((vd,) if via_ok else ()):
@@ -1752,7 +1778,7 @@ def run(argv):
                 maps[(lay, ww)] = m["cells"]
 
         def free(cs, ww, i, j):
-            s = cs.get((i, j))
+            s = cs.get(i * ROW + j)
             return not (s and (len(s) > 1 or net not in s)) and not edge_blocked(ww, i, j)
 
         def cell_free(lay, i, j):
