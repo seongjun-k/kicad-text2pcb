@@ -34,6 +34,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 
 ## 3. Schematic review (after `sch apply` matches, before the PCB)
 - Rail list: source, regulator, max load, loss P = (Vin − Vout) × I. SOT-23 LDO up to about 0.3W, SOT-223 about 1W. For a Wi-Fi/BLE module the max load is the supply current its datasheet asks for, not the average (ESP32-S3-MINI-1: at least 0.5A, Table 6-2), so 5V to 3.3V loses about 0.85W: pick a SOT-223 LDO or a buck already at part selection (two ESP32 showcase runs picked a SOT-23-5 LDO; one failed the thermal review and had to swap it after routing).
+- Junction temperature of every part that dissipates over about 0.5 W (motor and stepper drivers, regulators, amplifiers): 50 °C ambient + datasheet loss at the **continuous** current x RthJA must stay under the operating limit, with several such parts on one board counted together. The maximum current on the front page is often a short-time value: a stepper board recommended 1.4 A RMS per axis for a TMC2209 (2.8 W x 30 K/W, 134 °C, limit 125 °C). Otherwise write a lower continuous current, or a heatsink with airflow, into design-spec and the report.
 - For a regulator set by a divider, compute Vout = Vref × (1 + R1/R2) with the datasheet Vref and match it to the rail name.
 - Places that differ from the section 1 defaults, floating CMOS inputs, 5V signals going to 3.3V-only inputs.
 - Whether the programming path (USB/UART/SWD) is actually connected.

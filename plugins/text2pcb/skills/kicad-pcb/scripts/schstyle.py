@@ -23,7 +23,7 @@
 #   wire·power 는 kce 넷 합침 검사 없이 그리고(약 3배 빠름), verify 가 어긋나면 검사를 켜고 한 번 더 그려 합친 단계를 kce 오류로 알림
 #   겹침이 있으면 목록만 내고 회로도를 바꾸지 않은 채 종료 코드 1 (부품 150개 보드에서 약 10초, 다 그리면 75초). --force 는 겹침을 두고 그림
 #   덮어쓰기 전 기존 회로도를 <이름>.kicad_sch.bak 으로 남긴다
-import sys, os, re, json, math, glob, shutil, subprocess, tempfile
+import sys, os, re, json, math, glob, uuid, shutil, subprocess, tempfile
 from concurrent.futures import ThreadPoolExecutor
 import kpaths
 from schplace import CHAR, BODY, POWER_HALF, POWER_LEN, LABEL_CHAR, BORDER, PAPER, TITLE, hit, slash_nets
@@ -364,6 +364,10 @@ def selftest():
     assert len(moved_b) == 2 and not any(hit(b, o[0]) for b in moved_b for o in pin_ob) and not hit(*moved_b), got_f
     assert free_fields(ic, ["U1"], ipin, [((-99, -99, 99, 99), "막힘", None, False)]) == {}
     assert at == {"R1": (10.0, 20.0)} and [b[1] for b in bx] == ["R1 Reference", "라벨 SDA"] and bx[1][0][0] == -3 * LABEL_CHAR
+    # 복제: 원본은 두고 자리, 글자 자리, uuid 만 바뀐 심볼을 돌려줌.
+    gnd = '\n\t(symbol\n\t\t(lib_id "power:GND")\n\t\t(at 20 25 90)\n\t\t(unit %d)\n\t\t(uuid "a")\n\t\t(property "Reference" "%s"\n\t\t\t(at 20 31.35 0)\n\t\t)\n\t)'
+    c = copies(gnd % (1, "#PWR?"), {(20.0, 25.0): [(30.5, 20.0)]}, new=lambda: "b")
+    assert "(at 30.5 20 90)" in c and "(at 30.5 26.35 0)" in c and '(uuid "b")' in c and c.count("(symbol") == 1, c
     print("selftest ok")
 
 
@@ -388,6 +392,41 @@ def run_steps(proj, steps):
         d = res.get("details") or {}
         sys.exit("kce run 실패: %s%s" % (res["error"], " (단계 %s: %s)" % (d.get("step"), " ".join(d.get("args") or [])) if d.get("step") else ""))
     return res["steps"]
+
+
+SYMBOL = re.compile(r'\n\t\(symbol\n\t\t\(lib_id "([^"]*)"\)\n\t\t\(at ([-\d.]+) ([-\d.]+) ([-\d.]+)\)(.*?)\n\t\)', re.S)
+
+
+def copies(s, spots, new=uuid.uuid4):
+    """회로도 파일 글 s 의 심볼을 복제한 글을 돌려주는 함수. spots = {원본 (x, y): [(x, y), ...]}"""
+    num = lambda v: ("%.4f" % v).rstrip("0").rstrip(".")
+    out = []
+    for m in SYMBOL.finditer(s):
+        x0, y0 = float(m[2]), float(m[3])
+        for x, y in spots.get((x0, y0), []):
+            t = re.sub(r"\(at ([-\d.]+) ([-\d.]+)", lambda a: "(at %s %s" % (num(float(a[1]) + x - x0), num(float(a[2]) + y - y0)), m[0])
+            out.append(re.sub(r'\(uuid "[^"]*"\)', lambda a: '(uuid "%s")' % new(), t))
+    return "".join(out)
+
+
+def draw_power(proj, sch, steps):
+    """빈 회로도에 선과 전원 심볼을 그리는 함수. 심볼은 (넷, 심볼, 각도)마다 하나만 kce 로 놓고 복제, 선은 파일에 바로 씀
+    (단계마다 회로도 전체를 복사하는 kce run 으로는 640단계에 281초)"""
+    point = lambda t: tuple(float(v) for v in t.split(","))
+    kinds = {}
+    for t in steps:
+        if t[1] == "power":
+            kinds.setdefault((t[2],) + tuple(t[5:]), []).append(t[4])
+    run_steps(proj, [fast(["sch", "power", k[0], "--at", ats[0], *k[1:]]) for k, ats in kinds.items()])
+    s = open(sch, encoding="utf-8").read()
+    add = copies(s, {point(ats[0]): [point(a) for a in ats[1:]] for ats in kinds.values()})
+    for t in steps:
+        if t[1] == "wire":
+            pts = [p.replace(",", " ") for p in t[2].split(";")]
+            add += "".join('\n\t(wire\n\t\t(pts\n\t\t\t(xy %s) (xy %s)\n\t\t)\n\t\t(stroke\n\t\t\t(width 0)\n\t\t\t(type default)\n\t\t)\n\t\t(uuid "%s")\n\t)' % (a, b, uuid.uuid4())
+                           for a, b in zip(pts, pts[1:]))
+    i = s.index("\n\t(sheet_instances")
+    open(sch, "w", encoding="utf-8").write(s[:i] + add + s[i:])
 
 
 def blank_schematic(dst, name):
@@ -478,7 +517,8 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
     obst = [(b, d, r, False) for b, d, r in texts] + bodies
     titles = [(title_box(t, x, y, size), "제목 " + t, None, False) for t, x, y, size in style.get("texts", [])]  # 피하지 않고 알림만(선을 늘리면 테두리로 감)
     xy = lambda x, y: "%g,%g" % (round(x, 3), round(y, 3))
-    if "power_wires" not in style and style.get("auto_power_wires", True):
+    auto = "power_wires" not in style and style.get("auto_power_wires", True)
+    if auto:
         pnet = {p: n for n in power for p in nets[n] if p in pins}
         pwires, skip = bundle(pins, pnet)  # 다른 넷 핀도 넘겨야 그 핀을 사이에 둔 쌍을 거름
         if pwires and not guard:
@@ -548,6 +588,9 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
         steps.append(["sch", "wire", ";".join(xy(*t) for t in pts)])
         steps.append(["sch", "power", "PWR_FLAG", "--at", xy(fx, fy), "--lib-id", "power:PWR_FLAG", "--angle", str(fa)])
     for pr in pwires:
+        if auto:  # 같은 변에서 바로 이웃한 핀끼리라 곧은 선 하나 (connect 는 넷 합침 검사로 한 번에 약 2.8초)
+            steps.append(["sch", "wire", ";".join(xy(pins[p]["x"], pins[p]["y"]) for p in pr[:2])])
+            continue
         steps.append(["sch", "connect", pr[0], pr[1], "--mode", pr[2] if len(pr) > 2 else "hv"])
     for net, w in wires.items():
         for pr in w["pairs"]:
@@ -577,14 +620,13 @@ def draw(proj, intent, style, sch, name, nets, power, wires, pwires, skip, guard
             os.remove(tmp)
             return None
     # 4) 그리기. kce run 은 단계마다 회로도 전체를 복사하므로, 좌표만 쓰는 선과 전원 심볼은 빈 회로도에 먼저 그리고 부품을 얹음
-    #    (부품 118개, 293단계 보드 전체 117초 → 52초, 2026-12-22 측정)
     first = [] if guard else [t for t in steps if t[:2] in (["sch", "wire"], ["sch", "power"])]
     if first:
         open(sch, "w", encoding="utf-8").write(empty)
-        run_steps(proj, [fast(t) for t in first])
+        draw_power(proj, sch, first)
         kce(proj, "sch", "apply", tmp)
     os.remove(tmp)
-    run_steps(proj, [t for t in steps if t not in first])
+    run_steps(proj, [t for t in steps if t not in first] + ([["sch", "auto-junctions"]] if first else []))
     return len(steps)
 
 
