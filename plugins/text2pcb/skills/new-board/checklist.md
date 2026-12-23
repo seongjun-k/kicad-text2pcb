@@ -14,7 +14,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 | UART header | Make the crossover clear in silk, like board TX → header RX |
 | Crystal | Load capacitor C = 2 × (CL − parasitic ~3pF), C0G. Check in the datasheet whether external Rf/Rs is needed |
 | LED | 1k ≈ 1mA at 3.3V is enough. Within GPIO current limit |
-| Pins leaving the board | TVS/ESD at the connector, before any series part |
+| Pins leaving the board | TVS/ESD at the connector, before any series part. Exception, a DC input with a reverse-polarity MOSFET or diode: a one-way TVS (SMBJ15A) goes on the load side of it. In front of it, a reversed supply runs straight through the TVS and blows the fuse or overheats the TVS |
 | Test points | One per rail, one on key signals |
 
 ## 2. Choosing parts
