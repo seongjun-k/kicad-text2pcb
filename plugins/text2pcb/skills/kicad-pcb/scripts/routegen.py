@@ -1122,6 +1122,7 @@ def fan_all(fans, blocked_board, clr_of, via):
     # 2-13. 존 넷 SMD 패드마다 짧은 45° 선 끝에 비아 하나를 두어 면 층까지 잇는 (routes, vias, 실패 목록)을 돌려주는 함수
     #       fans = [(넷, 폭, [패드...])], 패드 = (이름, (x, y), 층 집합, (반폭, 반높이), 몸체 중심, SMD 여부), 덩어리마다 하나
     #       덩어리 안 패드를 차례로 시도해 하나가 성공하면 끝. 큰 패드(짧은 변 ≥ FAN_IN_PAD × 비아 지름)는 패드 안 비아를 먼저 시도
+    #       비아 자리는 그 넷의 면 안이어야 함 (via["plane"], 안쪽 면을 넷 둘로 나눈 보드에서 면 밖 비아는 아무 데도 안 이어짐)
     #       선 폭은 넷 폭과 패드 짧은 변 중 작은 값 (0.4mm 피치 QFN 전원 핀에 넷 폭 0.4 를 쓰면 옆 핀과 간격이 안 나옴)
     routes, vias, placed, fails = [], [], [], []
     for net, w0, pads in fans:
@@ -1130,7 +1131,8 @@ def fan_all(fans, blocked_board, clr_of, via):
         for name, xy, lays, half, body, _ in pads:
             lay = next(iter(lays))
             w = round(min(w0, 2 * min(half)), 4)
-            blocked, via_ok = checkers(net, w, blocked_board, clr_of, via, placed, vias)
+            blocked, free = checkers(net, w, blocked_board, clr_of, via, placed, vias)
+            via_ok = lambda v: free(v) and via.get("plane", lambda n, q: True)(net, v)
             if 2 * min(half) >= FAN_IN_PAD * d and via_ok(xy):
                 got = (None, (xy,), w)
                 break
@@ -1260,6 +1262,8 @@ def selftest():
     east = lambda n, lay, w, p, q: q[0] > p[0] + EPS
     rs, vs, fl = fan_all(fan, east, lambda n: 0.15, vd)
     assert not fl and rs[0]["pts"][1][0] <= 1.0 and ok45(rs[0]["pts"]), rs
+    assert [v["x"] < 0.5 for v in fan_all(fan, lambda *a: False, lambda n: 0.15, dict(vd, plane=lambda n, q: q[0] < 0.5))[1]] == [True]
+    assert len(fan_all(fan, lambda *a: False, lambda n: 0.15, dict(vd, plane=lambda n, q: False))[2]) == len(fan)
     rs, vs, fl = fan_all(fan, lambda *a: True, lambda n: 0.15, vd)
     assert not rs and not vs and fl[0][1] == "C1.2", fl
     rs, vs, fl = fan_all([("GND", 0.2, [("U1.9", (0.0, 0.0), {"F.Cu"}, (1.0, 1.0), (0.0, 0.0), True)])],
@@ -1576,8 +1580,10 @@ def run(argv):
             zlay.setdefault(z.GetNetname(), set()).update(b.GetLayerName(l) for l in z.GetLayerSet().CuStack())
     fan_on = not ("--no-fanout" in argv or "--no-vias" in argv or force)
     # 두 끝이 모두 같은 넷의 안쪽 면 위인 연결은 뺌: 팬아웃 비아가 이미 이어 주고, 덤으로 그린 GND 선은 바깥 층 전력 존을 자름 (--nets 로 존 넷까지 고른 경우)
-    inner = [(z.GetNetname(), z.Outline()) for z in b.Zones() if not z.GetIsRuleArea() and any(b.GetLayerName(l).startswith("In") for l in z.GetLayerSet().CuStack())]
-    on_plane = lambda n, q: any(n == m and o.Contains(pcbnew.VECTOR2I(pcbnew.FromMM(q[0]), pcbnew.FromMM(q[1]))) for m, o in inner)
+    zones = [(z.GetNetname(), z.Outline(), {b.GetLayerName(l) for l in z.GetLayerSet().CuStack()}) for z in b.Zones() if not z.GetIsRuleArea()]
+    over = lambda n, q, lays: any(n == m and ls & lays and o.Contains(pcbnew.VECTOR2I(pcbnew.FromMM(q[0]), pcbnew.FromMM(q[1]))) for m, o, ls in zones)
+    on_plane = lambda n, q: over(n, q, {l for l in zlay.get(n, ()) if l.startswith("In")})
+    fan_plane = lambda n, q: over(n, q, plane_layers(zlay[n]))
     if fan_on:
         conns = [c for c in conns if not (on_plane(c[0], c[2][1]) and on_plane(c[0], c[3][1]))]
     fans, body = [], {}
@@ -1601,6 +1607,8 @@ def run(argv):
                 cand.append(info(p) + ((to(bb.GetWidth()) / 2, to(bb.GetHeight()) / 2), body[ref],
                                        p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD))
             cand = fan_pads(cand, plane_layers(zlay[n]), reached)
+            if only:  # 면 밖 패드는 위의 연결(conns)이 이음
+                cand = [c for c in cand if fan_plane(n, c[1])]
             if not cand:
                 continue
             # 같은 부품에 같은 넷 큰 패드(노출 패드, 탭)가 따로 있으면 비아 대신 그 패드로 잇는 연결 (QFN 안쪽 비아 사이에 갇힌 비아는 면에 안 닿음)
@@ -1874,7 +1882,7 @@ def run(argv):
                           cell_cost=soft_cost if soft is not None or ref else None)
 
     via = None if "--no-vias" in argv else {
-        "layers": layer_order(cu_names, cu_names, None), "size": via_size, "h2h": h2h, "blocked": blocked_via}
+        "layers": layer_order(cu_names, cu_names, None), "size": via_size, "h2h": h2h, "blocked": blocked_via, "plane": fan_plane}
     planes = frozenset(b.GetLayerName(l) for z in b.Zones() if not z.GetIsRuleArea()
                        for l in z.GetLayerSet().CuStack() if l not in (pcbnew.F_Cu, pcbnew.B_Cu))
     # 2층 보드에서 B.Cu 에 존이 있으면 B.Cu 를 기준면으로 보고 그 위 경로를 짧게 (긴 B.Cu 트랙은 면을 갈라 윗면 신호의 귀환 경로를 끊음)
