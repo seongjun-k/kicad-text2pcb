@@ -240,16 +240,33 @@ def check(b):
                         % (f.GetReference(), f.GetValue(), n, r, d, K["decap_max_mm"])))
     # 스위칭 전원 인덕터: 스위칭 노드 쪽 패드가 IC 의 SW 핀을 향해야 함. 거꾸로면 SW 구리가 인덕터를 돌아가 비아 하나로 이어지거나 길어짐
     # (과제 보드 인덕터 58개 중 10개가 거꾸로였고 그중 하나는 5A 가 비아 하나를 지남, 2026-12-23 확인)
+    by = {f.GetReference(): f for f in fps}
     for f in fps:
         ends = {p.GetNetname() for p in f.Pads()} - {""} if re.match(r"^L\d", f.GetReference()) else ()
         out = [n for n in ends if POWER_NAME.match(n)] or [n for n in ends if re.search(r"\d\s*[uµμ]", f.GetValue()) and any(n == c[0] for c in caps)]
         if len(ends) != 2 or len(out) != 1:
             continue
         sw = next(n for n in ends if n != out[0])
-        near = {n: min((math.hypot(mm(p.GetPosition().x - q.GetPosition().x), mm(p.GetPosition().y - q.GetPosition().y)) for p in f.Pads() if p.GetNetname() == n
-                        for g in fps if re.match(r"^[UQ]\d", g.GetReference()) for q in g.Pads() if q.GetNetname() == sw), default=0) for n in ends}
+        gap = lambda ps, xy: min((math.hypot(mm(p.GetPosition().x) - x, mm(p.GetPosition().y) - y) for p in ps for x, y in xy), default=0)
+        pins = [(mm(q.GetPosition().x), mm(q.GetPosition().y)) for g in fps if re.match(r"^[UQ]\d", g.GetReference()) for q in g.Pads() if q.GetNetname() == sw]
+        if not pins:
+            continue
+        near = {n: gap([p for p in f.Pads() if p.GetNetname() == n], pins) for n in ends}
         if near[sw] > near[out[0]] + 0.5:
             bad.append(("배치 인덕터", "%s: 스위칭 노드 %s 패드가 IC 의 그 핀에서 %.1fmm, 출력 쪽 패드는 %.1fmm. 180도 돌려 스위칭 노드 쪽이 IC 를 향하게 할 것" % (f.GetReference(), sw, near[sw], near[out[0]])))
+        # 같은 전원의 다이오드와 출력 커패시터 (과제 보드 58개 회로의 중앙값: 다이오드 5mm, 커패시터 3.5mm. 출력 커패시터가 29~60mm 떨어진 보드도 통과했음)
+        bulk = lambda n: [(x, y) for c, x, y, r in caps if c == n and (farad(by[r].GetValue()) or 0) >= 9e-7]
+        far = [("출력 커패시터", f.GetReference(), gap([p for p in f.Pads() if p.GetNetname() == out[0]], bulk(out[0])))]
+        for d in fps:
+            k = [p for p in d.Pads() if p.GetNetname() == sw] if re.match(r"^D\d", d.GetReference()) else []
+            to = [p for p in d.Pads() if p.GetNetname() not in ("", sw)] if k else []
+            if to and ("GND" in to[0].GetNetname().upper() or bulk(to[0].GetNetname())):
+                far.append(("IC 의 SW 핀", d.GetReference(), gap(k, pins)))
+                if "GND" not in to[0].GetNetname().upper():
+                    far.append(("출력 커패시터", d.GetReference(), gap(to, bulk(to[0].GetNetname()))))
+        for what, r, d in far:
+            if d > K["switch_loop_max_mm"]:
+                bad.append(("배치 인덕터", "%s: %s 까지 %.1fmm, %gmm 안이어야 스위칭 전류 고리가 작음(잡음, 전압 튐)" % (r, what, d, K["switch_loop_max_mm"])))
     # 3상 게이트 드라이버: IC 하나가 전력 MOSFET 6개 이상의 게이트를 몰면(게이트 저항 하나 건너 포함) MOSFET 줄의 가운데에 있어야 함
     # (통과한 보드 2개는 정가운데, 줄 밖 10mm 에 둔 보드는 게이트선이 서로 엇갈려 9개를 못 이음. 2026-12-22 확인)
     gates = {}  # 넷 → 그 넷이 여는 MOSFET
