@@ -7,6 +7,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 |---|---|
 | Decoupling | 100nF (X7R) per power pin, one 10µF per rail. Analog supply (VDDA): ferrite bead + 1µF + 10nF |
 | USB-C sink (5V) | 5.1k on CC1·CC2 to GND **each** (tied together fails with e-marker cables). Connect both D+ pins and both D- pins. D+/D- ESD array right next to the connector, TVS on VBUS. An ESD array with a VBUS pin (USBLC6-2) gets 100nF from that pin to GND right at the pin (ST layout figure). Shield to GND (direct or 1M ∥ 4.7nF) |
+| USB-A host port (5V out) | A current-limited switch per port, at least 120µF on VBUS counted over the ports of one hub (one 100~150µF electrolytic or polymer plus ceramics; a 47µF ceramic alone is short of it), and 10µF or more at the switch input when the 5V bulk is farther than about 15mm |
 | LDO | Input 1~10µF; output per the datasheet's minimum capacitance·ESR. Check dropout (1117 types need over 1V, so no lithium 1-cell → 3.3V) |
 | Reset·enable | 10k pullup + 0.1~1µF. Never leave an enable pin floating |
 | Boot pin | Pullup/pulldown per the MCU strapping table. BOOT·RESET buttons to GND. STM32G0/C0: BOOT0 shares PA14 with SWCLK and ships with option bit nBOOT_SEL=1, so the pin is ignored until firmware or STM32CubeProgrammer clears nBOOT_SEL (a blank chip still starts its bootloader). If you add a BOOT button there, say so in the report |
@@ -35,7 +36,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 ## 3. Schematic review (after `sch apply` matches, before the PCB)
 - Rail list: source, regulator, max load, loss P = (Vin − Vout) × I. SOT-23 LDO up to about 0.3W, SOT-223 about 1W. For a Wi-Fi/BLE module the max load is the supply current its datasheet asks for, not the average (ESP32-S3-MINI-1: at least 0.5A, Table 6-2), so 5V to 3.3V loses about 0.85W: pick a SOT-223 LDO or a buck already at part selection (two ESP32 showcase runs picked a SOT-23-5 LDO; one failed the thermal review and had to swap it after routing).
 - Junction temperature of every part that dissipates over about 0.5 W (motor and stepper drivers, regulators, amplifiers): 50 °C ambient + datasheet loss at the **continuous** current x RthJA must stay under the operating limit, with several such parts on one board counted together. The maximum current on the front page is often a short-time value: a stepper board recommended 1.4 A RMS per axis for a TMC2209 (2.8 W x 30 K/W, 134 °C, limit 125 °C). Otherwise write a lower continuous current, or a heatsink with airflow, into design-spec and the report.
-- For a regulator set by a divider, compute Vout = Vref × (1 + R1/R2) with the datasheet Vref and match it to the rail name.
+- For a regulator set by a divider, compute Vout = Vref × (1 + R1/R2) with the datasheet Vref and match it to the rail name. For a load several amps away across the board (M.2 socket, module), take the lowest Vref and resistor tolerance, subtract the copper drop from the sense point to the load, and compare with the load's lower limit: 3.278V nominal ended at 3.11V at an M.2 socket that needs 3.135V. Raise the divider a little or sense at the load.
 - Places that differ from the section 1 defaults, floating CMOS inputs, 5V signals going to 3.3V-only inputs.
 - Whether the programming path (USB/UART/SWD) is actually connected.
 
