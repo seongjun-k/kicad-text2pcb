@@ -22,7 +22,7 @@ After a pass: open the evidence of every `fatal` and `major` finding yourself (d
 
 ## Pass A: schematic against datasheets
 Input: `python scripts/pinlist.py $P` writes `review-pins.md` (every part, order code, pin number, pin name, net). Datasheets are in the `parts.py` library (`parts-db.md`).
-1. **Order code**: the MPN and LCSC number are the part the schematic symbol and value name. (A "BG95-M1" was ordered as BG951A-GL: supply on reserved pins.)
+1. **Order code**: the MPN and LCSC number are the part the schematic symbol and value name. (A "BG95-M1" was ordered as BG951A-GL: supply on reserved pins.) `review-pins.md` ends with the parts whose order code does not start with the value, and those drawn with another part's symbol: settle each one
 2. **Every pin of every IC, transistor, diode, module and connector**: read the number from the datasheet's package drawing, not from the symbol. Alternate functions exist on that pin. Exposed pad net. Diode and MOSFET orientation.
 3. **Direction**: TX to RX on UART, SPI, PCIe, USB 3, Ethernet, and from whose side each connector pin name is written. Compare with a published board that works.
 4. **Pins that need something outside**: open-drain and bidirectional pins (I2C, MDIO, interrupt, power-good, reset) with a pull-up, unless the chip or driver enables one by default; boot and strap levels; enable polarity; unused inputs; termination and idle bias (RS-485 needs its receiver threshold with the termination fitted).

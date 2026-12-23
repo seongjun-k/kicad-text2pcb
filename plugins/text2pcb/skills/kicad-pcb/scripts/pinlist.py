@@ -26,6 +26,23 @@ def table(xml):  # 넷리스트 XML 글 → 핀 연결표 글
     return "\n".join(x for x in out if x) + "\n"
 
 
+# 품번(MPN)이 값이나 심벌 이름으로 시작하지 않는 U, Q 부품. 심벌 이름의 x 는 아무 글자. 표기 차이도 섞이므로 판정 대신 확인 목록
+def names(xml):
+    clean, out = lambda s: re.sub(r"[^A-Za-z0-9]", "", s), []
+    fits = lambda a, m: a and any(re.match(re.sub("x", ".", p), q, re.S) for p, q in ((clean(a).upper().replace("X", "x"), clean(m).upper()), (clean(m).upper(), clean(a).upper())))
+    for c in ET.fromstring(xml).iter("comp"):
+        mpn = next((x.text or "" for x in c.iter("field") if x.get("name") == "MPN"), "")
+        lib = c.find("libsource")
+        sym = "" if lib is None else lib.get("part") or ""
+        if not mpn or not re.match(r"[UQ]\d", c.get("ref")):
+            continue
+        if not fits(c.findtext("value"), mpn):
+            out.append("- %s: 값 %s, 주문 품번 %s: 같은 부품인지 데이터시트의 주문 표로 확인" % (c.get("ref"), c.findtext("value"), mpn))
+        elif sym and not fits(sym, mpn):
+            out.append("- %s: 다른 부품의 심벌 %s 을 씀, 주문 품번 %s: 핀 번호를 모두 대조" % (c.get("ref"), sym, mpn))
+    return "\n".join(["\n# 품번 확인 목록"] + out) + "\n" if out else ""
+
+
 # TVS 뒤에 걸린 부품 목록: 켜지는 전압 = 정격 / 0.9, 제한 전압 = 정격 x 1.62 (5V 급은 1.84), Vishay SMBJ 표와 1% 안
 # 퓨즈, 비드, 순방향 다이오드, MOSFET 의 D-S 를 지나감. 인덕터는 앞 넷에 U 나 Q 가 없을 때(입력 필터)만 지나감
 TVS = re.compile(r"\b(?:SM[ABCD]J|SMF|P4SMAJ?|P6SMBJ?|1\.5SMCJ?)(\d+(?:\.\d+)?)C?A")
@@ -89,6 +106,9 @@ def selftest():
     assert "켜짐 26.7 V, 제한 약 38.9 V" in g and "U1: BUCK 핀 4 (+24V)" in g and "U2" not in g, g   # 벅 인덕터 뒤 5V 부품은 뺌
     assert "C1: 10uF 핀 1 (/VF): 25 V 정격, 부족" in g and "35 V 정격, 경계" in g and "50 V 정격, 충분" in g, g
     assert guards(xml) == ""
+    c = lambda r, v, m, s: '<comp ref="%s"><value>%s</value><libsource part="%s"/><fields><field name="MPN">%s</field></fields></comp>' % (r, v, s, m)
+    got = names("<e>" + c("U1", "BG95-M1", "BG951AGLAA-N06", "BG95-M1") + c("U2", "STM32G030F6P6", "STM32G030F6P6TR", "STM32G030F6Px") + c("Q1", "AOD4185", "AOD4185", "QM6015D") + c("R1", "10k", "RC0603", "R") + "</e>")
+    assert "U1: 값 BG95-M1" in got and "U2" not in got and "Q1: 다른 부품의 심벌 QM6015D" in got and "R1" not in got, got
     print("pinlist selftest 통과")
 
 
@@ -115,7 +135,7 @@ def main(a):
         if not os.path.isfile(x):
             die("넷리스트 내보내기 실패: %s" % (r.stderr or r.stdout).strip()[-200:])
         x = Path(x).read_text(encoding="utf-8")
-        t, g = table(x), guards(x)
+        t, g = table(x), names(x) + guards(x)
     out = Path(a[2]) if a[1:] else p.parent / "review-pins.md"
     out.write_text(t + g, encoding="utf-8")
     print("%s: 부품 %d개" % (out, t.count("\n## ") + t.startswith("## ")) + g)
