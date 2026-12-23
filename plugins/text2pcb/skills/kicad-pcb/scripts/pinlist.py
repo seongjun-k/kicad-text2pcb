@@ -6,7 +6,7 @@
 import sys, os, re, subprocess, tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-import kpaths
+import kpaths, parts
 
 FIELDS = ("LCSC", "MPN", "Manufacturer", "Description")
 
@@ -41,6 +41,28 @@ def names(xml):
         elif sym and not fits(sym, mpn):
             out.append("- %s: 다른 부품의 심벌 %s 을 씀, 주문 품번 %s: 핀 번호를 모두 대조" % (c.get("ref"), sym, mpn))
     return "\n".join(["\n# 품번 확인 목록"] + out) + "\n" if out else ""
+
+
+# 주문 번호(LCSC)가 가리키는 품번이 회로도의 MPN 과 다른 부품. 뒤에 (ES), (UMW) 가 붙은 것은 다른 회사의 복제품이라 특성이 다름
+#       (CSD18543Q3A 는 게이트 전하 11nC, (ES) 는 77nC). 과거 보드 99장의 958조합 중 12개가 달랐음 (2026-12-23 측정)
+def orders(xml, look):
+    clean = lambda s: re.sub(r"[^A-Z0-9()]", "", re.sub(r"\((LF|SN|RANGE[^)]*)\)", "", s.upper()))
+    by = {}
+    for c in ET.fromstring(xml).iter("comp"):
+        f = {x.get("name"): (x.text or "").strip() for x in c.iter("field")}
+        if f.get("LCSC") and f.get("MPN"):
+            by.setdefault((f["LCSC"].upper(), f["MPN"]), []).append(c.get("ref"))
+    rows = look({k[0] for k in by}) if by else {}
+    if rows is None:
+        return "\n# 주문 번호 확인 목록\n- 조회 못 함: 부품 목록을 받지 못해 LCSC 번호와 품번을 비교하지 않음\n"
+    out = []
+    for (num, mpn), refs in sorted(by.items()):
+        r = rows.get(num)
+        a, b = clean(r["mfr"] if r else mpn), clean(mpn)
+        if a != b and (not a.startswith(b) or "(" in a[len(b):]):  # 뒤에 포장 표기만 더 붙은 것은 같은 부품
+            out.append("- %s: %s 는 %s(%s), 회로도의 MPN 은 %s: 그 번호 부품의 데이터시트로 값을 다시 계산하거나 번호를 바꿈"
+                       % (", ".join(refs), num, r["mfr"], r["maker"] or "제조사 표시 없음", mpn))
+    return "\n".join(["\n# 주문 번호 확인 목록"] + out) + "\n" if out else ""
 
 
 # TVS 뒤에 걸린 부품 목록: 켜지는 전압 = 정격 / 0.9, 제한 전압 = 정격 x 1.62 (5V 급은 1.84), Vishay SMBJ 표와 1% 안
@@ -109,6 +131,11 @@ def selftest():
     c = lambda r, v, m, s: '<comp ref="%s"><value>%s</value><libsource part="%s"/><fields><field name="MPN">%s</field></fields></comp>' % (r, v, s, m)
     got = names("<e>" + c("U1", "BG95-M1", "BG951AGLAA-N06", "BG95-M1") + c("U2", "STM32G030F6P6", "STM32G030F6P6TR", "STM32G030F6Px") + c("Q1", "AOD4185", "AOD4185", "QM6015D") + c("R1", "10k", "RC0603", "R") + "</e>")
     assert "U1: 값 BG95-M1" in got and "U2" not in got and "Q1: 다른 부품의 심벌 QM6015D" in got and "R1" not in got, got
+    c = lambda r, n, m: '<comp ref="%s"><fields><field name="LCSC">%s</field><field name="MPN">%s</field></fields></comp>' % (r, n, m)
+    got = orders("<e>" + c("Q1", "C1", "CSD18543Q3A") + c("Q2", "C1", "CSD18543Q3A") + c("D1", "C2", "SMBJ30A") + c("J1", "C3", "SM06B-GHS-TB") + c("R1", "C4", "RC0402JR-07220RL") + c("U1", "C9", "X") + "</e>",
+                 lambda ns: {"C%d" % i: {"mfr": m, "maker": ""} for i, m in ((1, "CSD18543Q3A(ES)"), (2, "SMBJ30A/TR13"), (3, "SM06B-GHS-TB(LF)(SN)"), (4, "CR-02JL6--220R"))})
+    assert "Q1, Q2: C1 는 CSD18543Q3A(ES)" in got and "R1: C4" in got and not re.search(r"\b(D1|J1|U1)\b", got), got
+    assert "조회 못 함" in orders("<e>" + c("Q1", "C1", "A") + "</e>", lambda ns: None) and orders("<e/>", None) == ""
     print("pinlist selftest 통과")
 
 
@@ -135,7 +162,7 @@ def main(a):
         if not os.path.isfile(x):
             die("넷리스트 내보내기 실패: %s" % (r.stderr or r.stdout).strip()[-200:])
         x = Path(x).read_text(encoding="utf-8")
-        t, g = table(x), names(x) + guards(x)
+        t, g = table(x), names(x) + orders(x, parts.lcsc_rows) + guards(x)
     out = Path(a[2]) if a[1:] else p.parent / "review-pins.md"
     out.write_text(t + g, encoding="utf-8")
     print("%s: 부품 %d개" % (out, t.count("\n## ") + t.startswith("## ")) + g)

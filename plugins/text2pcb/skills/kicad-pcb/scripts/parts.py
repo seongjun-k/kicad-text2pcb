@@ -192,6 +192,23 @@ def jlcparts(q):  # 모든 단어가 든 부품 JLC_HITS 개까지. 품번이 �
     return out
 
 
+def lcsc_rows(nums):  # 번호 여러 개를 목록 한 번 훑어 {"C51118": 항목} 으로. 목록을 못 받으면 None
+    with JLC_LOCK:
+        base = jlcparts_base()
+    if base is None:
+        return None
+    want, out = {}, {}
+    for l in base[0]:
+        num, _, rest = l.partition("\t")
+        if num in nums:
+            want.setdefault(rest.split("\t")[0], set()).add(num)
+    for shard, ns in want.items():
+        for l in (jlcparts_text(shard) or "").split("\n")[1:]:
+            if l and l[2:l.index('"', 2)] in ns:
+                out[l[2:l.index('"', 2)]] = jlcparts_row(json.loads(l), base[1])
+    return out
+
+
 def lcsc_info(num):  # "C51118" → 항목 또는 None
     return next((x for f in (jlcparts, jlcsearch) for x in f(num) or [] if x["lcsc"] == int(num[1:])), None)
 
@@ -542,7 +559,7 @@ if __name__ == "__main__":
             if len(qs) > 1:
                 print("== %s" % q)
             for c in cs:
-                print("C%s | %s | %s | %s | %s | %s" % (c["lcsc"], c["mfr"], c["class"], stock_text(c), price_text(c), c["description"][:110]))
+                print("C%s | %s | %s | %s | %s | %s" % (c["lcsc"], c["mfr"], c["class"], stock_text(c), price_text(c), (c.get("maker") or "제조사 표시 없음") + " | " + c["description"][:110]))
             print(JLC_NOTE % src if cs else src if src == NOT_ASKED else "검색 결과 없음 (조회 경로: %s). 품번 일부로 다시 검색하거나 웹 검색 필요" % src)
     elif cmd == "bomdata":
         if "-o" not in rest[1:] or rest.index("-o") + 1 >= len(rest):
