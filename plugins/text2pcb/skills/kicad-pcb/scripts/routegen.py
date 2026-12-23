@@ -1,11 +1,12 @@
 # 배치가 끝난 닫힌 보드에서 안 이어진 연결마다 45° 경로 후보를 만들어 plan.json(route.py 형식) 초안으로 저장
 # 사용: "$KPY" routegen.py <board.kicad_pcb> [--out plan.json] [--nets 정규식] [--skip 정규식] [--layer F.Cu] [--width 0.2]
-#                            [--widths widths.json] [--no-vias] [--no-fanout] [--no-maze] [--no-stitch]
+#                            [--widths widths.json] [--box x0,y0,x1,y1] [--no-vias] [--no-fanout] [--no-maze] [--no-stitch]
 #       python routegen.py --selftest                                       (후보 생성·충돌 판정·비아·폭·차동쌍 판별·팬아웃 자체 점검, pcbnew 불필요)
 #   --out     저장할 plan 경로 (기본: 보드 폴더의 plan.json)
 #   --nets    이 정규식(전체 일치)에 맞는 넷만. 주면 기본 제외(존 넷·차동쌍)를 적용하지 않음
 #             Git Bash 가 / 로 시작하는 값을 Windows 경로로 바꾼 것(E:/Git/D10)은 되돌리고 알림. 맞는 넷이 없으면 알림
 #   --skip    이 정규식(전체 일치)에 맞는 넷은 제외
+#   --box     양 끝이 모두 이 상자 [mm] 안에 있는 연결과 팬아웃만 (한 구역을 다시 그릴 때, 보드 전체보다 빠름)
 #   --layer   이 층에만 그림(비아 안 씀, 면 층이어도 허용). 없으면 두 끝에 공통인 구리 층을 F.Cu → B.Cu → 나머지 순으로 시도
 #   --width   모든 경로 폭 [mm]
 #   --widths  넷별 폭 JSON. {"VBAT":0.5,"/SDA|/SCL":0.2} 또는 그 표를 "widths" 키로 가진 plan.json (route.py 와 같은 이름·정규식 규칙)
@@ -58,7 +59,7 @@
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re, heapq, time, hashlib
 from gate import diff_pair_nets
-from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of, screw_gap, is_screw
+from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of, screw_gap, is_screw, in_box
 
 SPLITS = (0.5, 0.25, 0.75)   # 두 번 꺾임 경로에서 첫 직선이 차지하는 비율 후보
 DETOURS = (0.5, 1.0, 2.0)    # 직선 우회 때 옆으로 비키는 거리 [mm] (임의 값, 보드 밀도 보고 조정 필요)
@@ -1388,6 +1389,7 @@ def selftest():
     ng.put(0, [])
     ng.put(1, [])
     assert not any(e for m in ng.maps.values() for e in m.values())
+    assert unknown_opts(["r", "b.kicad_pcb", "--boxx", "1", "--nets", "--x", "--no-vias"]) == ["--boxx"]
     print("selftest 통과")
 
 
@@ -1424,8 +1426,19 @@ def placement_runs(path, fps):
         return 0
 
 
+VALUED = ("--out", "--nets", "--skip", "--layer", "--width", "--widths", "--box")  # 뒤에 값이 오는 옵션
+FLAGS = ("--no-vias", "--no-fanout", "--no-maze", "--no-stitch")
+
+
+def unknown_opts(argv):  # 모르는 옵션 목록 (무시하면 준 사람은 적용된 줄 앎. 옵션 값은 건너뜀)
+    return [a for i, a in enumerate(argv) if a.startswith("--") and a not in VALUED + FLAGS and argv[i - 1] not in VALUED]
+
+
 def run(argv):
     path = argv[1]
+    bad = unknown_opts(argv)
+    if bad:
+        die("모르는 옵션: %s (쓸 수 있는 것: %s)" % (", ".join(bad), " ".join(VALUED + FLAGS)))
     out = arg(argv, "--out") or os.path.join(os.path.dirname(os.path.abspath(path)), "plan.json")
     try:
         regs = {}
@@ -1437,6 +1450,9 @@ def run(argv):
                 regs[k] = re.compile(v)
         only, skip = regs.get("--nets"), regs.get("--skip")
         width = float(arg(argv, "--width")) if "--width" in argv else None
+        box = [float(v) for v in arg(argv, "--box").split(",")] if "--box" in argv else None
+        if box and len(box) != 4:
+            die("--box 는 x0,y0,x1,y1 [mm]")
     except (re.error, ValueError) as e:
         die("인자 오류: %s" % e)
     widths = {}
@@ -1592,6 +1608,8 @@ def run(argv):
                 conns.append((n, round(min(w, short(pair[0])), 4), info(pair[0]), info(pair[1])))
             else:
                 fans.append((n, w, cand))
+    conns = [c for c in conns if in_box(box, c[2][1], c[3][1])]
+    fans = [f for f in fans if in_box(box, *[c[1] for c in f[2]])]
 
     # 4-3. 장애물: 패드·트랙·비아(넷별), 트랙·비아 금지 룰 영역, 보드 외곽선, 구멍(관통 패드·비아)
     obst = []   # (넷, 좌, 위, 우, 아래 [mm], 항목)
