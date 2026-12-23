@@ -21,6 +21,7 @@
     "silk_body_gap_mm": "[mm] silk 가 글자를 놓을 때 부품 외곽(몸체+패드)에서 띄우는 간격",
     "silk_art_gap_mm": "[mm] 글자와 부품에 그려진 실크 선·표시 사이 최소 간격(check 와 silk 공통)",
     "silk_text_gap_mm": "[mm] silk 가 글자를 놓을 때 이미 놓인 다른 글자에서 띄우는 간격",
+    "silk_unnamed_ok": "핀 이름이나 기능 글자를 인쇄하지 않아도 되는 부품 참조 목록 (자리가 정말 없을 때만, 보고에 이유를 적음)",
     "diffpair_z_ohm": "[Ω] 차동쌍 목표 임피던스 (USB 90. 이더넷·LVDS 100 등은 design-rules.json 으로 덮어씀)",
     "diffpair_z_tol": "목표 임피던스 허용 비율 (0.10 = ±10%). 팬아웃을 뺀 길이의 80% 이상이 이 안이어야 통과",
     "diffpair_rules": "쌍 이름 정규식(대문자) → 그 쌍에만 쓰는 z_ohm, skew_mm. 없는 값은 아래 공통값. design-rules.json 에 적은 항목을 먼저 보고, 맞는 첫 항목을 씀. USB3/PCIe 는 TI SPRAAR7 쌍 안 5mil(0.127mm), HDMI/MIPI 는 CM5 데이터시트 0.15mm",
@@ -48,6 +49,7 @@
   "silk_body_gap_mm": 0.1,
   "silk_art_gap_mm": 0.15,
   "silk_text_gap_mm": 0.2,
+  "silk_unnamed_ok": [],
   "diffpair_rules": {
     "SS_?[RT]X|USB3|PCI_?E|P[ERT]{2}[PN]?\\d": {"z_ohm": 90, "skew_mm": 0.13},
     "HDMI|TMDS|MIPI|CSI|DSI": {"z_ohm": 100, "skew_mm": 0.15},

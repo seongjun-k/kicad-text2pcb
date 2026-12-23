@@ -148,6 +148,64 @@ IC_REF = re.compile(r"^(U|IC|X|Y|OSC)\d")  # 디커플링이 붙는 부품. 발�
 ESD_PART = re.compile(r"SRV05|USBLC|TPD\dE|ESD|PRTR|SP05|NUP|RCLAMP")  # 전원 핀에 커패시터가 필요 없는 보호 소자
 
 
+WIRED = re.compile(r"PinHeader|PinSocket|TerminalBlock|Phoenix|KF\d|JST|Molex_(?:Pico|Micro|KK)|MX1\.25|XH", re.I)  # 사람이 선을 골라 꽂는 커넥터
+NAME_PITCH = 1.9  # [mm] 핀마다 이름을 찍을 수 있는 최소 핀 간격 (글자 높이 1mm + 틈, 임의 값)
+NAME_FAR = 8.0  # [mm] 이름 글자가 핀이나 부품에서 떨어져도 되는 거리 (임의 값)
+NAME_NEAR = 2.0  # [mm] 참조 문자가 없는 글자를 LED, 버튼의 이름으로 보는 거리 (임의 값)
+NAME_MANY = 8  # LED, 버튼이 이보다 많으면 배열(키보드, 표시기)로 보고 이름을 요구하지 않음
+
+
+def words(text, ref, refs=()):  # 글자에서 자기 참조 문자를 뺀 낱말 목록. "역할 REF" 가 다른 부품의 것이면 빈 목록
+    ws = [w for w in re.split(r"[\s/|,]+", text) if w]
+    return [] if len(ws) > 1 and ws[-1] != ref and ws[-1] in refs else [w for w in ws if w != ref]
+
+
+def unnamed(pins, texts, ref, refs=()):  # 이름 글자가 옆에 없는 핀 목록. pins {번호: (x, y)}, texts [(글자, 상자)]. 글자 하나는 낱말 수만큼의 핀에만 이름이 됨
+    ps = list(pins.values())
+    pitch = min([math.dist(p, q) for i, p in enumerate(ps) for q in ps[i + 1:] if p != q] or [0])
+    if len(ps) > 2 and pitch < NAME_PITCH:
+        return []
+    left, out = [len(words(t, ref, refs)) for t, _ in texts], []
+    for n, (x, y) in pins.items():
+        near = []
+        for i, (_, r) in enumerate(texts):
+            gx, gy = max(r[0] - x, x - r[2], 0), max(r[1] - y, y - r[3], 0)
+            if left[i] and max(gx, gy) <= NAME_FAR and min(gx, gy) <= pitch / 2:
+                near.append((gx + gy, i))
+        if near:
+            left[min(near)[1]] -= 1
+        else:
+            out.append(n)
+    return out if len(out) > 1 or len(out) == len(pins) else []  # 하나 빠진 것은 배열로 알 수 있음
+
+
+def missing_names(b, fps):  # 이름이 인쇄되지 않은 커넥터 핀, LED, 버튼의 위반 목록. 보드 글자가 하나도 없으면(실크 단계 전) 빈 목록
+    if not silk_texts(b):
+        return []
+    xy = lambda v: (pcbnew.ToMM(v.x), pcbnew.ToMM(v.y))
+    texts, bad = [(t.GetText(), box(t.GetBoundingBox())) for t in silk_texts(b)], []
+    refs = {f.GetReference() for f in fps}
+    fps = [f for f in fps if f.GetReference() not in K["silk_unnamed_ok"]]
+    named = lambda f: any(words(t, f.GetReference(), refs) and (f.GetReference() in t.split() or hit(r, grow(outline(f), NAME_NEAR))) for t, r in texts)
+    for f in fps:
+        for it in f.GraphicalItems():
+            if it.GetClass() == "PCB_TEXT" and it.GetLayer() in SILK:
+                texts.append((it.GetText().replace("${REFERENCE}", ""), box(it.GetBoundingBox())))
+    for f in fps:
+        if re.match(r"(J|P|CN|TB)\d", f.GetReference()) and WIRED.search(str(f.GetFPID().GetLibItemName())):
+            pins = {p.GetNumber(): xy(p.GetPosition()) for p in f.Pads() if p.GetNumber() not in ("", "MP", "SH") and p.GetNetname() and not p.GetNetname().startswith("unconnected-")}
+            miss = unnamed(pins, texts, f.GetReference(), refs)
+            if miss:
+                bad.append(("실크 핀 이름 없음", "%s(%s): 핀 %s 옆에 이름 글자가 없음, 선을 꽂는 사람이 극성과 신호를 알 수 있어야 함(layout.py pins <보드> %s, 자리가 없으면 --back)"
+                            % (f.GetReference(), f.GetValue(), " ".join(miss[:12]), f.GetReference())))
+    led = [f for f in fps if re.match(r"(D|LED)\d", f.GetReference()) and "LED" in (str(f.GetFPID().GetLibItemName()) + f.GetValue()).upper() and len(list(f.Pads())) == 2]
+    sw = [f for f in fps if re.match(r"SW\d", f.GetReference())]
+    for f in (led if len(led) <= NAME_MANY else []) + (sw if len(sw) <= NAME_MANY else []):
+        if not named(f):
+            bad.append(("실크 이름 없음", "%s(%s): 무엇을 알리거나 누르는 부품인지 글자가 없음(layout.py silk <보드> --role %s=이름)" % (f.GetReference(), f.GetValue(), f.GetReference())))
+    return bad
+
+
 def entry_side(f):  # 커넥터 입구가 향한 변 이름, 모르거나 뒷면 부품이면 None (판단은 자동 배치와 같은 place.entry_dir)
     import place  # place 가 layout 을 부르므로 여기서 불러옴
     if f.IsFlipped():
@@ -334,6 +392,7 @@ def check(b):
         if ref.startswith("SW") and (ref, f.IsFlipped()) not in shown:
             where = "반대 면에만 있음" if (ref, not f.IsFlipped()) in shown else "참조 문자도 '역할 REF' 글자도 안 보임"
             bad.append(("실크 버튼 표시 없음", "%s(%s): %s, 누르는 면에서 무엇을 누르는 버튼인지 보여야 함(layout.py silk --role %s=%s, 자리가 없으면 주변 글자나 부품을 옮김)" % (ref, f.GetValue(), where, ref, f.GetValue())))
+    bad += missing_names(b, fps)
     pads = [(f.GetReference(), box(p.GetBoundingBox()), p.IsOnLayer(pcbnew.F_Cu), p.IsOnLayer(pcbnew.B_Cu)) for f in fps for p in f.Pads()]
     B = {f.GetReference(): body(f) for f in fps if not is_hole(f)}
     O = {f.GetReference(): outline(f) for f in fps if not is_hole(f)}
@@ -556,6 +615,12 @@ def pins(b, refs, size, back_side, given=None):
 
 # 5. 자체 점검 (pcbnew 없이)
 def selftest():
+    row = {"1": (0, 0), "2": (2.54, 0), "3": (5.08, 0)}
+    word = lambda t, x: (t, (x - 0.8, 2, x + 0.8, 3))
+    assert unnamed(row, [word("H", 0), word("L", 2.54), word("GND", 5.08)], "J5") == []
+    assert unnamed(row, [("CAN J5", (0, 2, 5, 3))], "J5") == ["2", "3"] and unnamed(row, [("H L GND", (0, 2, 5, 3))], "J5") == []  # 제목 한 낱말은 핀 하나 몫
+    assert unnamed(row, [("BOOT SW2 X J6", (0, 2, 5, 3))], "J5", {"J6"}) == ["1", "2", "3"] and words("PWR D3", "D3", {"D3"}) == ["PWR"]
+    assert unnamed({k: (x / 2, y) for k, (x, y) in row.items()}, [], "J5") == []  # 1.27mm 간격은 요구하지 않음
     import tempfile
     # 1) 닿기만 해도 겹침, 떨어지면 아님
     assert hit((0, 0, 1, 1), (1, 0, 2, 1)) and hit((0, 0, 1, 1), (1, 1, 2, 2)) and hit((0, 0, 2, 2), (1, 1, 3, 3))

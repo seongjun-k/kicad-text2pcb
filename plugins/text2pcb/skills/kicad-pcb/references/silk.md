@@ -6,6 +6,7 @@ Read when adding or tidying silk text/logos (including step 7 of a new board). N
 - Silk uses English/ASCII only. The default stroke font has no Korean. Do not use the symbols `−` `×` either; use ASCII `-` `x`.
   - Unify text to 0° (reference designators) and 90° (vertical phrases, read from the right).
   - On connectors write "role + reference number" (e.g. `BAT IN J1`, `LEG1 J4`). Avoid abbreviations easily confused with symbols (L1 etc.).
+  - Everything a person wires, presses or watches says what it is: a name beside each pin of terminal blocks, pin headers and JST connectors (from 1.9 mm pitch; polarity on every power input), a role on each LED and button (`PWR D3`, `RESET SW1`). Once the board has silk text, `layout.py check` fails on missing ones; either side counts for pins. If there is really no room, list the part in `"silk_unnamed_ok"` of `design-rules.json` and say so in the report.
   - Put the board name and revision on the top silk near an edge, e.g. `RP2040 MINI v1.0` (review.py warns when no revision is marked).
   - Do not place text where it is hidden under a body. Check with a 3D render.
   - Text height 1.0mm and line width 0.15mm or more, 0.15mm or more from pads (JLCPCB capability table). No 180°·270° text. Do not cover pin 1 or polarity marks.
