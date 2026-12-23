@@ -101,7 +101,7 @@ def body(fp):  # 부품 몸체: Fab 층 외곽, 없으면 패드 범위
     lay = pcbnew.B_Fab if fp.IsFlipped() else pcbnew.F_Fab
     rs = [box(g.GetBoundingBox()) for g in fp.GraphicalItems() if g.GetLayer() == lay and g.GetClass() == "PCB_SHAPE"]
     rs = rs or [box(p.GetBoundingBox()) for p in fp.Pads()]
-    return (min(r[0] for r in rs), min(r[1] for r in rs), max(r[2] for r in rs), max(r[3] for r in rs)) if rs else court(fp)
+    return (min(r[0] for r in rs), min(r[1] for r in rs), max(r[2] for r in rs), max(r[3] for r in rs)) if rs else box(fp.GetBoundingBox(False))
 
 
 def outline(fp):  # 몸체 + 패드 범위

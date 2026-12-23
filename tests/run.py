@@ -370,6 +370,57 @@ def t_entry():
         check("U5 몸체 밑" not in out, "앞면 글자를 뒷면 부품과 비교함: %s" % tail(out, err))
 
 
+FAN = r"""
+import os, sys, pcbnew
+V = pcbnew.VECTOR2I_MM
+b = pcbnew.BOARD(); b.SetCopperLayerCount(4)
+r = pcbnew.PCB_SHAPE(b, pcbnew.SHAPE_T_RECT); r.SetLayer(pcbnew.Edge_Cuts); r.SetStart(V(0, 0)); r.SetEnd(V(40, 40)); b.Add(r)
+g, a = pcbnew.NETINFO_ITEM(b, "GND"), pcbnew.NETINFO_ITEM(b, "/A"); b.Add(g); b.Add(a)
+def area(parent, layers, pts, net=None):
+    z = pcbnew.ZONE(parent); s = pcbnew.LSET(); [s.AddLayer(l) for l in layers]; z.SetLayerSet(s)
+    if net: z.SetNet(net)
+    else:
+        z.SetIsRuleArea(True); z.SetDoNotAllowTracks(True); z.SetDoNotAllowVias(True); z.SetDoNotAllowZoneFills(True); z.SetDoNotAllowPads(False); z.SetDoNotAllowFootprints(False)
+    o = z.Outline(); o.NewOutline(); [o.Append(V(*p)) for p in pts]; parent.Add(z)
+box = lambda x, y, X, Y: ((x, y), (X, y), (X, Y), (x, Y))
+for i in range(4):
+    f = pcbnew.FOOTPRINT(b); f.SetReference("C%d" % (i + 1)); b.Add(f)
+    for n, dx, net in (("1", 0, a), ("2", 1.6, g)):
+        p = pcbnew.PAD(f); p.SetNumber(n); p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetLayerSet(pcbnew.PAD.SMDMask()); p.SetShape(pcbnew.PAD_SHAPE_RECT); p.SetSize(V(0.8, 0.9)); p.SetNet(net); f.Add(p); p.SetPosition(V(8 + dx, 6 + 8 * i))
+u = pcbnew.FOOTPRINT(b); u.SetReference("U1"); b.Add(u)  # 안테나 모듈: 금지 영역이 풋프린트 안에 있음, C2 와 C3 사이를 막음
+area(u, [pcbnew.F_Cu, pcbnew.In1_Cu, pcbnew.In2_Cu, pcbnew.B_Cu], box(5, 17, 11, 19))
+for l in (pcbnew.F_Cu, pcbnew.In1_Cu): area(b, [l], box(0.5, 0.5, 39.5, 39.5), g)
+v = pcbnew.PCB_VIA(b); v.SetPosition(V(37, 37)); v.SetWidth(pcbnew.FromMM(0.6)); v.SetDrill(pcbnew.FromMM(0.3)); v.SetNet(g); b.Add(v)
+if len(sys.argv) > 2:
+    t = pcbnew.PCB_TRACK(b); t.SetStart(V(8, 14)); t.SetEnd(V(8, 22)); t.SetLayer(pcbnew.F_Cu); t.SetWidth(pcbnew.FromMM(0.2)); t.SetNet(a); b.Add(t)
+pcbnew.SaveBoard(sys.argv[1], b); b = pcbnew.LoadBoard(sys.argv[1])  # 메모리에서 만든 보드를 바로 채우면 pcbnew 가 죽음
+pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+pcbnew.SaveBoard(sys.argv[1], b)
+sys.stdout.flush(); os._exit(0)
+"""
+
+
+def t_fan():
+    # 6-9-2) 바깥층과 내층 GND 존을 모두 채운 4층 보드, GND 비아는 구석에 하나: 패드 4개가 저마다 비아를 받아야 함
+    #        풋프린트 안의 금지 영역(안테나)은 routegen 이 돌아가고, 가로지른 선은 route.py --check 와 boardcheck.py 가 잡음
+    d = tempfile.mkdtemp(dir=TMP)
+    gen, pcb, plan = Path(d) / "gen.py", Path(d) / "b.kicad_pcb", Path(d) / "plan.json"
+    gen.write_text(FAN, encoding="utf-8")
+    rc, out, err = kpy(gen, pcb)
+    check(pcb.is_file(), "시험 보드 생성 실패: %s" % tail(out, err))
+    rc, out, err = kpy(SCRIPTS / "routegen.py", pcb, "--nets", ".+", "--out", plan)
+    check(rc == 0 and "팬아웃 4개(GND 4)" in out, "GND 패드마다 비아가 있어야 함, 종료 코드 %d: %s" % (rc, tail(out, err)))
+    rc, out, err = kpy(SCRIPTS / "route.py", plan, "--board", pcb, "--check")
+    check(rc == 0 and "금지 영역" not in out, "금지 영역을 돌아가야 함, 종료 코드 %d: %s" % (rc, tail(out, err)))
+    plan.write_text(json.dumps({"routes": [{"net": "/A", "layer": "F.Cu", "width": 0.2, "pts": [[8, 14], [8, 22]]}]}), encoding="utf-8")
+    rc, out, err = kpy(SCRIPTS / "route.py", plan, "--board", pcb, "--check")
+    check(rc == 1 and "금지 영역" in out and "U1 풋프린트" in out, "금지 영역을 지난 선을 못 잡음, 종료 코드 %d: %s" % (rc, tail(out, err)))
+    for extra, want in ((), 0), (("선",), 1):
+        kpy(gen, pcb, *extra)
+        rc, out, err = kpy(SCRIPTS / "boardcheck.py", pcb)
+        check(rc == 0 and len(json.loads(out)["keepout"]["inside"]) == want, "boardcheck 금지 영역 %d건 기대: %s" % (want, tail(out, err)))
+
+
 REPL = r"""
 import os, sys, pcbnew
 V = pcbnew.VECTOR2I_MM
@@ -490,7 +541,7 @@ CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN,
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
          ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
          ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch),
-         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap), ("통합 layout.py 커넥터 방향", K, t_entry), ("통합 replicate.py", K, t_replicate)]
+         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap), ("통합 layout.py 커넥터 방향", K, t_entry), ("통합 routegen.py 팬아웃과 금지 영역", K, t_fan), ("통합 replicate.py", K, t_replicate)]
 
 
 # 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수

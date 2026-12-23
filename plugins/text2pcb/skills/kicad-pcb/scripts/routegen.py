@@ -59,7 +59,7 @@
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re, heapq, time, hashlib
 from gate import diff_pair_nets
-from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of, screw_gap, is_screw, in_box
+from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of, rule_areas, screw_gap, is_screw, in_box
 
 SPLITS = (0.5, 0.25, 0.75)   # 두 번 꺾임 경로에서 첫 직선이 차지하는 비율 후보
 DETOURS = (0.5, 1.0, 2.0)    # 직선 우회 때 옆으로 비키는 거리 [mm] (임의 값, 보드 밀도 보고 조정 필요)
@@ -1586,6 +1586,14 @@ def run(argv):
     fan_plane = lambda n, q: over(n, q, plane_layers(zlay[n]))
     if fan_on:
         conns = [c for c in conns if not (on_plane(c[0], c[2][1]) and on_plane(c[0], c[3][1]))]
+    # 내층 면이 있는 넷은 붓기를 비우고 덩어리를 다시 나눔(파일에는 저장 안 함): 채워 두면 바깥층 붓기로 먼 비아 하나에 이어진 패드가 모두 면에 닿은 것으로 보여
+    #      팬아웃이 빠지고, 접지가 20mm 넘게 돌거나 나중에 신호가 붓기를 자르면 끊김 (통과 보드 71장 중 19장에 8mm 넘는 패드, 2026-12-24 측정)
+    if fan_on:
+        for z in b.Zones():
+            if not z.GetIsRuleArea() and any(l.startswith("In") for l in zlay.get(z.GetNetname(), ())):
+                z.UnFill()
+        b.BuildConnectivity()
+        conn = b.GetConnectivity()
     fans, body = [], {}
     for p in b.GetPads():
         body.setdefault(p.GetParentFootprint().GetReference(), []).append(xy(p.GetPosition()))
@@ -1627,6 +1635,8 @@ def run(argv):
     # 4-3. 장애물: 패드·트랙·비아(넷별), 트랙·비아 금지 룰 영역, 보드 외곽선, 구멍(관통 패드·비아)
     obst = []   # (넷, 좌, 위, 우, 아래 [mm], 항목)
     h2h, dru = to(ds.m_HoleToHoleMin), os.path.splitext(path)[0] + ".kicad_dru"
+    if os.path.exists(dru) and re.search(r"\(constraint\s+clearance\b", open(dru, encoding="utf-8").read()):
+        print("주의: .kicad_dru 의 간격(clearance) 규칙은 배선이 보지 않음. 그 넷들의 넷 클래스 간격에도 같은 값을 넣고 다시 돌릴 것 (넣지 않으면 DRC 에서 간격 오류가 남)")
     pad_gap = max(0, pad_hole_gap(open(dru, encoding="utf-8").read()) - h2h) if os.path.exists(dru) else 0
     hole_clr = to(ds.m_HoleClearance)  # 다른 넷 구멍(NPTH 포함)과 구리 사이 [mm]
     screw = screw_gap(path)  # 장착 구멍 H* 는 나사 머리만큼 더 띄움. 상자와 구멍 반지름을 그만큼 키워 둠 (GND 도 같이 비켜 가지만 규칙에는 어긋나지 않음)
@@ -1640,8 +1650,9 @@ def run(argv):
             holes.append(xy(e.GetPosition()) + (to(max(e.GetDrillSize().x, e.GetDrillSize().y)) / 2 + pad_gap,))
         elif e.Type() == pcbnew.PCB_VIA_T:
             holes.append(xy(e.GetPosition()) + (to(e.Cast().GetDrillValue()) / 2,))
-    keepouts = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
-    via_keep = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowVias()]
+    areas = rule_areas(b, pcbnew)
+    keepouts = [(z, own) for z, own, _ in areas if z.GetDoNotAllowTracks()]
+    via_keep = [(z, own) for z, own, _ in areas if z.GetDoNotAllowVias()]
     hole_at = {id(e[5]): hole_of(e[5], pcbnew) for e in obst}
     for k, g in grow.items():
         hole_at[k] = hole_at[k][:2] + (hole_at[k][2] + g,)
@@ -1674,8 +1685,8 @@ def run(argv):
             return True
         lid = b.GetLayerID(lay)
         seg = pcbnew.SHAPE_SEGMENT(mm(*p), mm(*q), nm(w))
-        for z in keepouts:
-            if z.IsOnLayer(lid) and z.Outline().Collide(pcbnew.SEG(mm(*p), mm(*q)), nm(w / 2)):
+        for z, own in keepouts:
+            if net not in own and z.IsOnLayer(lid) and z.Outline().Collide(pcbnew.SEG(mm(*p), mm(*q)), nm(w / 2)):
                 return True
         for n2, l, t, r, bt, e in near_obst(net, x0, y0, x1, y1, w / 2):
             if n2 == net:
@@ -1704,7 +1715,7 @@ def run(argv):
             return True
         if any(pt_seg(v, e1, e2) < d / 2 + edge_clr for e1, e2 in near_edges(v[0], v[1], v[0], v[1], d / 2 + edge_clr)):
             return True
-        if any(z.Outline().Collide(mm(*v), nm(d / 2)) for z in via_keep):
+        if any(z.Outline().Collide(mm(*v), nm(d / 2)) for z, own in via_keep if net not in own):
             return True
         if any(math.dist(v, (x, y)) < drill / 2 + r + h2h for x, y, r in holes):
             return True
@@ -1756,14 +1767,16 @@ def run(argv):
                         if (pt_seg((x, y), sg[0], sg[1]) < sg[2] / 2 + R) if sg else \
                                 shp.Collide(pcbnew.SHAPE_CIRCLE(mm(x, y), nm(w / 2)), nm(R - w / 2)):
                             cells[i * ROW + j] = with_net(cells.get(i * ROW + j), n2)
-            for z in keepouts:
+            for z, own in keepouts:
                 if z.IsOnLayer(lid):
                     bb = z.GetBoundingBox()
                     R = w / 2 + MAZE_SLACK
                     for i in cell_range(to(bb.GetLeft()) - R, to(bb.GetRight()) + R):
                         for j in cell_range(to(bb.GetTop()) - R, to(bb.GetBottom()) + R):
                             if z.Outline().Collide(mm(i * pitch, j * pitch), nm(R)):
-                                cells[i * ROW + j] = with_net(cells.get(i * ROW + j), "\0keepout")
+                                # 자기 패드가 걸친 영역은 칸마다 가장 가까운 패드의 넷만 지나감
+                                near = min(((math.dist(q, (i * pitch * 1e6, j * pitch * 1e6)), n2) for n2, qs in own.items() for q in qs), default=(0, "\0keepout"))[1]
+                                cells[i * ROW + j] = with_net(cells.get(i * ROW + j), near)
             occ[k] = {"base": cells, "cells": None, "done": 0, "src": None}
         return occ[k]
 

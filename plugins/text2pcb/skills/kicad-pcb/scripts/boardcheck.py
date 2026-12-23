@@ -14,6 +14,7 @@
 #            기준면(4층 이상): 외층 선 바로 안쪽 층에 존 구리가 없는 가장 긴 연속 구간 ref_gap [mm] 과, GND 가 아닌 존 위를 지난 길이 ref_other
 #   pad_numbers  풋프린트별 패드 번호 목록 (번호 없는 패드 제외, 핀-패드 번호 검사용)
 #   back     뒷면에 놓인 부품 참조 목록 (gate.py 겹침 검사에서 앞뒷면 쌍을 빼는 데 씀)
+#   keepout  금지 영역(풋프린트 안의 것 포함) 수와 그 안에 놓인 선, 비아. 붓기를 허용한 보드 영역은 전력 존 보호용(packs/power-stage.md)이라 뺌
 #   gnd_plane  존이 GND 하나뿐인 내층(기준면) 목록과, 그 층에 놓인 다른 넷 트랙의 넷별 길이 [mm]
 # 종료 코드: 0 실행함(위반 여부는 JSON 으로 판단) / 2 실행 못 함
 import sys, os, re, math, json, heapq, collections
@@ -25,6 +26,7 @@ except ImportError:  # --selftest 는 pcbnew 없이 돎
 import layout, impedance
 from gate import diff_pair_nets
 from place import is_gnd
+from route import rule_areas
 
 SNAP = 0.01  # [mm] 이 안에서 만나는 끝점은 같은 점으로 봄
 
@@ -320,7 +322,18 @@ def run(path):
         if t.GetLayer() in planes and not is_gnd(t.GetNetname()):
             cut[(b.GetLayerName(t.GetLayer()), t.GetNetname())] += mm(t.GetLength())
     gnd_plane = dict(layers=[b.GetLayerName(l) for l in planes], cross=["%s %s %.1fmm" % (*k, v) for k, v in sorted(cut.items())])
-    return dict(gnd_plane=gnd_plane, outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
+    # 금지 영역 안의 선과 비아
+    areas = [a for a in rule_areas(b, pcbnew) if a[2].endswith("풋프린트") or a[0].GetDoNotAllowZoneFills()]
+    inside = []
+    for z, own, name in areas:
+        for t in b.GetTracks():
+            via = t.Type() == pcbnew.PCB_VIA_T
+            if t.GetNetname() in own or not (z.GetDoNotAllowVias() if via else z.GetDoNotAllowTracks() and z.IsOnLayer(t.GetLayer())):
+                continue
+            if z.Outline().Collide(t.GetPosition() if via else pcbnew.SEG(t.GetStart(), t.GetEnd()), t.GetWidth(pcbnew.F_Cu) // 2 if via else t.GetWidth() // 2):
+                p = t.GetPosition()
+                inside.append("%s 안: %s %s @(%.2f,%.2f)" % (name, "비아" if via else "선", t.GetNetname(), mm(p.x), mm(p.y)))
+    return dict(gnd_plane=gnd_plane, keepout=dict(areas=len(areas), inside=sorted(inside)), outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
                 pad_numbers=pads_by_ref, back=sorted(f.GetReference() for f in b.GetFootprints() if f.IsFlipped()))
 
 

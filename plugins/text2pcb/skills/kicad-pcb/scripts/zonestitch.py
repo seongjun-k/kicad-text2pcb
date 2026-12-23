@@ -8,7 +8,7 @@
 #   못 이은 섬은 패드 목록을 출력: 채움 조각에 안 닿은 패드는 팬아웃 비아나 선으로 직접 이음
 # 종료 코드: 0 섬 없음 또는 모두 이음 / 1 못 이은 섬 있음 / 2 실행 못 함
 import sys, os, json, math, re
-from route import die, pt_seg, hole_of, CLR_FALLBACK
+from route import die, pt_seg, hole_of, rule_areas, CLR_FALLBACK
 from routegen import arg, unmsys
 
 GRID = 0.2           # 비아 후보 격자 간격 [mm] (임의 값, 좁은 섬에서 못 찾으면 줄임)
@@ -91,7 +91,7 @@ def run(argv):
     cu = list(b.GetEnabledLayers().CuStack())
     h2h, hole_clr = to(ds.m_HoleToHoleMin), to(ds.m_HoleClearance)
     vlist = list(ds.m_ViasDimensionsList)
-    via_keep = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowVias()]
+    via_keep = [z for z, _, _ in rule_areas(b, pcbnew) if z.GetDoNotAllowVias()]
 
     def clr_of(n):  # 넷 간격 [mm] (route.py 와 같은 계산)
         c = max(to(ds.m_MinClearance), to(ns.GetEffectiveNetClass(n).GetClearance()))

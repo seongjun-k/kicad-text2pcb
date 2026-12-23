@@ -127,6 +127,21 @@ def board_outline(b, pcbnew):
     return outlines, edges
 
 
+def rule_areas(b, pcbnew):
+    # 금지 영역 [(존, {영역에 걸친 자기 패드의 넷: [패드 중심(nm)]}, 이름)]. 풋프린트 안의 것(안테나, 카드 접점)은 b.Zones() 에 없어 따로 모음
+    #      자기 패드가 영역에 걸친 부품(SHT4x, U.FL)은 그 넷이 나가야 하므로 예외. KiCad 10.0.1 DRC 는 금지 영역 안의 선과 비아를 잡지 않음 (2026-12-24 확인)
+    out = [(z, {}, z.GetZoneName() or "이름 없음") for z in b.Zones() if z.GetIsRuleArea()]
+    for f in b.GetFootprints():
+        for z in f.Zones():
+            if z.GetIsRuleArea():
+                own = {}
+                for p in f.Pads():
+                    if any(p.IsOnLayer(l) and z.Outline().Collide(p.GetEffectivePolygon(l, pcbnew.ERROR_INSIDE), 0) for l in z.GetLayerSet().CuStack()):
+                        own.setdefault(p.GetNetname(), []).append((p.GetPosition().x, p.GetPosition().y))
+                out.append((z, own, "%s 풋프린트" % f.GetReference()))
+    return out
+
+
 def screw_gap(pcb):
     # 1-8-1. 보드 옆 .kicad_dru 의 "Screw head" 규칙(new-board.md 1단계)이 장착 구멍 H* 둘레에 요구하는 구리 간격 [mm]. 없으면 0
     dru = os.path.splitext(pcb)[0] + ".kicad_dru"
@@ -360,20 +375,22 @@ def run_board(plan, path, check_only, replace):
     # 4-4-1. 보드 외곽 밖, 외곽선과 간격, 트랙/비아 금지 룰 영역 (routegen 과 같은 기준)
     outlines, edges = board_outline(b, pcbnew)
     edge_clr = pcbnew.ToMM(ds.m_CopperEdgeClearance)
-    keep = [z for z in b.Zones() if z.GetIsRuleArea()]
+    keep = rule_areas(b, pcbnew)
     for it, lids, shp in segs:
         p, q = it[3], it[4] or it[3]
         if outlines and not all(any(inside(x, o) for o in outlines) for x in (p, q)):
             bad.append("외곽 밖 %s" % desc(it))
         elif not edge_ok(p, q, it[5], edges, edge_clr):
             bad.append("외곽 간격 %s < %.2fmm" % (desc(it), edge_clr))
-        for z in keep:
+        for z, own, name in keep:
+            if it[1] in own:
+                continue
             if it[0] == "via":
                 hit = z.GetDoNotAllowVias() and z.Outline().Collide(mm(*p), nm(it[5] / 2))
             else:
                 hit = z.GetDoNotAllowTracks() and z.IsOnLayer(lids[0]) and z.Outline().Collide(pcbnew.SEG(mm(*p), mm(*q)), nm(it[5] / 2))
             if hit:
-                bad.append("금지 영역 %s (%s)" % (desc(it), z.GetZoneName() or "이름 없음"))
+                bad.append("금지 영역 %s (%s)" % (desc(it), name))
                 break
     # 4-5. 보고. 배선 중에 부품을 옮기고 배치 검사를 잊으면 끝에 가서야 드러나므로 여기서 알림 (판정에는 넣지 않음)
     import layout
