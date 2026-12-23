@@ -206,6 +206,20 @@ def missing_names(b, fps):  # 이름이 인쇄되지 않은 커넥터 핀, LED, 
     return bad
 
 
+def m2_backwards(pads, holes):  # M.2 소켓(핀 1~75)의 카드가 나가는 쪽 반대편에 있는 고정 구멍 목록. 카드는 홀수 핀 줄에서 짝수 핀 줄 방향으로 나감. pads {번호: (x, y)}, holes [(참조, (x, y))]
+    odd, even = ([p for n, p in pads.items() if n.isdigit() and int(n) <= 75 and int(n) % 2 == k] for k in (1, 0))
+    if not {"1", "2", "74", "75"} <= set(pads):
+        return []
+    c = lambda ps: (sum(p[0] for p in ps) / len(ps), sum(p[1] for p in ps) / len(ps))
+    (ox, oy), (ex, ey) = c(odd), c(even)
+    d = math.dist((ox, oy), (ex, ey))
+    if not 5 < d < 10:  # 두 줄 간격은 약 7.5mm. 한 줄이거나 다른 75핀 부품이면 판단하지 않음
+        return []
+    ux, uy, mx, my = (ex - ox) / d, (ey - oy) / d, (ox + ex) / 2, (oy + ey) / 2
+    on = [(r, (x - mx) * ux + (y - my) * uy) for r, (x, y) in holes if abs((x - mx) * uy - (y - my) * ux) < 2]  # 소켓 가운데 선 위의 구멍
+    return [r for r, t in on if t < -25] if not any(t > 25 for _, t in on) else []  # 가장 짧은 카드가 30mm
+
+
 def entry_side(f):  # 커넥터 입구가 향한 변 이름, 모르거나 뒷면 부품이면 None (판단은 자동 배치와 같은 place.entry_dir)
     import place  # place 가 layout 을 부르므로 여기서 불러옴
     if f.IsFlipped():
@@ -393,6 +407,11 @@ def check(b):
             where = "반대 면에만 있음" if (ref, not f.IsFlipped()) in shown else "참조 문자도 '역할 REF' 글자도 안 보임"
             bad.append(("실크 버튼 표시 없음", "%s(%s): %s, 누르는 면에서 무엇을 누르는 버튼인지 보여야 함(layout.py silk --role %s=%s, 자리가 없으면 주변 글자나 부품을 옮김)" % (ref, f.GetValue(), where, ref, f.GetValue())))
     bad += missing_names(b, fps)
+    holes = [(f.GetReference(), (mm(f.GetPosition().x), mm(f.GetPosition().y))) for f in fps if is_hole(f)]
+    for f in fps:
+        back = m2_backwards({p.GetNumber(): (mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in f.Pads()}, holes)
+        if back:
+            bad.append(("M.2 소켓 방향", "%s: 카드가 고정 구멍 %s 의 반대쪽으로 나감, 소켓을 180° 돌려야 카드를 끼울 수 있음" % (f.GetReference(), " ".join(back))))
     pads = [(f.GetReference(), box(p.GetBoundingBox()), p.IsOnLayer(pcbnew.F_Cu), p.IsOnLayer(pcbnew.B_Cu)) for f in fps for p in f.Pads()]
     B = {f.GetReference(): body(f) for f in fps if not is_hole(f)}
     O = {f.GetReference(): outline(f) for f in fps if not is_hole(f)}
@@ -615,6 +634,9 @@ def pins(b, refs, size, back_side, given=None):
 
 # 5. 자체 점검 (pcbnew 없이)
 def selftest():
+    m2 = {str(n): (n * 0.25, 3.8 if n % 2 == 0 else -3.8) for n in range(1, 76)}
+    assert m2_backwards(m2, [("H1", (9.5, -78))]) == ["H1"] and m2_backwards(m2, [("H1", (9.5, 78))]) == []
+    assert m2_backwards(m2, [("H1", (40, -78)), ("H2", (9.5, -4))]) == [] and m2_backwards({"1": (0, 0), "2": (0, 5)}, [("H1", (0, -78))]) == []
     row = {"1": (0, 0), "2": (2.54, 0), "3": (5.08, 0)}
     word = lambda t, x: (t, (x - 0.8, 2, x + 0.8, 3))
     assert unnamed(row, [word("H", 0), word("L", 2.54), word("GND", 5.08)], "J5") == []
