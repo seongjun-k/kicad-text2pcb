@@ -68,6 +68,9 @@ def main(argv):
     box = pcbnew.BOX2I(pcbnew.VECTOR2I(pcbnew.FromMM(min(x0, x1)), pcbnew.FromMM(min(y0, y1))),
                        pcbnew.VECTOR2L(pcbnew.FromMM(abs(x1 - x0)), pcbnew.FromMM(abs(y1 - y0))))
     want = lambda n: pat is None or re.fullmatch(pat, n)
+    names = [str(n) for n in b.GetNetsByName()]
+    if pat and not any(want(n) for n in names):
+        die("--net %s 와 이름 전체가 맞는 넷이 없음%s" % (pat, "".join(", 비슷한 넷 " + n for n in sorted(n for n in names if re.search(pat, n))[:5])))
 
     # 2) 상자 모드: 패드, 트랙, 비아를 상자와 겹치는 것만 모음 (외곽 사각형 기준)
     out = []

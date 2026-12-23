@@ -145,7 +145,13 @@ def jlcparts_text(name):  # 목록 파일 하나를 받아 풀어 주는 함수.
         except OSError as e:
             if old():  # 다른 실행이 먼저 저장해 바꾸지 못한 것이면 그 파일을 씀
                 print("jlcparts 목록을 새로 받지 못함: %s" % e, file=sys.stderr)
-    return gzip.decompress(f.read_bytes()).decode("utf-8") if f.is_file() else None
+    for i in range(20):  # Windows 는 다른 실행이 파일을 바꾸는 순간 읽기를 거절함
+        try:
+            return gzip.decompress(f.read_bytes()).decode("utf-8") if f.is_file() else None
+        except PermissionError:
+            if i == 19:
+                raise
+            time.sleep(0.05)
 
 
 @functools.lru_cache(None)
