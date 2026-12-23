@@ -289,6 +289,14 @@ def check_pinpad(pro, g, why):
         return res(name, SKIP, reason=str(e))
     comps = [(c["ref"], sorted({p for u in c["units"] for p in u["pins"]}), c.get("exclude_from_board", False)) for c in cs]
     checked, bad, items = pinpad_mismatch(comps, g["pad_numbers"])
+    if bad:  # 심볼에서 연결 없음(no_connect) 형식인 핀은 실물에 패드가 없어도 됨 (이더넷 잭의 빈 핀 등). 형식은 부품마다 따로 물어야 해서 어긋난 부품만 봄
+        nc = {}
+        for ref in {i.split()[0] for i in items}:
+            try:
+                nc[ref] = {p["number"] for p in kce(pro, "sch", "pins", ref) if p.get("type") == "no_connect"}
+            except RuntimeError:
+                pass
+        checked, bad, items = pinpad_mismatch([(r, [p for p in ps if p not in nc.get(r, ())], x) for r, ps, x in comps], g["pad_numbers"])
     return judge(name, len(comps), checked, bad, "", items)
 
 

@@ -145,6 +145,9 @@ def silk_texts(b):
 IC_REF = re.compile(r"^(U|IC|X|Y|OSC)\d")  # 디커플링이 붙는 부품. 발진기(X, Y)는 전원 핀이 있고, 수정은 전원 핀이 없어 판정에 영향 없음
 
 
+ESD_PART = re.compile(r"SRV05|USBLC|TPD\dE|ESD|PRTR|SP05|NUP|RCLAMP")  # 전원 핀에 커패시터가 필요 없는 보호 소자
+
+
 def check(b):
     bad = []
     e = box(b.GetBoardEdgesBoundingBox())
@@ -202,6 +205,18 @@ def check(b):
                 bga = " (BGA 는 뒷면에서 전원 볼 바로 아래에 둠, 한도를 늘리지 말 것: packs/bga.md)" if "BGA" in p.GetParentFootprint().GetFPIDAsString().upper() else ""
                 con = min(((dist(o, x, y), r) for r, o, nets in conns if pw[0].GetNetname() in nets), default=None)  # 센터탭 커패시터를 IC 것으로 오해해 위반을 넘기는 것을 막음
                 bad.append(("배치 디커플링", "%s(%s): %s 전원 핀(%s)에서 %.1fmm%s, %.1fmm 안이어야 전원 잡음을 막음%s" % (f.GetReference(), f.GetValue(), p.GetParentFootprint().GetReference(), p.GetNumber(), d, ", 커넥터 %s 몸체에서 %.1fmm" % con[::-1] if con else "", K["decap_max_mm"], bga)))
+    # 위 검사는 커패시터마다 가까운 IC 가 있는지만 봄. 같은 전원을 쓰는 IC 가 여럿이면 한 IC 에 커패시터가 몰리고 다른 IC 는 비어도 통과하므로 IC 쪽에서도 봄
+    # (ESC 4벌 보드에서 MCU 3개의 가장 가까운 커패시터가 26~41mm 떨어져 있었음, 2026-12-23 확인)
+    caps = [(p.GetNetname(), mm(p.GetPosition().x), mm(p.GetPosition().y), f.GetReference()) for f in fps if f.GetReference().startswith("C") and len(f.Pads()) == 2
+            and (farad(f.GetValue()) or 0) >= 1e-8 and any("GND" in p.GetNetname().upper() for p in f.Pads()) for p in f.Pads()]
+    for f in fps:
+        if not re.match(r"^(U|IC)\d", f.GetReference()) or ESD_PART.search(f.GetValue().upper()) or len({p.GetNumber() for p in f.Pads()}) <= 6:
+            continue
+        ds = [(dist(box(p.GetBoundingBox()), x, y), p.GetNetname(), r) for p in f.Pads() if power.match(p.GetNetname().lstrip("/").upper()) for n, x, y, r in caps if n == p.GetNetname()]
+        if ds and min(ds)[0] > K["ic_cap_max_mm"]:
+            d, n, r = min(ds)
+            bad.append(("배치 디커플링", "%s(%s): 전원 %s 의 가장 가까운 커패시터가 %s, %.1fmm. 이 IC 몫의 커패시터를 전원 핀 옆 %.1fmm 안에 둬야 함(다른 IC 옆에 몰려 있는지 확인)"
+                        % (f.GetReference(), f.GetValue(), n, r, d, K["decap_max_mm"])))
     # 3상 게이트 드라이버: IC 하나가 전력 MOSFET 6개 이상의 게이트를 몰면(게이트 저항 하나 건너 포함) MOSFET 줄의 가운데에 있어야 함
     # (통과한 보드 2개는 정가운데, 줄 밖 10mm 에 둔 보드는 게이트선이 서로 엇갈려 9개를 못 이음. 2026-12-22 확인)
     gates = {}  # 넷 → 그 넷이 여는 MOSFET

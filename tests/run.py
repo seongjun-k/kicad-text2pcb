@@ -302,6 +302,7 @@ part("R1", "10", ("Lib", "R"), 40, 5, [("G0", 0), ("GA", 1.6)])  # 게이트 저
 part("U2", "DRV", ("Lib", "QFN"), float(sys.argv[2]) - 7, 12, [("GA", 0)] + [("G%d" % i, i) for i in range(1, 6)])
 part("J2", "LCD", ("Lib", "FPC"), 10, 50, [("VDDA", 0), ("GND", 10)])
 for i in (2, 3): part("C%d" % i, "100nF", ("Lib", "C"), 22, 46 + 2 * i, [("VDDA", 0), ("GND", 1.6)])
+part("U3", "MCU", ("Lib", "QFN"), 22, 36, [("VDDA", 0), ("GND", 1)] + [("G0", 1 + i) for i in range(1, 6)])
 pcbnew.SaveBoard(sys.argv[1], b)
 sys.stdout.flush(); os._exit(0)
 """
@@ -319,8 +320,56 @@ def t_tap():
         rc, out, err = kpy(SCRIPTS / "layout.py", "check", pcb)
         check(rc in (0, 1) and ("C1(100nF)" in out) == want, "C1 x=%d: 위반 %s 기대: %s" % (x, want, tail(out, err)))
         check(("U2(DRV)" in out) == want and ("커넥터 J1 몸체에서" in out) == want, "U2 x=%d: 위반 %s 기대: %s" % (x - 7, want, tail(out, err)))
+        check(("U3(MCU)" in out) == want, "U3 (C1 x=%d, 가까운 커패시터): 위반 %s 기대: %s" % (x, want, tail(out, err)))
         # 다른 커넥터 옆은 하나까지만 커넥터 몫, 둘째는 위반
         check(sum("C%d(100nF)" % i in out for i in (2, 3)) == 1, "J2 옆 커패시터 2개 중 1개만 위반 기대: %s" % tail(out, err))
+
+
+REPL = r"""
+import os, sys, pcbnew
+V = pcbnew.VECTOR2I_MM
+b = pcbnew.BOARD()
+nets = {n: pcbnew.NETINFO_ITEM(b, n) for n in ("+5V", "GND", "A1", "A2", "OUT1", "OUT2")}
+for n in nets.values(): b.Add(n)
+r = pcbnew.PCB_SHAPE(b, pcbnew.SHAPE_T_RECT); r.SetLayer(pcbnew.Edge_Cuts); r.SetStart(V(0, 0)); r.SetEnd(V(60, 60)); b.Add(r)
+def part(ref, value, lib, x, y, pads):
+    f = pcbnew.FOOTPRINT(b); f.SetReference(ref); f.SetValue(value); f.SetFPID(pcbnew.LIB_ID("Lib", lib)); f.SetPosition(V(x, y)); b.Add(f)
+    for i, (net, dx) in enumerate(pads):
+        p = pcbnew.PAD(f); p.SetNumber(str(i + 1)); p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetLayerSet(pcbnew.PAD.SMDMask()); p.SetSize(V(0.6, 0.6))
+        f.Add(p); p.SetPosition(V(x + dx, y)); p.SetNet(nets[net])
+for k, x, y in (("1", 10, 10), ("2", 40, 40)):
+    part("U" + k, "DRV", "SOT", x, y, [("+5V", 0), ("GND", 1), ("A" + k, 2)])
+    part("R" + k, "10k", "R", x + 6 if k == "1" else 50, y if k == "1" else 5, [("A" + k, 0), ("OUT" + k, 1.6)])
+part("J1", "OUT", "J", 30, 55, [("OUT1", 0), ("OUT2", 2), ("+5V", 4), ("GND", 6)])
+t = pcbnew.PCB_TRACK(b); t.SetStart(V(12, 10)); t.SetEnd(V(16, 10)); t.SetWidth(pcbnew.FromMM(0.2)); t.SetLayer(pcbnew.F_Cu); t.SetNet(nets["A1"]); b.Add(t)
+v = pcbnew.PCB_VIA(b); v.SetPosition(V(11, 11)); v.SetWidth(pcbnew.FromMM(0.6)); v.SetDrill(pcbnew.FromMM(0.3)); v.SetNet(nets["GND"]); b.Add(v)
+pcbnew.SaveBoard(sys.argv[1], b)
+sys.stdout.flush(); os._exit(0)
+"""
+REPL_READ = r"""
+import os, sys, pcbnew
+b = pcbnew.LoadBoard(sys.argv[1]); mm = pcbnew.ToMM; r = lambda v: "%g,%g" % (round(mm(v.x), 3), round(mm(v.y), 3))
+f = b.FindFootprintByReference("R2"); print("R2", r(f.GetPosition()), f.GetOrientationDegrees())
+print("\n".join(sorted("%s %s %s" % (t.GetNetname(), r(t.GetStart()), r(t.GetEnd())) for t in b.GetTracks())))
+sys.stdout.flush(); os._exit(0)
+"""
+
+
+def t_replicate():
+    # U1/R1 과 그 선, GND 비아를 90도 돌린 U2 자리로 복제. 두 번 실행해도 선이 늘지 않아야 함
+    d = Path(tempfile.mkdtemp(dir=TMP))
+    pcb = d / "b.kicad_pcb"
+    (d / "gen.py").write_text(REPL, encoding="utf-8"); (d / "read.py").write_text(REPL_READ, encoding="utf-8")
+    kpy(d / "gen.py", pcb)
+    for _ in range(2):
+        rc, out, err = kpy(SCRIPTS / "replicate.py", pcb, "--src", "U1,R1", "--anchor", "U1", "--to", "U2=40,40,90")
+        check(rc == 0, "종료 코드 %d: %s" % (rc, tail(out, err)))
+        rc, out, err = kpy(d / "read.py", pcb)
+        got = out.split("\n")
+        want = ["R2 40,34 90.0", "A1 12,10 16,10", "A2 40,38 40,34", "GND 11,11 11,11", "GND 41,39 41,39"]
+        check([l.strip() for l in got if l.strip()] == want, "복제 결과 %s, 기대 %s" % (got, want))
+    rc, out, err = kpy(SCRIPTS / "replicate.py", pcb, "--src", "U1,R1", "--anchor", "U1", "--to", "J1")
+    check(rc == 2, "회로가 다른 부품으로 복제: 종료 코드 %d, 2 기대: %s" % (rc, tail(out, err)))
 
 
 # 7. order.py 결과 폴더는 한 번만 만들어 bom_xlsx 항목이 씀. 만들지 못하면 order 항목이 실패로 잡히므로 bom_xlsx 는 건너뜀
@@ -396,7 +445,7 @@ CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN,
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
          ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
          ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch),
-         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap)]
+         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap), ("통합 replicate.py", K, t_replicate)]
 
 
 # 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수

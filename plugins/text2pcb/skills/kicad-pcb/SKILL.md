@@ -41,6 +41,7 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | Many tracks/vias | `scripts/route.py plan.json` (45° check) |
 | Copper check of paths above about 5 A: resistance, crowding, via current, heating (closed board, zones filled) | `scripts/current.py board --path NET:FROM:TO:A` (`$KPY`), `packs/power-stage.md` section 4 |
 | Join zone-net islands left after a pour fill (closed board) | `scripts/zonestitch.py board --out stitch.json` (`$KPY`) |
+| Copy one finished channel (placement, tracks, vias, zones) to its identical siblings (closed board) | `scripts/replicate.py board --src ... --anchor U11 --to U21` (`$KPY`) |
 | Open-board edits (delete vias/zones, reference text, flip) | `scripts/kp.py` |
 | BOM, Gerber, `sch verify`, `pcb score` | kce (`kicad-cli-extended` skill) |
 | **Release verdict** | `python scripts/gate.py $P` → `$P/gate.json` |
