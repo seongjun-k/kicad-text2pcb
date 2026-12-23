@@ -55,7 +55,7 @@
   "silk_text_gap_mm": 0.2,
   "silk_unnamed_ok": [],
   "diffpair_rules": {
-    "SS_?[RT]X|USB3|PCI_?E|P[ERT]{2}[PN]?\\d": {"z_ohm": 90, "skew_mm": 0.13},
+    "SS_?[RT]X|USB3(?!.*D[MP]?_?$)|PCI_?E|P[ERT]{2}[PN]?\\d": {"z_ohm": 90, "skew_mm": 0.13},
     "HDMI|TMDS|MIPI|CSI|DSI": {"z_ohm": 100, "skew_mm": 0.15},
     "(^|_)(ETH|MDI|TRD)|LVDS": {"z_ohm": 100}
   },

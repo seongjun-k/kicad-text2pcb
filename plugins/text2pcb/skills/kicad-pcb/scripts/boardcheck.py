@@ -4,6 +4,7 @@
 #   outside  몸체(Fab)+패드가 보드 외곽 밖으로 나간 부품. 풋프린트의 금지영역·코트야드가 나간 것은 세지 않음
 #   angles   45° 배수가 아닌 세그먼트, 45° 넘는 꺾임, 호. 같은 넷 패드 구리 안에 묻힌 꺾임은 제외
 #   pairs    차동쌍마다 양 끝 부품의 패드에서 패드까지 최단 경로 길이 [mm] 와 길이차.
+#            비아로 내려간 높이는 한도를 좁게 둔 쌍(diffpair_rules 의 skew_mm, USB3/PCIe/HDMI 등)에만 더함
 #            넷 전체 길이가 아님: 커넥터 핀 둘을 묶는 가지는 경로에 들지 않고 stub 으로 따로 적음
 #            한도는 design-defaults.json 의 diffpair_skew_mm (보드 폴더 design-rules.json 으로 덮어씀)
 #            임피던스: P 선을 0.2mm 마다 짚어 그 자리의 선폭·N 선까지 간격으로 Zdiff 를 계산(impedance.py 와 같은 식),
@@ -78,9 +79,9 @@ def shortest(edges, src, dst):
     return None
 
 
-# 4. 한 넷의 그래프: 트랙 끝점이 노드, 비아는 층 사이를 길이 0 으로 잇고, 패드는 그 구리 안의 끝점과 길이 0 으로 이음
+# 4. 한 넷의 그래프: 트랙 끝점이 노드, 비아는 층 사이를 구리 높이 차(depth {층 이름: mm}, 비어 있으면 0)로 잇고, 패드는 그 구리 안의 끝점과 길이 0 으로 이음
 #    shortcut: 다른 세그먼트의 중간에 닿는 T 분기는 잇지 못함(경로 없음으로 나옴). 그런 보드가 나오면 세그먼트를 쪼개 넣을 것
-def net_graph(b, name):
+def net_graph(b, name, depth):
     mm = pcbnew.ToMM
     edges, nodes, total = [], set(), 0.0
     cu = list(b.GetEnabledLayers().CuStack())
@@ -90,7 +91,7 @@ def net_graph(b, name):
         if t.Type() == pcbnew.PCB_VIA_T:
             p = (round(mm(t.GetPosition().x), 2), round(mm(t.GetPosition().y), 2))
             ls = [l for l in cu if t.IsOnLayer(l)]
-            edges += [((p, a), (p, c), 0.0) for a, c in zip(ls, ls[1:])]
+            edges += [((p, a), (p, c), abs(depth.get(b.GetLayerName(a), 0.0) - depth.get(b.GetLayerName(c), 0.0))) for a, c in zip(ls, ls[1:])]
             nodes |= {(p, l) for l in ls}
             continue
         a = ((round(mm(t.GetStart().x), 2), round(mm(t.GetStart().y), 2)), t.GetLayer())
@@ -116,14 +117,25 @@ Z_SHORT_MM = 5.0  # [mm] 패드-패드 경로가 이 길이 이하인 차동쌍�
 STACK2_DEFAULT = (1.51, 0.035, 4.5)  # stackup 절 없는 2층 보드의 (h, t [mm], er): JLC 1.6mm FR4 1oz 기본 (90Ω 차동 ≈ 폭 0.37 간격 0.11)
 
 
-# 5-0. 보드 파일의 stackup 절 → {외층 이름: (h, t, er)} [mm]. 외층 바로 안쪽 유전체 한 장을 기준면까지 거리로 봄
-def outer_stack(text):
+def stack_layers(text):  # 보드 파일의 stackup 절 → [(이름, 종류, 두께 [mm], er)]
     m = re.search(r"\(stackup(.*?)\n\t\t\)", text, re.S)
-    if not m:
-        return {}
     num = lambda blk, key: (lambda g: float(g.group(1)) if g else None)(re.search(r"\(%s ([\d.]+)\)" % key, blk))
-    ls = [(n, t, num(blk, "thickness"), num(blk, "epsilon_r"))
-          for n, t, blk in re.findall(r'\(layer "([^"]+)"\s*\(type "([^"]+)"\)(.*?)(?=\(layer "|\Z)', m.group(1), re.S)]
+    return [(n, t, num(blk, "thickness"), num(blk, "epsilon_r"))
+            for n, t, blk in re.findall(r'\(layer "([^"]+)"\s*\(type "([^"]+)"\)(.*?)(?=\(layer "|\Z)', m.group(1), re.S)] if m else []
+
+
+def cu_depth(text):  # {구리 층 이름: 윗면부터 깊이 [mm]}, stackup 절이 없으면 {}
+    out, z = {}, 0.0
+    for name, kind, t, _ in stack_layers(text):
+        if kind == "copper":
+            out[name] = round(z, 4)
+        z += t or 0.0
+    return out
+
+
+# 5-0. {외층 이름: (h, t, er)} [mm]. 외층 바로 안쪽 유전체 한 장을 기준면까지 거리로 봄
+def outer_stack(text):
+    ls = stack_layers(text)
     cu = [i for i, l in enumerate(ls) if l[1] == "copper"]
     out = {}
     for i, j in ((cu[0], cu[0] + 1), (cu[-1], cu[-1] - 1)) if len(cu) >= 2 else ():
@@ -216,7 +228,7 @@ def ref_under(b):  # 보드 → ref_profile 의 under. 4층 미만이거나 안�
 
 
 # 5. 차동쌍 하나를 재는 함수. 양 끝은 두 넷에 모두 패드가 있는 부품 중 P 경로가 가장 긴 두 개
-def measure_pair(b, base, np_, nn, limit, stack, zt, ztol):
+def measure_pair(b, base, np_, nn, limit, stack, zt, ztol, depth):
     nets = [(f, {p.GetNetname() for p in f.Pads()}) for f in b.GetFootprints()]  # FOOTPRINT 는 해시 안 됨
     fps = [f for f, ns in nets if {np_, nn} <= ns]
     out = dict(pair=base, p=np_, n=nn, limit=limit, measured=False)
@@ -227,7 +239,7 @@ def measure_pair(b, base, np_, nn, limit, stack, zt, ztol):
         return dict(out, reason="두 넷에 모두 걸린 부품이 2개 미만")
     g = {}
     for name in (np_, nn):
-        edges, nodes, total = net_graph(b, name)
+        edges, nodes, total = net_graph(b, name, depth)
         g[name] = (edges, nodes, total)
 
     def length(name, fa, fb):
@@ -292,7 +304,8 @@ def run(path):
     # 6-3. 차동쌍
     names = [n for n in b.GetNetsByName().keys()]
     names = [str(n) for n in names if str(n)]
-    stack = outer_stack(open(path, encoding="utf-8", errors="replace").read())
+    text = open(path, encoding="utf-8", errors="replace").read()
+    stack, depth = outer_stack(text), cu_depth(text)
     assumed = not stack and b.GetCopperLayerCount() == 2
     if assumed:  # 2층은 보드 파일에 stackup 절이 없는 경우가 많아 JLC 기본 2층으로 보고 잼
         stack = {"F.Cu": STACK2_DEFAULT, "B.Cu": STACK2_DEFAULT}
@@ -305,7 +318,7 @@ def run(path):
                               for t in tr if t.GetNetname() == n], under) for n in (pn, nn)]
             w = max(r, key=lambda v: v[0])
             ref = dict(ref_gap=w[0], ref_at=w[1], ref_limit=K["diffpair_ref_gap_mm"], ref_other={k: max(v[2].get(k, 0) for v in r) for v0 in r for k in v0[2]})
-        pairs.append(dict(measure_pair(b, base, pn, nn, skew, stack, zt, K["diffpair_z_tol"]), z_stack_assumed=assumed, **ref))
+        pairs.append(dict(measure_pair(b, base, pn, nn, skew, stack, zt, K["diffpair_z_tol"], depth if skew < K["diffpair_skew_mm"] else {}), z_stack_assumed=assumed, **ref))
     # 실장 부품(SMD·스루홀 속성)인데 3D 모델 항목이 아예 없는 풋프린트. 장착 구멍처럼 속성 없는 것은 제외
     nomodel = sorted(f.GetReference() for f in b.GetFootprints()
                      if f.GetAttributes() & (pcbnew.FP_SMD | pcbnew.FP_THROUGH_HOLE) and len(f.Models()) == 0)
@@ -352,6 +365,7 @@ def selftest():
           '(layer "dielectric 1"\n(type "prepreg")\n(thickness 0.1)\n(epsilon_r 4.4)\n)(layer "B.Cu"\n(type "copper")\n(thickness 0.035)\n)\n\t\t)\n'
     st = outer_stack(txt)
     assert st == {"F.Cu": (0.1, 0.035, 4.4), "B.Cu": (0.1, 0.035, 4.4)} and outer_stack("(kicad_pcb)") == {}, st
+    assert cu_depth(txt) == {"F.Cu": 0.01, "B.Cu": 0.145} and cu_depth("(kicad_pcb)") == {}, cu_depth(txt)
     P, N = [("F.Cu", 0, 0, 20, 0, 0.17)], [("F.Cu", 0, 0.34, 20, 0.34, 0.17)]           # 간격 0.17 → 약 90Ω
     f, lo, hi = z_profile(P, N, [(0, 0), (20, 0)], st, 90, 0.10)
     assert f == 1.0 and 85 < lo <= hi < 95, (f, lo, hi)
@@ -368,6 +382,7 @@ def selftest():
     want = {"USB_D": (90, 1.0), "USBA_SSRX": (90, 0.13), "PCIE_CLK_": (90, 0.13), "PERP0": (90, 0.13), "HDMI_D0_": (100, 0.15), "TMDS_CK_": (100, 0.15),
             "ETH_TX": (100, 1.0), "ETH0_": (100, 1.0), "TRD0_": (100, 1.0)}
     assert {k: pair_rule(k, K0) for k in want} == want, {k: pair_rule(k, K0) for k in want}
+    assert pair_rule("USB3_1_D_", K0) == (90, 1.0) and pair_rule("USB3_1_SSTX_", K0) == pair_rule("USB3_TX1_", K0) == (90, 0.13)  # USB3 포트의 D+/D- 는 USB 2.0
     K1 = layout.merge(K0, {"diffpair_z_ohm": 85, "diffpair_rules": {"HDMI_CK": {"skew_mm": 0.3}}})
     assert pair_rule("HDMI_CK_", K1) == (85, 0.3) and pair_rule("HDMI_D0_", K1) == (100, 0.15) and pair_rule("USB_D", K1) == (85, 1.0)
     und = lambda l, x, y: "" if l != "F.Cu" else None if 4 < x < 6 else "GND" if x < 10 else "+5V"  # 4~6 은 끊김, 10 부터 전원 면
