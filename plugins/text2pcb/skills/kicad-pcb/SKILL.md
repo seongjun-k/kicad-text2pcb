@@ -58,6 +58,7 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | JLCPCB order folder | `scripts/order.py $P` |
 | Excel BOM, quote | `parts.py bomdata` → `scripts/bom_xlsx.py` |
 | Pin map for firmware | `scripts/pins.py $P` |
+| Every part with pins, nets and order code for the design review | `scripts/pinlist.py $P` |
 | 3D/footprint missing from the library | `easyeda2kicad` |
 
 ## 3. Read this file at this step
@@ -67,6 +68,7 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | Making/cleaning up the schematic | `references/schematic.md` |
 | Part placement | `references/placement.md` |
 | Silkscreen text, logo, reference-text cleanup | `references/silk.md` |
+| Independent review against datasheets: after the schematic, and before the release verdict | `references/design-review.md` |
 | Part selection, datasheets, part cards | `references/parts-db.md` |
 | Modifying an existing board, routing plan | `references/workflow.md` |
 | Tool options, command formats | `references/tools.md` |
