@@ -5,7 +5,8 @@
 #     KiCad 는 kpaths 로 찾고, 못 찾거나 kce·파이썬 모듈이 없으면 그 항목은 "건너뜀"(실패로 치지 않음)
 #   화면은 항목당 한 줄과 합계. 실행한 명령의 출력은 임시 폴더의 text2pcb_tests.log 에 저장
 #   종료 코드: 0 실패 없음(건너뜀 포함), 1 실패 있음
-import sys, os, re, io, json, time, shutil, hashlib, tempfile, zipfile, contextlib, subprocess, importlib.util
+import sys, os, re, io, json, time, shutil, hashlib, tempfile, zipfile, contextlib, itertools, subprocess, importlib.util
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "plugins" / "text2pcb" / "skills" / "kicad-pcb" / "scripts"
@@ -13,6 +14,7 @@ sys.path.insert(0, str(SCRIPTS))
 import kpaths
 
 TIMEOUT = 300  # [s] 외부 명령 하나의 제한 시간 (임의 값, 느린 PC 에서 확인 후 조정 필요)
+WORKERS = 4    # 동시에 돌릴 시험 수 (KiCad 프로세스 하나가 약 0.3GB)
 LOG = Path(tempfile.gettempdir()) / "text2pcb_tests.log"
 STATUS = {"PASS", "FAIL", "NO_COVERAGE", "SKIPPED"}  # gate.py 가 쓰는 검사 상태 값
 LAYER = {"top_cu": "F.Cu", "bottom_cu": "B.Cu"}      # kce 층 이름 → KiCad 층 이름
@@ -58,7 +60,7 @@ def kce(pro, *args):
 
 # 2. 시험 보드: 데모 ecc83 을 새 폴더에 복사(ecc83-pp_v2.* 제외)하고 cut 넷의 트랙을 지운 .kicad_pro 경로를 돌려주는 함수
 def project(cut=None):
-    d = TMP / ("p%d" % len(list(TMP.iterdir())))
+    d = Path(tempfile.mkdtemp(dir=TMP)) / "p"
     shutil.copytree(kpaths.demos() / "ecc83", d, ignore=shutil.ignore_patterns("ecc83-pp_v2.*"))
     pro = d / "ecc83-pp.kicad_pro"
     if cut:
@@ -523,20 +525,25 @@ def main():
     items = [("자체 점검 %s" % p.name, (), lambda p=p: t_selftest(p)) for p in selftests(SCRIPTS)]
     items = [("자체 점검 tests/run.py", (), selftest)] + items + CASES
     n = {"통과": 0, "실패": 0, "건너뜀": 0}
+
+    def one(item):
+        name, needs, fn = item
+        t0, why = time.time(), lack(needs)
+        try:
+            if why:
+                raise Skip("%s" % why)
+            fn()
+            return name, "통과", "(%.1fs)" % (time.time() - t0)
+        except Skip as e:
+            return name, "건너뜀", "건너뜀(%s)" % e
+        except (Fail, AssertionError, OSError, StopIteration) as e:
+            LOGBUF.append("[실패] %s: %s" % (name, e))
+            return name, "실패", (str(e) if isinstance(e, Fail) else "%s: %s" % (type(e).__name__, e))[:120]
     try:
-        for name, needs, fn in items:
-            t0, why = time.time(), lack(needs)
-            try:
-                if why:
-                    raise Skip("%s" % why)
-                with contextlib.redirect_stdout(io.StringIO()):  # tests/run.py 자체 점검의 출력 줄을 감춤
-                    fn()
-                st, note = "통과", "(%.1fs)" % (time.time() - t0)
-            except Skip as e:
-                st, note = "건너뜀", "건너뜀(%s)" % e
-            except (Fail, AssertionError, OSError, StopIteration) as e:
-                st, note = "실패", (str(e) if isinstance(e, Fail) else "%s: %s" % (type(e).__name__, e))[:120]
-                LOGBUF.append("[실패] %s: %s" % (name, e))
+        with contextlib.redirect_stdout(io.StringIO()):  # tests/run.py 자체 점검의 출력 줄을 감춤
+            first = one(items[0])
+        pool = ThreadPoolExecutor(WORKERS)  # 시험마다 자기 임시 폴더에서 외부 명령만 실행하므로 동시에 돌려도 됨
+        for name, st, note in itertools.chain([first], pool.map(one, items[1:])):
             n[st] += 1
             print("%-26s %s %s" % (name, st, note) if st != "건너뜀" else "%-26s %s" % (name, note), flush=True)
     finally:
