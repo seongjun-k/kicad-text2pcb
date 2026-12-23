@@ -29,7 +29,7 @@ Input: `python scripts/pinlist.py $P` writes `review-pins.md` (every part, order
 5. **Power from input to load**, at the highest input, the lowest input, the lightest load and the full load:
    - output voltage recalculated from the feedback resistors; currents added up from datasheet maxima
    - unregulated isolated modules and PoE modules: output at light load against the next part's limit, and the module's minimum load
-   - TVS clamping voltage at the expected surge against the absolute maximum of **every** part behind it, and capacitor ratings against the clamping voltage
+   - TVS clamping voltage at the expected surge against the absolute maximum of **every** part behind it, and capacitor ratings against the clamping voltage. The end of `review-pins.md` lists these parts; it follows fuses, filters, diodes and pass MOSFETs but knows only SMxJ, SMF, P4SMA, P6SMB and 1.5SMC parts, so trace other clamps yourself
    - drop across series diodes against the limit of what it feeds (HDMI and USB 5 V)
    - vehicle supply: load dump energy and fuse I²t, negative pulse against the reverse diode rating
    - junction temperature of regulators and pass transistors

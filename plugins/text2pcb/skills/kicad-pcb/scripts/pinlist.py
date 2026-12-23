@@ -1,4 +1,5 @@
 # 검토용 핀 연결표: 회로도의 부품마다 값, 풋프린트, 품번과 핀 번호 [핀 이름] 종류 -> 넷 을 한 파일로 뽑음
+# 전원 보호 소자(SMxJ, SMF 계열 TVS)가 있으면 그 뒤에 걸린 부품과 제한 전압을 끝에 붙이고 화면에도 냄
 # 사용: python pinlist.py <프로젝트 폴더 또는 .kicad_sch> [--out review-pins.md]
 #       python pinlist.py --selftest
 # 종료 코드: 0 만듦 / 2 실행 못 함 (kicad-cli 없음, 회로도 없음, 내보내기 실패)
@@ -25,6 +26,51 @@ def table(xml):  # 넷리스트 XML 글 → 핀 연결표 글
     return "\n".join(x for x in out if x) + "\n"
 
 
+# TVS 뒤에 걸린 부품 목록: 켜지는 전압 = 정격 / 0.9, 제한 전압 = 정격 x 1.62 (5V 급은 1.84), Vishay SMBJ 표와 1% 안
+# 퓨즈, 비드, 순방향 다이오드, MOSFET 의 D-S 를 지나감. 인덕터는 앞 넷에 U 나 Q 가 없을 때(입력 필터)만 지나감
+TVS = re.compile(r"\b(?:SM[ABCD]J|SMF|P4SMAJ?|P6SMBJ?|1\.5SMCJ?)(\d+(?:\.\d+)?)C?A")
+
+
+def guards(xml):
+    root, nets, parts, at = ET.fromstring(xml), {}, {}, {}
+    for net in root.iter("net"):
+        for n in net.iter("node"):
+            nets.setdefault(net.get("name"), set()).add(n.get("ref"))
+            at.setdefault(n.get("ref"), []).append((n.get("pin"), (n.get("pinfunction") or "").upper().split("_")[0], net.get("name")))
+    for c in root.iter("comp"):
+        parts[c.get("ref")] = " ".join([c.findtext("value") or ""] + [x.text or "" for x in c.iter("field") if x.get("name") in ("MPN", "Description")])
+    gnd = lambda n: re.search(r"GND|VSS|BATN|_VN$|-$", n.upper())
+    out = []
+    for ref in sorted(parts):
+        m = TVS.search(parts[ref])
+        todo = [n for _, _, n in at.get(ref, []) if not gnd(n)]
+        if not m or len(todo) != 1 or len(at[ref]) != 2:
+            continue
+        v, seen, rows = float(m[1]), set(), {}
+        on, clamp = v / 0.9, v * (1.62 if v >= 12 else 1.84)
+        out.append("\n## %s %s: %s, 켜짐 %.1f V, 제한 약 %.1f V" % (ref, m[0], todo[0], on, clamp))
+        while todo:
+            n = todo.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            active = any(re.match(r"[UQ]\d", r) for r in nets[n])
+            for r in sorted(nets[n] - {ref}):
+                kind, mine = re.match(r"[A-Z]*", r)[0], [p for p in at[r] if p[2] == n]
+                far = [p for p in at[r] if p[2] != n and not gnd(p[2])]
+                if kind in ("F", "FB") or kind == "L" and not active:
+                    todo += [p[2] for p in far]
+                elif kind == "D" and mine[0][1] == "A" or kind == "Q" and mine[0][1] in ("D", "S"):
+                    todo += [p[2] for p in far if p[1] in ("K", "D", "S") and (kind == "D" or not any(re.match(r"Q\d", q) for q in nets[p[2]] - {r}))]  # 하프브리지 중간점은 지나가지 않음
+                if kind in ("R", "J", "F", "FB", "L", "TP", "H", "SW", "JP", "NT") or kind == "C" and not any(gnd(p[2]) for p in at[r]) or kind == "D" and mine[0][1] == "A":
+                    continue
+                rated = re.search(r"\b(\d+(?:\.\d+)?) ?V\b", parts[r]) if kind == "C" else None
+                note = "데이터시트의 절대 최대 정격과 비교" if not rated else "%s V 정격, %s" % (rated[1], "부족: 보호 소자가 켜지기 전에 넘음" if float(rated[1]) < on else "경계: 제한 전압보다 낮음" if float(rated[1]) < clamp else "충분")
+                rows.setdefault((n, parts[r].split(" ")[0], ",".join(p[0] for p in mine), note), []).append(r)
+        out += ["- %s: %s 핀 %s (%s): %s" % (", ".join(rs), part, pin, n, note) for (n, part, pin, note), rs in sorted(rows.items())]
+    return "\n".join(["\n# 보호 소자 뒤에 걸린 부품"] + out) + "\n" if out else ""
+
+
 def selftest():
     xml = """<export><components><comp ref="U10"><value>B</value><footprint>L:B</footprint></comp>
       <comp ref="U2"><value>PHY</value><footprint>L:QFN</footprint><fields><field name="MPN">LAN8720A</field><field name="X">y</field></fields></comp></components>
@@ -34,6 +80,15 @@ def selftest():
     assert t.index("## U2 PHY | L:QFN") < t.index("## U10"), t                      # 번호 순서
     assert "MPN=LAN8720A" in t and "X=y" not in t                                   # 정해 둔 필드 외에는 뺌
     assert t.index("- 2 [VSS] power_in -> GND") < t.index("- 12 [MDIO] bidirectional -> /MDIO"), t
+    comp = lambda r, v: '<comp ref="%s"><value>%s</value></comp>' % (r, v)
+    net = lambda n, *ps: '<net name="%s">%s</net>' % (n, "".join('<node ref="%s" pin="%s" pinfunction="%s"/>' % p for p in ps))
+    g = guards("<e>" + comp("D1", "SMBJ24A") + comp("F1", "2A") + comp("D2", "SS34") + comp("U1", "BUCK") + comp("C1", "10uF 25V") + comp("C2", "10uF 35V") + comp("C3", "1uF 50V") + comp("L1", "10uH") + comp("U2", "MCU")
+               + net("/VIN", ("D1", "1", "A1"), ("F1", "1", "")) + net("/VF", ("F1", "2", ""), ("D2", "2", "A_2"), ("C1", "1", ""))
+               + net("+24V", ("D2", "1", "K"), ("U1", "4", "VIN"), ("C2", "1", ""), ("C3", "1", "")) + net("/SW", ("U1", "3", "SW"), ("L1", "1", "")) + net("+5V", ("L1", "2", ""), ("U2", "1", "VDD"))
+               + net("GND", ("D1", "2", "A2"), ("C1", "2", ""), ("C2", "2", ""), ("C3", "2", "")) + "</e>")
+    assert "켜짐 26.7 V, 제한 약 38.9 V" in g and "U1: BUCK 핀 4 (+24V)" in g and "U2" not in g, g   # 벅 인덕터 뒤 5V 부품은 뺌
+    assert "C1: 10uF 핀 1 (/VF): 25 V 정격, 부족" in g and "35 V 정격, 경계" in g and "50 V 정격, 충분" in g, g
+    assert guards(xml) == ""
     print("pinlist selftest 통과")
 
 
@@ -59,10 +114,11 @@ def main(a):
         r = subprocess.run([str(cli), "sch", "export", "netlist", "--format", "kicadxml", "-o", x, str(p)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         if not os.path.isfile(x):
             die("넷리스트 내보내기 실패: %s" % (r.stderr or r.stdout).strip()[-200:])
-        t = table(Path(x).read_text(encoding="utf-8"))
+        x = Path(x).read_text(encoding="utf-8")
+        t, g = table(x), guards(x)
     out = Path(a[2]) if a[1:] else p.parent / "review-pins.md"
-    out.write_text(t, encoding="utf-8")
-    print("%s: 부품 %d개" % (out, t.count("\n## ") + t.startswith("## ")))
+    out.write_text(t + g, encoding="utf-8")
+    print("%s: 부품 %d개" % (out, t.count("\n## ") + t.startswith("## ")) + g)
     return 0
 
 
