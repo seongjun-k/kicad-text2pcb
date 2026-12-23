@@ -127,6 +127,17 @@ def board_outline(b, pcbnew):
     return outlines, edges
 
 
+def screw_gap(pcb):
+    # 1-8-1. 보드 옆 .kicad_dru 의 "Screw head" 규칙(new-board.md 1단계)이 장착 구멍 H* 둘레에 요구하는 구리 간격 [mm]. 없으면 0
+    dru = os.path.splitext(pcb)[0] + ".kicad_dru"
+    text = open(dru, encoding="utf-8").read() if os.path.exists(dru) else ""
+    return max([float(v) for r in re.split(r'\(rule "', text) if r.startswith('Screw head"') for v in re.findall(r"hole_clearance\s*\(min\s+([\d.]+)\s*mm", r)] or [0])
+
+
+def is_screw(e, pcbnew):
+    return e.Type() == pcbnew.PCB_PAD_T and e.GetDrillSize().x > 0 and re.match(r"H\d", e.GetParentFootprint().GetReference()) is not None
+
+
 def hole_of(e, pcbnew):
     # 1-9. 패드/비아의 구멍을 (끝1, 끝2, 반지름) [mm] 으로 돌려주는 함수 (긴 구멍은 두 끝 사이 선분, 구멍 없으면 None)
     to = pcbnew.ToMM
@@ -176,6 +187,13 @@ def show(lines):
 
 # 3. 자체 점검
 def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        pcb = os.path.join(d, "b.kicad_pcb")
+        assert screw_gap(pcb) == 0
+        with open(os.path.join(d, "b.kicad_dru"), "w", encoding="utf-8") as f:
+            f.write('(rule "Screw head"\n\t(constraint hole_clearance\n\t\t(min 1.5mm)))\n(rule "JLC"\n\t(constraint hole_clearance (min 2mm)))')
+        assert screw_gap(pcb) == 1.5
     assert abs(seg_seg((0, 0), (10, 0), (0, 2), (10, 2)) - 2) < 1e-9          # 평행
     assert seg_seg((0, 0), (10, 10), (0, 10), (10, 0)) == 0                    # 교차
     assert abs(seg_seg((0, 0), (1, 0), (4, 4), (4, 8)) - 5) < 1e-9             # 끝점끼리
@@ -313,6 +331,8 @@ def run_board(plan, path, check_only, replace):
             for p in b.GetPads()] + [("비아" if t.Type() == pcbnew.PCB_VIA_T else "트랙", t) for t in b.GetTracks()]
     hole_clr = pcbnew.ToMM(ds.m_HoleClearance)  # 다른 넷 구멍(NPTH 포함)과 구리 사이 [mm]
     holes = {id(e): hole_of(e, pcbnew) for _, e in obst}
+    screw = screw_gap(path)
+    heads = {id(e) for _, e in obst if screw and is_screw(e, pcbnew)}
     for it, lids, shp in segs:
         x0, y0 = it[3]
         x1, y1 = it[4] or it[3]
@@ -320,9 +340,9 @@ def run_board(plan, path, check_only, replace):
             if e.GetNetname() == it[1]:
                 continue
             need = max(clr_of(it[1]), clr_of(e.GetNetname()))
-            h = holes[id(e)]
-            if h and seg_seg(it[3], it[4] or it[3], h[0], h[1]) < it[5] / 2 + h[2] + hole_clr - 1e-6:
-                bad.append("구멍 간격 %s ↔ %s 구멍 < %.2fmm" % (desc(it), label, hole_clr))
+            h, gap = holes[id(e)], max(hole_clr, screw) if id(e) in heads and it[1] != "GND" else hole_clr
+            if h and seg_seg(it[3], it[4] or it[3], h[0], h[1]) < it[5] / 2 + h[2] + gap - 1e-6:
+                bad.append("구멍 간격 %s ↔ %s 구멍 < %.2fmm" % (desc(it), label, gap))
                 continue
             pad = it[5] / 2 + need
             box = (min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad)

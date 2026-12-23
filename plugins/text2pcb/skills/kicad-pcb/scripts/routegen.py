@@ -58,7 +58,7 @@
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re, heapq, time, hashlib
 from gate import diff_pair_nets
-from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of
+from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of, screw_gap, is_screw
 
 SPLITS = (0.5, 0.25, 0.75)   # 두 번 꺾임 경로에서 첫 직선이 차지하는 비율 후보
 DETOURS = (0.5, 1.0, 2.0)    # 직선 우회 때 옆으로 비키는 거리 [mm] (임의 값, 보드 밀도 보고 조정 필요)
@@ -1597,18 +1597,23 @@ def run(argv):
     obst = []   # (넷, 좌, 위, 우, 아래 [mm], 항목)
     h2h, dru = to(ds.m_HoleToHoleMin), os.path.splitext(path)[0] + ".kicad_dru"
     pad_gap = max(0, pad_hole_gap(open(dru, encoding="utf-8").read()) - h2h) if os.path.exists(dru) else 0
+    hole_clr = to(ds.m_HoleClearance)  # 다른 넷 구멍(NPTH 포함)과 구리 사이 [mm]
+    screw = screw_gap(path)  # 장착 구멍 H* 는 나사 머리만큼 더 띄움. 상자와 구멍 반지름을 그만큼 키워 둠 (GND 도 같이 비켜 가지만 규칙에는 어긋나지 않음)
+    items = list(b.GetPads()) + list(b.GetTracks())  # id() 로 찾으므로 한 번 만든 객체를 계속 씀
+    grow = {id(e): max(0, screw - hole_clr) for e in items if is_screw(e, pcbnew)} if screw else {}
     holes = []  # (x, y, 구멍 반지름(패드는 규칙이 더 요구하는 간격을 더함)) [mm]
-    for e in list(b.GetPads()) + list(b.GetTracks()):
-        bb = e.GetBoundingBox()
-        obst.append((e.GetNetname(), to(bb.GetLeft()), to(bb.GetTop()), to(bb.GetRight()), to(bb.GetBottom()), e))
+    for e in items:
+        bb, g = e.GetBoundingBox(), grow.get(id(e), 0)
+        obst.append((e.GetNetname(), to(bb.GetLeft()) - g, to(bb.GetTop()) - g, to(bb.GetRight()) + g, to(bb.GetBottom()) + g, e))
         if e.Type() == pcbnew.PCB_PAD_T and e.GetDrillSize().x > 0:
             holes.append(xy(e.GetPosition()) + (to(max(e.GetDrillSize().x, e.GetDrillSize().y)) / 2 + pad_gap,))
         elif e.Type() == pcbnew.PCB_VIA_T:
             holes.append(xy(e.GetPosition()) + (to(e.Cast().GetDrillValue()) / 2,))
     keepouts = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
     via_keep = [z for z in b.Zones() if z.GetIsRuleArea() and z.GetDoNotAllowVias()]
-    hole_clr = to(ds.m_HoleClearance)  # 다른 넷 구멍(NPTH 포함)과 구리 사이 [mm]
     hole_at = {id(e[5]): hole_of(e[5], pcbnew) for e in obst}
+    for k, g in grow.items():
+        hole_at[k] = hole_at[k][:2] + (hole_at[k][2] + g,)
     vlist = list(ds.m_ViasDimensionsList)
     outlines, edges = board_outline(b, pcbnew)
     edge_clr = to(ds.m_CopperEdgeClearance)
@@ -1712,7 +1717,7 @@ def run(argv):
             for n2, l, t, r, bt, e, sg in mobst:
                 if not e.IsOnLayer(lid):
                     continue
-                R = w / 2 + max(ck, clr_of(n2)) + MAZE_SLACK
+                R = w / 2 + max(ck, clr_of(n2), screw if id(e) in grow else 0) + MAZE_SLACK
                 shp = None if sg else shape(e, lid)
                 for i in cell_range(l - R, r + R):
                     for j in cell_range(t - R, bt + R):
