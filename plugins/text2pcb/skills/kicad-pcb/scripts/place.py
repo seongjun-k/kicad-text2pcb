@@ -322,6 +322,7 @@ def entry_dir(p, need=1.0):
     # 커넥터 입구 쪽 방향 번호(SIDES 순서: 위, 왼쪽, 아래, 오른쪽), 판단 못 하면 None
     # 1) USB 는 코트야드, 배럴잭은 몸체(F.Fab)가 패드 범위보다 가장 많이 나온 쪽(두 번째보다 need[mm] 이상 더 나와야 함)
     # 2) 나사 단자대(가로형, 45도): 라이브러리 풋프린트의 아래쪽이 전선 입구 (Phoenix 는 3D 모델, 다른 회사 5곳은 1번 핀 표시 위치로 확인, 2026-12-22)
+    #    배리어형 HB9500 은 이름에 방향이 없지만 같은 쪽: 핀에서 막힌 뒷벽까지 5.1mm, 전선 쪽까지 12.7mm (제조사 도면, 2026-12-23)
     # 3) RJ 잭: 고정 구멍(번호 없는 패드)이 신호 핀보다 입구 쪽에 있음 (KiCad 10 Connector_RJ 가로형에서 4) 로 판단되는 18종과 모두 일치)
     # 4) 이름에 Horizontal 이 든 가로형: 몸체(F.Fab) 중심이 신호 핀 중심에서 핀 줄과 수직으로 need[mm] 이상 벗어난 쪽
     #    (핀은 뒤, 몸체는 입구 쪽으로 뻗음. KiCad 10 라이브러리 JST PH·XH 75/75, SH 29/33, Phoenix MSTB 90/90 이 이 규칙, 몸체가 핀 가운데면 None)
@@ -343,7 +344,7 @@ def entry_dir(p, need=1.0):
         d = max(range(4), key=lambda i: ext[i])
         if ext[d] - sorted(ext)[-2] >= need:
             return d
-    if re.search(r"TerminalBlock.*(Horizontal|45Degree)", p["fpid"]):
+    if re.search(r"TerminalBlock.*(Horizontal|45Degree|HB9500)", p["fpid"]):
         return (2 + round(p["rot"] / 90)) % 4
     sig = [q for q in p["pads"] if re.fullmatch(r"P?\d+", q["n"])]  # 고정용 MP 패드 제외, HR911130 은 신호 핀이 P1~P10
     holes = [q for q in p["pads"] if not q["n"]]

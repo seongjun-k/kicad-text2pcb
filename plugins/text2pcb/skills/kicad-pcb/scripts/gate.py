@@ -48,6 +48,8 @@ def verdict(checks, zones=()):
 #    끝 글자가 P/N(M) 또는 +/- 이고 그 앞이 D(맨 앞, _ 나 USB 뒤, 숫자 하나 붙어도 됨), TX, RX, CLK, _ 로 끝나는 이름만 봄:
 #    USB_DP/DN(DM), D+/D-, ETH_TXP/TXN, RX+/RX-, CLK_P/CLK_N, MIPI_D0P/D0N.
 #    BAT+/BAT-, VIN+/VIN-, VREF+/-, IN+/IN-, VOUTP/VOUTN 같은 전원, 아날로그 넷은 차동쌍이 아님
+#    BAT_P/BAT_N, ISH1_P/ISH1_N(션트), SW_P/SW_N, IN1_P/IN1_N, CFLY_P/CFLY_N 처럼 전원, 전류 감지, 아날로그 이름 뒤의 _P/_N 도 뺌 (2026-12-23 과제 보드에서 확인)
+ANALOG_RE = re.compile(r"(^|_)(V?(BAT|IN|OUT|REF)|PV|SW|I?SH|I?SN?S|I?SENSE|SHUNT|CS|CSA|C?FLY|AIN|LC|SIG|AMP|MIC|SPK)\d*_$")
 DIFF_RE = re.compile(r"^(.*(?:(?:^|_|USB)D\d?|TX\d?|RX\d?|CLK|_))([PNM+-])$")
 
 
@@ -59,7 +61,7 @@ def diff_pair_nets(names):
     out = []
     for u, n in sorted(up.items()):
         m = DIFF_RE.match(u)
-        if m and m.group(2) in "P+":
+        if m and m.group(2) in "P+" and not ANALOG_RE.search(m.group(1)):
             mate = up.get(m.group(1) + "-") if m.group(2) == "+" else up.get(m.group(1) + "N") or up.get(m.group(1) + "M")
             if mate:
                 out.append((n.lstrip("/")[:-1], n, mate))
@@ -501,7 +503,8 @@ def selftest():
     assert diff_pairs(["/ETH_TXP", "/ETH_TXN"]) == ["ETH_TX"]
     assert diff_pairs(["SCL", "SDA", "Net-(U1A-K)", "unconnected-(P5-Pad1)", "P", "N"]) == []
     assert diff_pairs(["BAT+", "BAT-", "IN+", "IN-", "VOUTP", "VOUTN", "/LED_EN", "/LED_EP", "VREF+", "VREF-", "LED_RED+", "LED_RED-"]) == []
-    assert diff_pairs(["SW_N", "SW_P", "MIPI_D0P", "MIPI_D0N", "/HDMI_CLK+", "/HDMI_CLK-", "CLK_P", "CLK_n"]) == ["CLK_", "HDMI_CLK", "MIPI_D0", "SW_"]
+    assert diff_pairs(["SW_N", "SW_P", "MIPI_D0P", "MIPI_D0N", "/HDMI_CLK+", "/HDMI_CLK-", "CLK_P", "CLK_n"]) == ["CLK_", "HDMI_CLK", "MIPI_D0"]
+    assert diff_pairs([n + s for n in ("BAT_", "/ISH1_", "IN3_", "CFLY_", "/ETH0_", "TMDS_CK_", "USBA_SSRX_", "USB2_", "MDI_A_") for s in "PN"]) == ["ETH0_", "MDI_A_", "TMDS_CK_", "USB2_", "USBA_SSRX_"]
     assert diff_pair_nets(["/USB_DN", "/USB_DP", "GND"]) == [("USB_D", "/USB_DP", "/USB_DN")]
     assert diff_pair_nets(["/USB_CONN_DP", "/USB_CONN_DM", "DM", "SW_M"]) == [("USB_CONN_D", "/USB_CONN_DP", "/USB_CONN_DM")]
     assert applied_packs(4, ["D+", "D-"], '(footprint "RF_Module:ESP32-S3-WROOM-1"') == ["4layer", "diffpair-usb", "rf-module"]

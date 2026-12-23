@@ -460,9 +460,9 @@ def check(b):
     bad += missing_names(b, fps)
     holes = [(f.GetReference(), (mm(f.GetPosition().x), mm(f.GetPosition().y))) for f in fps if is_hole(f)]
     for f in fps:
-        back = m2_backwards({p.GetNumber(): (mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in f.Pads()}, holes)
-        if back:
-            bad.append(("M.2 소켓 방향", "%s: 카드가 고정 구멍 %s 의 반대쪽으로 나감, 소켓을 180° 돌려야 카드를 끼울 수 있음" % (f.GetReference(), " ".join(back))))
+        wrong = m2_backwards({p.GetNumber(): (mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in f.Pads()}, holes)
+        if wrong:
+            bad.append(("M.2 소켓 방향", "%s: 카드가 고정 구멍 %s 의 반대쪽으로 나감, 소켓을 180° 돌려야 카드를 끼울 수 있음" % (f.GetReference(), " ".join(wrong))))
     pads = [(f.GetReference(), box(p.GetBoundingBox()), p.IsOnLayer(pcbnew.F_Cu), p.IsOnLayer(pcbnew.B_Cu)) for f in fps for p in f.Pads()]
     B = {f.GetReference(): body(f) for f in fps if not is_hole(f)}
     O = {f.GetReference(): outline(f) for f in fps if not is_hole(f)}

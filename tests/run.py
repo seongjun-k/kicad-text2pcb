@@ -348,6 +348,10 @@ g = pcbnew.PCB_SHAPE(f, pcbnew.SHAPE_T_RECT); g.SetLayer(pcbnew.F_Fab); g.SetSta
 for i, y in enumerate((-5, 5)):
     p = pcbnew.PAD(f); p.SetNumber(str(i + 1)); p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetLayerSet(pcbnew.PAD.SMDMask()); p.SetShape(pcbnew.PAD_SHAPE_RECT); p.SetSize(V(11, 1)); f.Add(p); p.SetPosition(V(0, y))
 f.SetOrientationDegrees(float(sys.argv[2])); f.SetPosition(V(float(sys.argv[3]), 30))
+u = pcbnew.FOOTPRINT(b); u.SetReference("U5"); u.SetFPID(pcbnew.LIB_ID("Lib", "X")); b.Add(u)  # 뒷면 부품과 그 위 앞면 글자: 다른 면이라 위반이 아님
+g = pcbnew.PCB_SHAPE(u, pcbnew.SHAPE_T_RECT); g.SetLayer(pcbnew.F_Fab); g.SetStart(V(-5, -5)); g.SetEnd(V(5, 5)); g.SetWidth(0); u.Add(g)
+u.Reference().SetVisible(False); u.SetPosition(V(20, 30)); u.Flip(V(20, 30), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
+t = pcbnew.PCB_TEXT(b); t.SetText("FRONT"); t.SetLayer(pcbnew.F_SilkS); t.SetTextSize(V(1, 1)); t.SetTextThickness(pcbnew.FromMM(0.15)); t.SetPosition(V(20, 30)); b.Add(t)
 pcbnew.SaveBoard(sys.argv[1], b)
 sys.stdout.flush(); os._exit(0)
 """
@@ -363,6 +367,7 @@ def t_entry():
         check(pcb.is_file(), "시험 보드 생성 실패: %s" % tail(out, err))
         rc, out, err = kpy(SCRIPTS / "layout.py", "check", pcb)
         check(rc in (0, 1) and ("배치 커넥터 방향" in out) == want and "배치 가장자리" not in out, "%d도: 방향 위반 %s 기대: %s" % (rot, want, tail(out, err)))
+        check("U5 몸체 밑" not in out, "앞면 글자를 뒷면 부품과 비교함: %s" % tail(out, err))
 
 
 REPL = r"""

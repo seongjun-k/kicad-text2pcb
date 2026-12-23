@@ -3,7 +3,7 @@
 #                            [--widths widths.json] [--box x0,y0,x1,y1] [--no-vias] [--no-fanout] [--no-maze] [--no-stitch]
 #       python routegen.py --selftest                                       (후보 생성·충돌 판정·비아·폭·차동쌍 판별·팬아웃 자체 점검, pcbnew 불필요)
 #   --out     저장할 plan 경로 (기본: 보드 폴더의 plan.json)
-#   --nets    이 정규식(전체 일치)에 맞는 넷만. 주면 기본 제외(존 넷·차동쌍)를 적용하지 않음
+#   --nets    이 정규식(전체 일치)에 맞는 넷만. 주면 기본 제외(존 넷·차동쌍)를 적용하지 않음 (안쪽 면 위 패드끼리는 이때도 팬아웃 비아로만 이음)
 #             Git Bash 가 / 로 시작하는 값을 Windows 경로로 바꾼 것(E:/Git/D10)은 되돌리고 알림. 맞는 넷이 없으면 알림
 #   --skip    이 정규식(전체 일치)에 맞는 넷은 제외
 #   --box     양 끝이 모두 이 상자 [mm] 안에 있는 연결과 팬아웃만 (한 구역을 다시 그릴 때, 보드 전체보다 빠름)
@@ -1575,6 +1575,11 @@ def run(argv):
         if not z.GetIsRuleArea() and z.GetNetname():
             zlay.setdefault(z.GetNetname(), set()).update(b.GetLayerName(l) for l in z.GetLayerSet().CuStack())
     fan_on = not ("--no-fanout" in argv or "--no-vias" in argv or force)
+    # 두 끝이 모두 같은 넷의 안쪽 면 위인 연결은 뺌: 팬아웃 비아가 이미 이어 주고, 덤으로 그린 GND 선은 바깥 층 전력 존을 자름 (--nets 로 존 넷까지 고른 경우)
+    inner = [(z.GetNetname(), z.Outline()) for z in b.Zones() if not z.GetIsRuleArea() and any(b.GetLayerName(l).startswith("In") for l in z.GetLayerSet().CuStack())]
+    on_plane = lambda n, q: any(n == m and o.Contains(pcbnew.VECTOR2I(pcbnew.FromMM(q[0]), pcbnew.FromMM(q[1]))) for m, o in inner)
+    if fan_on:
+        conns = [c for c in conns if not (on_plane(c[0], c[2][1]) and on_plane(c[0], c[3][1]))]
     fans, body = [], {}
     for p in b.GetPads():
         body.setdefault(p.GetParentFootprint().GetReference(), []).append(xy(p.GetPosition()))
