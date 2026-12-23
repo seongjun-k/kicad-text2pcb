@@ -148,6 +148,20 @@ IC_REF = re.compile(r"^(U|IC|X|Y|OSC)\d")  # 디커플링이 붙는 부품. 발�
 ESD_PART = re.compile(r"SRV05|USBLC|TPD\dE|ESD|PRTR|SP05|NUP|RCLAMP")  # 전원 핀에 커패시터가 필요 없는 보호 소자
 
 
+def entry_side(f):  # 커넥터 입구가 향한 변 이름, 모르거나 뒷면 부품이면 None (판단은 자동 배치와 같은 place.entry_dir)
+    import place  # place 가 layout 을 부르므로 여기서 불러옴
+    if f.IsFlipped():
+        return None
+    x, y = mm(f.GetPosition().x), mm(f.GetPosition().y)
+    off = lambda r: (r[0] - x, r[1] - y, r[2] - x, r[3] - y)
+    pads = []
+    for p in f.Pads():
+        r = off(box(p.GetBoundingBox()))
+        pads.append(dict(n=p.GetNumber(), dx=(r[0] + r[2]) / 2, dy=(r[1] + r[3]) / 2, w=r[2] - r[0], h=r[3] - r[1]))
+    d = place.entry_dir(dict(fpid=f.GetFPIDAsString(), rot=f.GetOrientationDegrees() % 360, pads=pads, court=off(court(f)), fab=off(body(f))))
+    return None if d is None else place.SIDE_KO[place.SIDES[d]]
+
+
 def check(b):
     bad = []
     e = box(b.GetBoardEdgesBoundingBox())
@@ -165,6 +179,10 @@ def check(b):
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.1fmm(가까운 변 %s), %.1fmm 안이어야 꽂거나 누를 수 있음" % (ref, gaps[s], s, K["edge_gap_mm"])))
             elif gaps[s] < K["edge_inset_mm"] - 1e-6 and inset_part(ref, f.GetFPIDAsString()):
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), 버튼과 핀 헤더는 %.1fmm 이상 안쪽이어야 기판 분리 때 손상되지 않음" % (ref, gaps[s], s, K["edge_inset_mm"])))
+            else:
+                d = entry_side(f)
+                if d and gaps[d] > K["edge_gap_mm"]:
+                    bad.append(("배치 커넥터 방향", "%s(%s): 입구가 %s 변을 향하는데 그 변까지 %.1fmm(붙어 있는 변은 %s), 입구 쪽이 변에 닿게 돌려야 케이블이나 카드를 꽂을 수 있음" % (ref, f.GetFPIDAsString().split(":")[-1], d, gaps[d], s)))
         elif gaps[s] < K["edge_inset_mm"] - 1e-6 and not is_hole(f) and not any(z.GetIsRuleArea() for z in f.Zones()):  # 안테나 모듈은 일부러 변 밖으로 냄
             bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), %.1fmm 이상 안쪽이어야 기판 분리 때 손상되지 않음(가장자리 부품이 아니면 3mm 안쪽)" % (ref, gaps[s], s, K["edge_inset_mm"])))
         if f.IsFlipped() and f.GetAttributes() & pcbnew.FP_SMD and not K["bottom_smd"]:

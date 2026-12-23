@@ -325,6 +325,33 @@ def t_tap():
         check(sum("C%d(100nF)" % i in out for i in (2, 3)) == 1, "J2 옆 커패시터 2개 중 1개만 위반 기대: %s" % tail(out, err))
 
 
+CARD = r"""
+import os, sys, pcbnew
+V = pcbnew.VECTOR2I_MM
+b = pcbnew.BOARD()
+r = pcbnew.PCB_SHAPE(b, pcbnew.SHAPE_T_RECT); r.SetLayer(pcbnew.Edge_Cuts); r.SetStart(V(0, 0)); r.SetEnd(V(60, 60)); b.Add(r)
+f = pcbnew.FOOTPRINT(b); f.SetReference("J1"); f.SetValue("SD"); f.SetFPID(pcbnew.LIB_ID("Connector_Card", "microSD_X")); b.Add(f)
+g = pcbnew.PCB_SHAPE(f, pcbnew.SHAPE_T_RECT); g.SetLayer(pcbnew.F_Fab); g.SetStart(V(-6, -9)); g.SetEnd(V(6, 6)); g.SetWidth(0); f.Add(g)
+for i, y in enumerate((-5, 5)):
+    p = pcbnew.PAD(f); p.SetNumber(str(i + 1)); p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetLayerSet(pcbnew.PAD.SMDMask()); p.SetShape(pcbnew.PAD_SHAPE_RECT); p.SetSize(V(11, 1)); f.Add(p); p.SetPosition(V(0, y))
+f.SetOrientationDegrees(float(sys.argv[2])); f.SetPosition(V(float(sys.argv[3]), 30))
+pcbnew.SaveBoard(sys.argv[1], b)
+sys.stdout.flush(); os._exit(0)
+"""
+
+
+def t_entry():
+    # 6-9-1) 오른쪽 변에 붙은 카드 소켓: 입구(카드 윤곽이 나온 쪽)가 위를 보면 위반, 오른쪽으로 돌리면 통과
+    d = tempfile.mkdtemp(dir=TMP)
+    gen, pcb = Path(d) / "gen.py", Path(d) / "b.kicad_pcb"
+    gen.write_text(CARD, encoding="utf-8")
+    for rot, x, want in ((0, 53.9, True), (270, 50.9, False)):
+        rc, out, err = kpy(gen, pcb, str(rot), str(x))
+        check(pcb.is_file(), "시험 보드 생성 실패: %s" % tail(out, err))
+        rc, out, err = kpy(SCRIPTS / "layout.py", "check", pcb)
+        check(rc in (0, 1) and ("배치 커넥터 방향" in out) == want and "배치 가장자리" not in out, "%d도: 방향 위반 %s 기대: %s" % (rot, want, tail(out, err)))
+
+
 REPL = r"""
 import os, sys, pcbnew
 V = pcbnew.VECTOR2I_MM
@@ -445,7 +472,7 @@ CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN,
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
          ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
          ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch),
-         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap), ("통합 replicate.py", K, t_replicate)]
+         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap), ("통합 layout.py 커넥터 방향", K, t_entry), ("통합 replicate.py", K, t_replicate)]
 
 
 # 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수

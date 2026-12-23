@@ -303,9 +303,17 @@ def entry_dir(p, need=1.0):
     # 3) RJ 잭: 고정 구멍(번호 없는 패드)이 신호 핀보다 입구 쪽에 있음 (KiCad 10 Connector_RJ 가로형에서 4) 로 판단되는 18종과 모두 일치)
     # 4) 이름에 Horizontal 이 든 가로형: 몸체(F.Fab) 중심이 신호 핀 중심에서 핀 줄과 수직으로 need[mm] 이상 벗어난 쪽
     #    (핀은 뒤, 몸체는 입구 쪽으로 뻗음. KiCad 10 라이브러리 JST PH·XH 75/75, SH 29/33, Phoenix MSTB 90/90 이 이 규칙, 몸체가 핀 가운데면 None)
+    # 5) 카드와 SIM 소켓: 끼운 카드 윤곽(F.Fab)이 패드 범위보다 가장 많이 나온 쪽. 카드 윤곽이 없는 JAE SF72S006 은 도면의 "PCB EDGE" 쪽인 위(0도 기준)
     if not p["pads"]:
         return None
     f = p.get("fab")
+    if "SF72S006" in p["fpid"]:
+        return round(p["rot"] / 90) % 4
+    if "Connector_Card:" in p["fpid"] and f:
+        pb = pads_box(p["pads"])
+        ext = [pb[1] - f[1], pb[0] - f[0], f[3] - pb[3], f[2] - pb[2]]
+        d = max(range(4), key=lambda i: ext[i])
+        return d if ext[d] - sorted(ext)[-2] >= need else None
     barrel = "BarrelJack" in p["fpid"] and f
     if "USB" in p["fpid"].upper() or barrel:
         pb, c = pads_box(p["pads"]), f if barrel else p["court"]
@@ -315,7 +323,7 @@ def entry_dir(p, need=1.0):
             return d
     if re.search(r"TerminalBlock.*(Horizontal|45Degree)", p["fpid"]):
         return (2 + round(p["rot"] / 90)) % 4
-    sig = [q for q in p["pads"] if re.fullmatch(r"\d+", q["n"])]  # 고정용 MP 패드 제외
+    sig = [q for q in p["pads"] if re.fullmatch(r"P?\d+", q["n"])]  # 고정용 MP 패드 제외, HR911130 은 신호 핀이 P1~P10
     holes = [q for q in p["pads"] if not q["n"]]
     if re.search(r":RJ\d", p["fpid"]) and not re.search("Vertical|Plug", p["fpid"]) and holes and sig:
         dx, dy = (sum(q[k] for q in holes) / len(holes) - sum(q[k] for q in sig) / len(sig) for k in ("dx", "dy"))
@@ -683,6 +691,14 @@ def selftest():
     assert [entry_dir(make_part(t, K)) for t in tb] == [2, 3] and edge_rot(make_part(tb[0], K), "top") == 180 and edge_rot(make_part(tb[1], K), "top") == 180
     rj = [(str(i), "X", i, 0, 1, 1) for i in range(1, 9)] + [("", "", 0, 3.5, 3, 3), ("", "", 9, 3.5, 3, 3), ("SH", "", -3, 2, 2, 2)]
     assert edge_rot(make_part(mk("J5", "Connector_RJ:RJ45_Hanrun_HR911105A_Horizontal", 0, 0, 16, 20, rj), K), "left") == 270
+    # 신호 핀이 P1~P10 이고 숫자 핀은 LED 뿐인 잭(HR911130C 실측 좌표): 입구는 LED 핀 쪽
+    hr = [("P%d" % (i + 1), "X", 5.72 - 1.27 * i, 4.38 if i % 2 else 6.92, 1, 1) for i in range(10)] + [(str(n), "L", x, -6.92, 1, 1) for n, x in ((11, 6.6), (12, 4.06), (13, -4.06), (14, -6.6))]
+    hr += [("", "", -5.7, -1.97, 3.25, 3.25), ("", "", 5.7, -1.97, 3.25, 3.25)]
+    assert entry_dir(make_part(mk("J5", "lib:RJ45-TH_HR911130C", 0, 0, 16, 21, hr), K)) == 0
+    # 카드 소켓: 끼운 카드 윤곽이 나온 쪽(Molex 104031 은 접점 쪽인 위), 어느 쪽으로도 안 나오면 None, SF72S006 은 0도에서 위, 90도에서 왼쪽
+    sd = mk("J6", "Connector_Card:microSD_HC_Molex_104031-0811", 0, 0, 12, 16, [("1", "X", 0, -5.4, 11, 1), ("S", "GND", 0, 5.4, 11, 1)])
+    assert entry_dir(make_part(sd, K, fab=(-5.7, -9.7, 5.7, 5.6))) == 0 and entry_dir(make_part(sd, K, fab=(-5.7, -5.9, 5.7, 5.9))) is None
+    assert [entry_dir(make_part(mk("J3", "Connector_JAE:JAE_SIM_Card_SF72S006", 0, 0, 12, 16, [("C1", "X", 0, 0, 1, 1)], rot=r), K)) for r in (0, 90)] == [0, 1]
     bj = make_part(mk("J4", "Connector_BarrelJack:BarrelJack_Horizontal", 0, 0, 16, 12, [("1", "V", 0, 0, 3, 3), ("2", "GND", -6, 0, 3, 3), ("3", "GND", -3, 5, 3, 3)]), K, fab=(-14, -4.5, 1, 4.5))
     assert entry_dir(bj) == 1
     assert edge_xy((-4, -2, 4, 2), "bottom", 120, B) == (120, 143.0) and edge_xy((-4, -2, 4, 2), "left", 120, B) == (104.0, 120)
