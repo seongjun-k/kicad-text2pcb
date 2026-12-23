@@ -20,7 +20,7 @@
 # silk, pins 는 저장할 때 바로 전 파일을 X.kicad_pcb.bak 으로 남긴다
 # 설계값은 design-defaults.json 에 있고, 보드 파일과 같은 폴더의 design-rules.json 이 있으면 최상위 키 단위로 덮어씀
 import sys, os, re, math, json, shutil
-from gate import POWER_FET
+from gate import POWER_FET, POWER_NAME
 
 try:
     import pcbnew
@@ -238,6 +238,18 @@ def check(b):
             d, n, r = min(ds)
             bad.append(("배치 디커플링", "%s(%s): 전원 %s 의 가장 가까운 커패시터가 %s, %.1fmm. 이 IC 몫의 커패시터를 전원 핀 옆 %.1fmm 안에 둬야 함(다른 IC 옆에 몰려 있는지 확인)"
                         % (f.GetReference(), f.GetValue(), n, r, d, K["decap_max_mm"])))
+    # 스위칭 전원 인덕터: 스위칭 노드 쪽 패드가 IC 의 SW 핀을 향해야 함. 거꾸로면 SW 구리가 인덕터를 돌아가 비아 하나로 이어지거나 길어짐
+    # (과제 보드 인덕터 58개 중 10개가 거꾸로였고 그중 하나는 5A 가 비아 하나를 지남, 2026-12-23 확인)
+    for f in fps:
+        ends = {p.GetNetname() for p in f.Pads()} - {""} if re.match(r"^L\d", f.GetReference()) else ()
+        out = [n for n in ends if POWER_NAME.match(n)] or [n for n in ends if re.search(r"\d\s*[uµμ]", f.GetValue()) and any(n == c[0] for c in caps)]
+        if len(ends) != 2 or len(out) != 1:
+            continue
+        sw = next(n for n in ends if n != out[0])
+        near = {n: min((math.hypot(mm(p.GetPosition().x - q.GetPosition().x), mm(p.GetPosition().y - q.GetPosition().y)) for p in f.Pads() if p.GetNetname() == n
+                        for g in fps if re.match(r"^[UQ]\d", g.GetReference()) for q in g.Pads() if q.GetNetname() == sw), default=0) for n in ends}
+        if near[sw] > near[out[0]] + 0.5:
+            bad.append(("배치 인덕터", "%s: 스위칭 노드 %s 패드가 IC 의 그 핀에서 %.1fmm, 출력 쪽 패드는 %.1fmm. 180도 돌려 스위칭 노드 쪽이 IC 를 향하게 할 것" % (f.GetReference(), sw, near[sw], near[out[0]])))
     # 3상 게이트 드라이버: IC 하나가 전력 MOSFET 6개 이상의 게이트를 몰면(게이트 저항 하나 건너 포함) MOSFET 줄의 가운데에 있어야 함
     # (통과한 보드 2개는 정가운데, 줄 밖 10mm 에 둔 보드는 게이트선이 서로 엇갈려 9개를 못 이음. 2026-12-22 확인)
     gates = {}  # 넷 → 그 넷이 여는 MOSFET

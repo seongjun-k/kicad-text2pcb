@@ -6,7 +6,7 @@ Two passes, each by **one fresh subagent** (general-purpose agent with file, she
 - **Pass A, schematic**: after step 2 of `new-board.md` (ERC 0), before placement. A fault found here costs a schematic edit; after routing it costs the board.
 - **Pass B, layout**: after silk (step 7), before the final `gate.py`.
 
-Give the subagent only: the project folder, this file's path, the pass letter, the `scripts/` path, and the user's original request word for word. Do not add your own conclusions or say what already passed. If the environment has no subagents, do the pass yourself and start from the datasheets, not from your notes.
+Give the subagent only: the project folder, this file's path, the pass letter, the `scripts/` path, and the user's original request word for word. Ask for its summary in the language of that request, and keep your own report in that language too (an English review summary has turned the final report of a Korean request into English). Do not add your own conclusions or say what already passed. If the environment has no subagents, do the pass yourself and start from the datasheets, not from your notes.
 Skip a pass only when the user asked for a quick draft, and say so in the report.
 
 After a pass: open the evidence of every `fatal` and `major` finding yourself (datasheet page, measured coordinate). Fix the real ones. Reject one only with a written reason. Repeat the pass only if the fix changed parts or connections, and then only on what changed. The final report lists what was found, what was fixed, what was rejected and why, and everything under "unverified". Never move an unchecked pin to the user without saying that it was not checked.

@@ -304,6 +304,10 @@ part("J2", "LCD", ("Lib", "FPC"), 10, 50, [("VDDA", 0), ("GND", 10)])
 for i in (2, 3): part("C%d" % i, "100nF", ("Lib", "C"), 22, 46 + 2 * i, [("VDDA", 0), ("GND", 1.6)])
 part("Q7", "FET", ("Lib", "VSON-8_NexFET"), 50, 50, [("VDDA", 0), ("GND", 2)])
 part("C4", "100nF", ("Lib", "C"), 50, 48, [("VDDA", 0), ("GND", 1.6)])
+for n in ("/SW", "+5V"):
+    nets[n] = pcbnew.NETINFO_ITEM(b, n); b.Add(nets[n])
+part("L1", "10uH", ("Lib", "L"), 60, 50, [("/SW", 0), ("+5V", 4)])
+part("U9", "BUCK", ("Lib", "SOT"), 56 if float(sys.argv[2]) < 30 else 68, 50, [("/SW", 0)])
 part("U3", "MCU", ("Lib", "QFN"), 22, 36, [("VDDA", 0), ("GND", 1)] + [("G0", 1 + i) for i in range(1, 6)])
 pcbnew.SaveBoard(sys.argv[1], b)
 sys.stdout.flush(); os._exit(0)
@@ -323,6 +327,7 @@ def t_tap():
         check(rc in (0, 1) and ("C1(100nF)" in out) == want, "C1 x=%d: 위반 %s 기대: %s" % (x, want, tail(out, err)))
         check(("U2(DRV)" in out) == want and ("커넥터 J1 몸체에서" in out) == want, "U2 x=%d: 위반 %s 기대: %s" % (x - 7, want, tail(out, err)))
         check(("U3(MCU)" in out) == want, "U3 (C1 x=%d, 가까운 커패시터): 위반 %s 기대: %s" % (x, want, tail(out, err)))
+        check(("L1: 스위칭 노드 /SW" in out) == want, "L1 (U9 가 %s): 위반 %s 기대: %s" % ("출력 쪽" if want else "SW 쪽", want, tail(out, err)))
         check("C4(100nF)" not in out, "MOSFET Q7 옆 커패시터는 IC 에서 멀어도 통과해야 함: %s" % tail(out, err))
         # 다른 커넥터 옆은 하나까지만 커넥터 몫, 둘째는 위반
         check(sum("C%d(100nF)" % i in out for i in (2, 3)) == 1, "J2 옆 커패시터 2개 중 1개만 위반 기대: %s" % tail(out, err))
