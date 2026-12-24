@@ -35,7 +35,8 @@ def names(xml):
         mpn = next((x.text or "" for x in c.iter("field") if x.get("name") == "MPN"), "")
         if "SM712" in mpn.upper():  # RS485 용 비대칭 TVS. JLC 검색 맨 위의 C7420375 는 방향이 반대로 적혀 있음 (보드 2장에서 나옴)
             num = next((x.text or "" for x in c.iter("field") if x.get("name") == "LCSC"), "")
-            out.append("- %s: SM712(%s) 는 제조사에 따라 7V 쪽과 12V 쪽이 반대임. 그 번호의 데이터시트에서 버스 핀이 +12V 까지, -7V 까지 켜지지 않는지 확인" % (c.get("ref"), num or "번호 없음"))
+            out.append("- %s: " % c.get("ref") + ("SM712(C7420375) 는 데이터시트상 방향이 반대로 확인된 부품(버스 핀이 +7V 에서 켜짐): C12067(Semtech SM712.TCT) 등으로 바꿈" if num == "C7420375" else
+                       "SM712(%s) 는 제조사에 따라 7V 쪽과 12V 쪽이 반대임. 그 번호의 데이터시트에서 버스 핀이 +12V 까지, -7V 까지 켜지지 않는지 확인" % (num or "번호 없음")))
         lib = c.find("libsource")
         sym = "" if lib is None else lib.get("part") or ""
         if not mpn or not re.match(r"[UQ]\d", c.get("ref")):
