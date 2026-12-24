@@ -254,6 +254,16 @@ def check_geom(g, why):
     if gp and gp["layers"]:
         out.append(judge("GND 내층 신호선", len(gp["layers"]), len(gp["layers"]), len(gp["cross"]),
                          "기준면이 끊김, 바깥층으로 옮길 것 (packs/4layer.md)" if gp["cross"] else "", gp["cross"]))
+    bus = g.get("bus") or {"groups": [], "dqs": []}
+    if bus["groups"] or bus["dqs"]:
+        items = ["%s: %s 기준(%.1fmm)보다 %+.2fmm, 허용 %+.2f~%+.2f" % (q["name"], n, q["ref"], d, q["lo"], q["hi"]) for q in bus["groups"] for n, d in q["bad"].items()]
+        items += ["%s: 재지 못함(미배선, 중간 분기, 기준 넷 없음) %s" % (q["name"], " ".join(q["lost"][:8])) for q in bus["groups"] if q["lost"]]
+        items += ["%s: 정규식에 맞는 넷이 없음" % q["name"] for q in bus["groups"] if not q["nets"]]
+        if not bus["groups"]:
+            items = ["DDR 메모리(%s)가 있는데 design-rules.json 에 length_groups 가 없음: 바이트마다 DQS 기준, 주소와 제어는 CLK 기준으로 칩 제조사 지침의 값을 적을 것 (packs/bga.md)" % bus["dqs"][0]]
+        n = sum(q["nets"] for q in bus["groups"]) or len(bus["dqs"])
+        out.append(judge("버스 길이", n, n, sum(len(q["bad"]) + len(q["lost"]) + (not q["nets"]) for q in bus["groups"]) or (not bus["groups"]) + 0,
+                         " / ".join("%s %d개 기준 %smm" % (q["name"], q["nets"], q["ref"]) for q in bus["groups"]), items))
     ps = g["pairs"]
     if ps:
         done = [p for p in ps if p["measured"]]

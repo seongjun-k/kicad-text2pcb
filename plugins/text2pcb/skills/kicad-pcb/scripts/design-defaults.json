@@ -28,6 +28,7 @@
     "diffpair_z_tol": "목표 임피던스 허용 비율 (0.10 = ±10%). 팬아웃을 뺀 길이의 80% 이상이 이 안이어야 통과",
     "diffpair_rules": "쌍 이름 정규식(대문자) → 그 쌍에만 쓰는 z_ohm, skew_mm. 없는 값은 아래 공통값. design-rules.json 에 적은 항목을 먼저 보고, 맞는 첫 항목을 씀. USB3/PCIe 는 TI SPRAAR7 쌍 안 5mil(0.127mm), HDMI/MIPI 는 CM5 데이터시트 0.15mm",
     "diffpair_ref_gap_mm": "[mm] 4층 이상에서 차동쌍 바로 안쪽 층에 구리가 없는 연속 구간 상한 (통과한 보드 35장의 최대가 RJ45 핀 줄의 1.1mm, 2026-12-23 측정)",
+    "length_groups": "버스 길이 맞춤. 묶음 이름 → nets(넷 이름 정규식), ref(기준 넷 정규식, 여러 개면 평균), min_mm 과 max_mm(기준보다 이만큼 짧거나 길어도 됨). DQS 넷이 있는 보드는 필수 (packs/bga.md)",
     "diffpair_skew_mm": "[mm] 차동쌍 두 선의 패드-패드 경로 길이차 한도 (USB 2.0 기준 여유값, 요구사항에 수치가 있으면 design-rules.json 으로 덮어씀)"
   },
   "edge_parts": "^(J|SW|BT|CN|USB)\\d",
@@ -59,6 +60,7 @@
     "HDMI|TMDS|MIPI|CSI|DSI": {"z_ohm": 100, "skew_mm": 0.15},
     "(^|[_/.])(ETH|MDI|TRD)|LVDS|DPHY|EDP_|DVI|GPDI": {"z_ohm": 100}
   },
+  "length_groups": {},
   "diffpair_ref_gap_mm": 1.5,
   "diffpair_skew_mm": 1.0,
   "diffpair_z_ohm": 90,

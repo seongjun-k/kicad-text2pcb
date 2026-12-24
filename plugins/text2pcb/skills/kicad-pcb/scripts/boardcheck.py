@@ -280,6 +280,28 @@ def measure_pair(b, base, np_, nn, limit, stack, zt, ztol, depth):
                 z_target=zt, z_tol=ztol, **zinfo)
 
 
+# 5-2. 버스 길이. lens = {넷: 길이 또는 None}, groups = length_groups → [{name, nets, ref, lo, hi, bad, lost}]. 기준이 없으면 모두 lost
+def bus_check(lens, groups):
+    out = []
+    for name, g in groups.items():
+        ref = [v for n, v in lens.items() if re.search(g["ref"], n)]
+        ref = None if not ref or None in ref else sum(ref) / len(ref)
+        mine = {n: v for n, v in sorted(lens.items()) if re.search(g["nets"], n)}
+        diff = {n: round(v - ref, 2) for n, v in mine.items() if v is not None and ref is not None}
+        out.append(dict(name=name, nets=len(mine), ref=ref and round(ref, 2), lo=g["min_mm"], hi=g["max_mm"], lost=sorted(set(mine) - set(diff)),
+                        bad={n: d for n, d in diff.items() if not g["min_mm"] - 1e-6 <= d <= g["max_mm"] + 1e-6}))
+    return out
+
+
+def net_length(b, name, depth):  # 그 넷이 걸린 두 IC 사이 패드-패드 경로 길이(비아 높이 포함) 중 가장 긴 것 [mm], 이어지지 않으면 None
+    fps = [f for f in b.GetFootprints() if re.match(r"(U|IC|J)\d", f.GetReference()) and any(p.GetNetname() == name for p in f.Pads())]
+    edges, nodes, _ = net_graph(b, name, depth)
+    pn = [pad_nodes(f, name, nodes) for f in fps]
+    extra = [(k, n, 0.0) for ps in pn for k, ns in ps for n in ns]
+    ls = [shortest(edges + extra, [k for k, _ in a], {k for k, _ in c}) for i, a in enumerate(pn) for c in pn[i + 1:]]
+    return None if not ls or None in ls else max(ls)
+
+
 # 6. 보드 전체 검사 → JSON 으로 낼 dict
 def run(path):
     kpaths.quiet()
@@ -323,6 +345,15 @@ def run(path):
             w = max(r, key=lambda v: v[0])
             ref = dict(ref_gap=w[0], ref_at=w[1], ref_limit=K["diffpair_ref_gap_mm"], ref_other={k: max(v[2].get(k, 0) for v in r) for v0 in r for k in v0[2]})
         pairs.append(dict(measure_pair(b, base, pn, nn, skew, stack, zt, K["diffpair_z_tol"], depth if skew < K["diffpair_skew_mm"] else {}), z_stack_assumed=assumed, **ref))
+    # 버스 길이: 규칙에 걸리는 넷만 잼. dqs 는 두 IC 사이를 잇는 DDR 스트로브 넷(규칙이 꼭 있어야 하는 보드인지 봄)
+    ends = collections.defaultdict(set)
+    for f in b.GetFootprints():
+        for p in f.Pads():
+            if re.match(r"(U|IC|J)\d", f.GetReference()):
+                ends[p.GetNetname()].add(f.GetReference())
+    lg = K["length_groups"]
+    bus = dict(dqs=sorted(n for n in names if re.search(r"DQS", n.upper()) and len(ends[n]) > 1),
+               groups=bus_check({n: net_length(b, n, depth) for n in names if len(ends[n]) > 1 and any(re.search(g[k], n) for g in lg.values() for k in ("nets", "ref"))}, lg))
     # 실장 부품(SMD·스루홀 속성)인데 3D 모델 항목이 아예 없는 풋프린트. 장착 구멍처럼 속성 없는 것은 제외
     nomodel = sorted(f.GetReference() for f in b.GetFootprints()
                      if f.GetAttributes() & (pcbnew.FP_SMD | pcbnew.FP_THROUGH_HOLE) and len(f.Models()) == 0)
@@ -366,11 +397,13 @@ def run(path):
         ep["checked"] += 1
         if n < EP_VIAS:
             ep["few"].append("%s(%s): 바닥 패드 %.1fx%.1fmm 안 비아 %d개" % (f.GetReference(), f.GetValue(), mm(big.GetSize().x), mm(big.GetSize().y), n))
-    return dict(gnd_plane=gnd_plane, ep=ep, keepout=dict(areas=len(areas), inside=sorted(inside)), outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
+    return dict(gnd_plane=gnd_plane, ep=ep, bus=bus, keepout=dict(areas=len(areas), inside=sorted(inside)), outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
                 pad_numbers=pads_by_ref, back=sorted(f.GetReference() for f in b.GetFootprints() if f.IsFlipped()))
 
 
 def selftest():
+    r = bus_check({"/DQ0": 10.0, "/DQ1": 12.5, "/DQ2": None, "/DQS0_P": 10.0, "/DQS0_N": 10.4}, {"b0": {"nets": r"DQ\d$", "ref": r"DQS0", "min_mm": -1, "max_mm": 1}, "x": {"nets": r"DQ0$", "ref": "CLK", "min_mm": 0, "max_mm": 1}})
+    assert r[0]["bad"] == {"/DQ1": 2.3} and r[0]["lost"] == ["/DQ2"] and r[0]["nets"] == 3 and r[1]["lost"] == ["/DQ0"], r
     assert turn(0, 180) == 0 and turn(0, 90) == 90 and turn(0, 135) == 45
     s = lambda *p: ("N", 0) + p
     assert angle_bad([s(0, 0, 5, 0), s(5, 0, 8, 3)], []) == []                      # 45° 꺾임
