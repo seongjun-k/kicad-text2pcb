@@ -16,6 +16,7 @@
 #   pad_numbers  풋프린트별 패드 번호 목록 (번호 없는 패드 제외, 핀-패드 번호 검사용)
 #   back     뒷면에 놓인 부품 참조 목록 (gate.py 겹침 검사에서 앞뒷면 쌍을 빼는 데 씀)
 #   keepout  금지 영역(풋프린트 안의 것 포함) 수와 그 안에 놓인 선, 비아. 붓기를 허용한 보드 영역은 전력 존 보호용(packs/power-stage.md)이라 뺌
+#   ep       GND 에 붙은 IC 바닥 패드 수(checked)와 그 안의 비아가 EP_VIAS 개보다 적은 것(few)
 #   gnd_plane  존이 GND 하나뿐인 내층(기준면) 목록과, 그 층에 놓인 다른 넷 트랙의 넷별 길이 [mm]
 # 종료 코드: 0 실행함(위반 여부는 JSON 으로 판단) / 2 실행 못 함
 import sys, os, re, math, json, heapq, collections
@@ -113,6 +114,8 @@ def pad_nodes(fp, name, nodes):  # 부품의 그 넷 패드마다 (패드 노드
     return out
 
 
+EP_PKG = re.compile(r"[QD]FN|SON|SOP|SOIC|QFP|LFCSP", re.I)  # 바닥 패드로 열을 빼는 IC 패키지 (센서 모듈처럼 납땜을 권하지 않는 바닥 패드는 뺌)
+EP_AREA, EP_VIAS = 4.0, 4  # 검사하는 바닥 패드 최소 면적 [mm2], 최소 비아 수 (임의 값. 과거 보드의 4mm2 이상 패드 112개 중 25개가 못 미침, 2026-12-24 측정)
 Z_SHORT_MM = 5.0  # [mm] 패드-패드 경로가 이 길이 이하인 차동쌍은 임피던스 검사 통과로 셈
 STACK2_DEFAULT = (1.51, 0.035, 4.5)  # stackup 절 없는 2층 보드의 (h, t [mm], er): JLC 1.6mm FR4 1oz 기본 (90Ω 차동 ≈ 폭 0.37 간격 0.11)
 
@@ -346,7 +349,23 @@ def run(path):
             if z.Outline().Collide(t.GetPosition() if via else pcbnew.SEG(t.GetStart(), t.GetEnd()), t.GetWidth(pcbnew.F_Cu) // 2 if via else t.GetWidth() // 2):
                 p = t.GetPosition()
                 inside.append("%s 안: %s %s @(%.2f,%.2f)" % (name, "비아" if via else "선", t.GetNetname(), mm(p.x), mm(p.y)))
-    return dict(gnd_plane=gnd_plane, keepout=dict(areas=len(areas), inside=sorted(inside)), outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
+    # GND 에 붙은 IC 바닥 패드(노출 패드) 안의 열 비아
+    ep = dict(checked=0, few=[])
+    gl = {l for l, n in znets.items() if any(map(is_gnd, n))}
+    gv = [t.GetPosition() for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and is_gnd(t.GetNetname())]
+    for f in b.GetFootprints():
+        if not re.match(r"(U|IC|PS)\d", f.GetReference()) or not EP_PKG.search(str(f.GetFPID().GetLibItemName())):
+            continue
+        ps = [p for p in f.Pads() if p.GetNumber() and p.GetLayerSet().CuStack()]
+        big = max(ps, key=lambda p: p.GetSize().x * p.GetSize().y, default=None)
+        if len(ps) < 5 or not is_gnd(big.GetNetname()) or mm(big.GetSize().x) * mm(big.GetSize().y) < EP_AREA or not gl - set(big.GetLayerSet().CuStack()):
+            continue
+        bb = big.GetBoundingBox()
+        n = sum(bb.Contains(v) for v in gv) + sum(p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH and bb.Contains(p.GetPosition()) for p in f.Pads())
+        ep["checked"] += 1
+        if n < EP_VIAS:
+            ep["few"].append("%s(%s): 바닥 패드 %.1fx%.1fmm 안 비아 %d개" % (f.GetReference(), f.GetValue(), mm(big.GetSize().x), mm(big.GetSize().y), n))
+    return dict(gnd_plane=gnd_plane, ep=ep, keepout=dict(areas=len(areas), inside=sorted(inside)), outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
                 pad_numbers=pads_by_ref, back=sorted(f.GetReference() for f in b.GetFootprints() if f.IsFlipped()))
 
 

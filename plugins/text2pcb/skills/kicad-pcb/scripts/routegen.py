@@ -102,6 +102,7 @@ NEGO_HW = 2.0                # 겹침 조정 때 격자 탐색 휴리스틱 가�
 NEGO_SLACK = 0.3             # 겹침 조정 때 같은 칸에 이만큼 더 비싸게 온 상태를 버림 [mm 길이 환산] (임의 값)
 PH_CELL = 1.0                # plan_hit 칸 색인 한 칸 크기 [mm]
 PH_MIN = 64                  # plan_hit 이 칸 색인을 쓰는 최소 항목 수 (작은 목록은 그냥 훑는 게 빠름, 임의 값)
+EP_AREA, EP_PITCH = 4.0, 1.2  # 열 비아를 채우는 바닥 패드 최소 면적 [mm2], 비아 간격 [mm] (임의 값, TI 권장 1.0~1.2)
 EP_MIN = 1.0                 # 노출 패드/탭으로 보는 패드 짧은 변 최소 [mm] (QFN 핀 0.2~0.3, RP2040 노출 패드 3.2)
 _PH = {}                     # id(목록) → [목록, 색인한 항목 수, {(칸 x, 칸 y): [항목]}]
 
@@ -1927,6 +1928,27 @@ def run(argv):
         new = smooth([tuple(p) for p in r["pts"]], lambda p, q, lay=r["layer"]: blocked(lay, p, q))
         if len(new) < len(r["pts"]) and not angle_check({"routes": [{"net": r["net"], "pts": [list(p) for p in new]}]}):
             routes[i] = dict(r, pts=[list(p) for p in new])
+    # 4-4-0-1. 열 비아: IC 와 FET 의 바닥 패드 안 빈자리에, 같은 넷 존이 다른 층에 있는 곳만 채움 (배선이 끝난 뒤라 연결을 막지 않음)
+    ep = []
+    for n in sorted(zlay) if fan_on and via else []:
+        if n not in pads or (skip and skip.fullmatch(n)) or (only and not only.fullmatch(n)):
+            continue
+        for p in pads[n]:
+            bb, c = p.GetBoundingBox(), xy(p.GetPosition())
+            bw, bh = to(bb.GetWidth()), to(bb.GetHeight())
+            if (p.GetAttribute() != pcbnew.PAD_ATTRIB_SMD or min(bw, bh) < EP_MIN or bw * bh < EP_AREA or not in_box(box, c)
+                    or not re.match(r"^(U|IC|PS|Q)\d", p.GetParentFootprint().GetReference())):
+                continue
+            d, drill = via_size(n)
+            _, ok = checkers(n, 0, blocked_board, clr_of, via, plan_items(routes, vias + ep), vias + ep)
+            near = [xy(t.GetPosition()) for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and t.GetNetname() == n] + [(v["x"], v["y"]) for v in vias if v["net"] == n]
+            nx, ny = (min(4, int((s - d) / EP_PITCH) + 1) for s in (bw, bh))
+            for i in range(nx):
+                for j in range(ny):
+                    v = (round(c[0] + (i - (nx - 1) / 2) * EP_PITCH, 4), round(c[1] + (j - (ny - 1) / 2) * EP_PITCH, 4))
+                    if (over(n, v, zlay[n] - {b.GetLayerName(l) for l in p.GetLayerSet().CuStack()}) and all(math.dist(v, q) >= EP_PITCH * 0.7 for q in near) and ok(v)):
+                        ep.append({"net": n, "x": v[0], "y": v[1], "d": d, "drill": drill})
+    vias = vias + ep
     # 4-4-1. 이음 비아: 층을 바꾼 신호 비아 옆 STITCH_R 안에 GND 비아가 없으면 하나 둠 (바뀐 층의 기준면으로 귀환 전류가 건너갈 길)
     #        GND 존이 2개 층 이상일 때만. 존을 채워 2개 층 이상의 GND 면에 닿는 비아만 남김 (면에 안 닿는 비아는 DRC 에서 떠 있음)
     #        2층 보드에 B.Cu GND 존만 있으면 배선 뒤 넣을 F.Cu GND 붓기를 같은 모양으로 메모리에만 만들어 보고 판단 (보드 파일은 안 바뀜)
@@ -1997,9 +2019,11 @@ def run(argv):
               % (len(fv), ", ".join("%s %d" % kv for kv in sorted(per.items())) or "-", len(ffails)))
         show(["%s %s (%s%s)" % (*f, ", 바깥층 붓기에 닿으면 이어질 수 있으니 존을 채운 뒤 확인" if zlay[f[0]] & {"F.Cu", "B.Cu"} else "") for f in ffails])
     print("연결 %d개 → 생성 %d개(경로 %d개·비아 %d개) / 못 만든 연결 %d개"
-          % (len(conns), len(conns) - len(fails), len(routes) - len(fr), len(vias) - len(fv) - len(stitch), len(fails))
+          % (len(conns), len(conns) - len(fails), len(routes) - len(fr), len(vias) - len(fv) - len(stitch) - len(ep), len(fails))
           + ("" if "--no-maze" in argv else " (격자 탐색으로 만든 연결 %d개)" % stats.get("maze", 0)))
     show(["%s %s ↔ %s (%s)" % f for f in fails])
+    if ep:
+        print("바닥 패드 열 비아 %d개" % len(ep))
     if gnd:
         print("이음 비아(신호 비아 옆 %gmm 안 GND 비아) %d개" % (STITCH_R, len(stitch))
               + (" (F.Cu GND 붓기가 있다고 보고 둠: 경로를 넣은 뒤 F.Cu 에도 GND 존을 넣어야 비아가 뜨지 않음)" if front and stitch else ""))

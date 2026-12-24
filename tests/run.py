@@ -389,6 +389,10 @@ for i in range(4):
         p = pcbnew.PAD(f); p.SetNumber(n); p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetLayerSet(pcbnew.PAD.SMDMask()); p.SetShape(pcbnew.PAD_SHAPE_RECT); p.SetSize(V(0.8, 0.9)); p.SetNet(net); f.Add(p); p.SetPosition(V(8 + dx, 6 + 8 * i))
 u = pcbnew.FOOTPRINT(b); u.SetReference("U1"); b.Add(u)  # 안테나 모듈: 금지 영역이 풋프린트 안에 있음, C2 와 C3 사이를 막음
 area(u, [pcbnew.F_Cu, pcbnew.In1_Cu, pcbnew.In2_Cu, pcbnew.B_Cu], box(5, 17, 11, 19))
+q = pcbnew.FOOTPRINT(b); q.SetReference("U2"); q.SetFPID(pcbnew.LIB_ID("Package_DFN_QFN", "QFN-4-1EP")); b.Add(q)
+for i, (dx, dy, w, h) in enumerate(((-2, 0, 0.4, 0.8), (2, 0, 0.4, 0.8), (0, -2, 0.8, 0.4), (0, 2, 0.8, 0.4), (0, 0, 3, 3))):
+    p = pcbnew.PAD(q); p.SetNumber(str(i + 1)); p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetLayerSet(pcbnew.PAD.SMDMask()); p.SetShape(pcbnew.PAD_SHAPE_RECT); p.SetSize(V(w, h)); q.Add(p); p.SetPosition(V(27 + dx, 20 + dy))
+    if i == 4: p.SetNet(g)
 for l in (pcbnew.F_Cu, pcbnew.In1_Cu): area(b, [l], box(0.5, 0.5, 39.5, 39.5), g)
 v = pcbnew.PCB_VIA(b); v.SetPosition(V(37, 37)); v.SetWidth(pcbnew.FromMM(0.6)); v.SetDrill(pcbnew.FromMM(0.3)); v.SetNet(g); b.Add(v)
 if len(sys.argv) > 2:
@@ -409,12 +413,14 @@ def t_fan():
     rc, out, err = kpy(gen, pcb)
     check(pcb.is_file(), "시험 보드 생성 실패: %s" % tail(out, err))
     rc, out, err = kpy(SCRIPTS / "routegen.py", pcb, "--nets", ".+", "--out", plan)
-    check(rc == 0 and "팬아웃 4개(GND 4)" in out, "GND 패드마다 비아가 있어야 함, 종료 코드 %d: %s" % (rc, tail(out, err)))
+    check(rc == 0 and "팬아웃 5개(GND 5)" in out and "바닥 패드 열 비아" in out, "GND 패드마다 비아가 있어야 함, 종료 코드 %d: %s" % (rc, tail(out, err)))
     rc, out, err = kpy(SCRIPTS / "route.py", plan, "--board", pcb, "--check")
     check(rc == 0 and "금지 영역" not in out, "금지 영역을 돌아가야 함, 종료 코드 %d: %s" % (rc, tail(out, err)))
     plan.write_text(json.dumps({"routes": [{"net": "/A", "layer": "F.Cu", "width": 0.2, "pts": [[8, 14], [8, 22]]}]}), encoding="utf-8")
     rc, out, err = kpy(SCRIPTS / "route.py", plan, "--board", pcb, "--check")
     check(rc == 1 and "금지 영역" in out and "U1 풋프린트" in out, "금지 영역을 지난 선을 못 잡음, 종료 코드 %d: %s" % (rc, tail(out, err)))
+    rc, out, err = kpy(SCRIPTS / "boardcheck.py", pcb)
+    check(rc == 0 and len(json.loads(out)["ep"]["few"]) == 1, "비아 없는 바닥 패드를 못 잡음: %s" % tail(out, err))
     for extra, want in ((), 0), (("선",), 1):
         kpy(gen, pcb, *extra)
         rc, out, err = kpy(SCRIPTS / "boardcheck.py", pcb)

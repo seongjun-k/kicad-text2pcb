@@ -222,6 +222,9 @@ def check_geom(g, why):
         return [res("배선 각도", SKIP, reason=why)]
     ko = g.get("keepout") or {"areas": 0}
     out = [judge("금지 영역", ko["areas"], ko["areas"], len(ko["inside"]), "안테나나 접점 밑, 영역 밖으로 옮길 것 (KiCad DRC 는 버전에 따라 못 잡음)" if ko["inside"] else "", ko["inside"])] if ko["areas"] else []
+    ep = g.get("ep") or {"checked": 0}
+    if ep["checked"]:
+        out.append(judge("바닥 패드 열 비아", ep["checked"], ep["checked"], len(ep["few"]), "패드 안에 GND 비아를 넣어 열을 안쪽 면으로 뺄 것" if ep["few"] else "", ep["few"]))
     out.append(judge("배선 각도", g["segments"], g["segments"], len(g["angle_bad"]), "", g["angle_bad"]))
     gp = g.get("gnd_plane")
     if gp and gp["layers"]:
@@ -513,6 +516,7 @@ def selftest():
     assert applied_packs(2, [], '(footprint "Connector_RJ:RJ45_Hanrun_HR911105A_Horizontal"') == ["ethernet"]
     gp = dict(segments=1, angle_bad=[], pairs=[], gnd_plane=dict(layers=["In1.Cu"], cross=["In1.Cu /MDC 14.4mm"]))
     assert [(c["name"], c["status"]) for c in check_geom({**gp, "keepout": dict(areas=1, inside=["U1 풋프린트 안: 선 /EN @(1.00,2.00)"])}, "")][0] == ("금지 영역", FAIL)
+    assert [(c["name"], c["status"]) for c in check_geom({**gp, "ep": dict(checked=2, few=["U2: 바닥 패드 안 비아 1개"])}, "")][0] == ("바닥 패드 열 비아", FAIL)
     assert [c["status"] for c in check_geom(gp, "")] == [PASS, FAIL] and len(check_geom({**gp, "gnd_plane": dict(layers=[], cross=[])}, "")) == 1
     assert applied_packs(2, ["SCL"], "") == [] and MAINS_OK.search("- 상용 교류: 허용 [사용자]") and not MAINS_OK.search("상용 교류 없음")
     c = [("U3", ["1", "2", "7", "10"], False), ("R1", ["1", "2"], False), ("H1", [], False), ("U9", ["1"], False), ("J1", ["1"], True), ("U4", ["1", "2"], False)]
