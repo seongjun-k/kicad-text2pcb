@@ -33,7 +33,7 @@ Read when using a tool in the table for the first time or when you need its opti
 - `schstyle.py $P intent.json sch-style.json`: schematic cleanup drawing (block placement, power symbols, solid lines). Procedure in `schematic.md`.
 - `parts.py`: `lib`, `jlc`, `ds`, `price`, `card`, `find`, `pages`, `text`, `bomdata`. Procedure in `parts-db.md`.
 - `doctor.py` (paths, required tools, demo DRC), `kpaths.py` (paths only). If not in the default location, environment variables are in the `setup` skill.
-- `order.py $P`: puts only the Gerber zip, BOM csv and CPL csv in `order-jlcpcb/`. Exit code 1 is a DRC error or incomplete.
+- `order.py $P`: puts only the Gerber zip, BOM csv and CPL csv in `order-jlcpcb/`. Exit code 1 is a DRC error or incomplete. It also lists parts whose JLC stock does not cover 5 boards ("재고 부족"): replace them or tell the user before the order.
 - Human-readable BOM/quote: `scripts/parts.py bomdata <bom.csv> -o parts.json` → `scripts/bom_xlsx.py <bom.csv> --parts parts.json --qty 5 -o <board>_BOM.xlsx` (works without parts.json too).
 - `pins.py $P` → `pins.md` (pin map for firmware). With several MCUs, `--ref U1`.
 - When a part's 3D/footprint is not in the library: `pip install easyeda2kicad` → `easyeda2kicad --3d --footprint --lcsc_id=C...`. Put it in `${KIPRJMOD}/3d/` and compute the offset by comparing against the EasyEDA pad array.
