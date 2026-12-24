@@ -157,9 +157,10 @@ if __name__ == "__main__":
     for opt, f in (("--thermal", "thermal.json"), ("--emc", "emc.json")):
         if (OUT / f).exists():
             gate += [opt, f]
-    zips = sorted(pro.parent.glob("fab/*gerber*.zip"))
+    zips = sorted(pro.parent.glob("fab*/*gerber*.zip"), key=lambda z: -z.stat().st_mtime)  # 다시 만든 fab-v2 등이 있으면 가장 최근 것
     if zips:
         with tempfile.TemporaryDirectory() as tmp:
+            print("거버: %s" % zips[0].relative_to(pro.parent))
             zipfile.ZipFile(zips[0]).extractall(tmp)
             run("analyze_gerbers.py", tmp, "--output", "gerbers.json")
         gate += ["--gerbers", "gerbers.json"]

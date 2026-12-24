@@ -67,7 +67,7 @@ def box(bb):
 
 
 def inset_part(ref, fpid):  # 꽂는 입구가 없는 가장자리 부품(위에서 누르는 버튼, 핀 헤더/소켓): 변에 붙이는 대신 edge_inset_mm 안쪽
-    return bool(re.search(r"PinHeader|PinSocket", fpid) or (ref.startswith("SW") and not re.search(r"side|hori|right", fpid, re.I)))
+    return bool(re.search(r"PinHeader|PinSocket", fpid) or (ref.startswith("SW") and not re.search(r"side|hori|right|MSK-?12|PCM12", fpid, re.I)))  # MSK12C02, PCM12 는 손잡이가 옆으로 나오는 슬라이드 스위치
 
 
 def grow(r, d):
@@ -725,6 +725,7 @@ def selftest():
         re.compile(cfg["edge_parts"]); re.compile(cfg["power_net"])
         assert cfg["edge_inset_mm"] < cfg["edge_gap_mm"]
         assert inset_part("SW1", "Button_Switch_SMD:SW_SPST_TL3342") and not inset_part("SW1", "Button_Switch_SMD:SW_SPST_EVQP7A_SideActuated")
+        assert not inset_part("SW1", "Button_Switch_SMD:SW_SPDT_Shouhan_MSK12C02") and inset_part("SW1", "Button_Switch_SMD:SW_SPDT_CK_JS102011SAQN")
         assert inset_part("J2", "Connector_PinHeader_2.54mm:PinHeader_1x20_P2.54mm_Vertical") and not inset_part("J1", "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12")
         with open(os.path.join(d, RULES), "w", encoding="utf-8") as fh:
             json.dump({"decap_max_mm": 5.0, "_메모": 1}, fh)
