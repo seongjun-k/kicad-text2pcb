@@ -37,7 +37,8 @@ Input: `python scripts/pinlist.py $P` writes `review-pins.md` (every part, order
    - drop across series diodes against the limit of what it feeds (HDMI and USB 5 V)
    - vehicle supply: load dump energy and fuse I²t, negative pulse against the reverse diode rating
    - every switched rail at the moment it turns on: a bare P-MOSFET connects empty capacitors to the rail before it, and charge sharing pulls that rail down (10 uF ahead, 40 uF behind: 12 V falls to a few volts). Two reviewed boards browned out their MCU or encoder this way. Slow the gate (gate-drain capacitor) or use a load switch with soft start
-   - split supplies: while the rails rise or when one is missing, neither may cross ground beyond the absolute maximum (an ADC allowed AVSS +0.2 V above ground, the positive rail pushed it to +1.5 V). Schottky clamp from the rail to ground, or the order the datasheet asks for
+   - split supplies: while the rails rise or when one is missing, neither may cross ground beyond the absolute maximum (an ADC allowed AVSS +0.2 V above ground, the positive rail pushed it to +1.5 V). Schottky clamp from the rail to ground, or the order the datasheet asks for. Check **both** rails, turning on and turning off: capacitors between the rails couple `V x Cx / (Cx + Cg)` into the rail that is still off, and changing the order only moved the fault to the other rail on that board
+   - every LDO while the supply is switched off: with a large output capacitor and no load the output stays above the falling input, against a limit of often VIN + 0.3 V. A Schottky from output to input where the datasheet does not allow it
    - junction temperature of regulators and pass transistors
 6. **Sensors and batteries**: battery temperature is measured at the battery, not on the board; ADC input and reference inside the allowed range; bus speed within the slowest part.
 7. **The request**: every function the user asked for exists in the circuit.
