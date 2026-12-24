@@ -532,7 +532,7 @@ def main(argv):
     check, replace = "--check" in argv, "--replace-nets" in argv
     bad = angle_check(plan)
     nseg = sum(len(r["pts"]) - 1 for r in plan["routes"])
-    print("세그먼트 %d · 비아 %d · 위반 %d" % (nseg, len(plan.get("vias", [])), len(bad)))
+    print("세그먼트 %d · 비아 %d · 각도 위반 %d" % (nseg, len(plan.get("vias", [])), len(bad)))
     show(bad)
     if bad:
         sys.exit(1)

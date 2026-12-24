@@ -8,6 +8,7 @@ Read before using kce write commands and when stuck.
   - New parts added with `--no-replace` get `(attr)` and a 3D model. If missing, find with `pcb models --missing` and recover with `model set`/`set-attr`.
   - Auto-placement of a new part may land on the ground plane and cause DRC violations. Add with `--no-place` and place by hand.
 - kce `pcb batch` action names (`move_fp` etc.) are not in `--help` (follow the example in `tools.md`). Tracks do not follow moved parts, so recheck DRC and `pcb connectivity`.
+- When a part is moved onto old tracks, the next kce write (`pcb zone fill`, `pcb update`) silently gives those tracks and vias the net of the pad they now touch, so a leftover GND track becomes a +5V track: DRC shows no short, and a `rip` by the old net name misses it. Delete the tracks at the old and the new place **before** moving the part, or list what is there afterwards with `area.py`.
 - After changing the outline with kce `pcb outline`, zones are not refilled. Call `pcb zone fill`.
 - kce silk deletion needs a uuid. It cannot delete by text content.
 - kce `sch set-field REF Footprint name` does no library check. Use `sch set-footprint` for footprints. On first save the whole schematic file is re-sorted, so the diff is large.
