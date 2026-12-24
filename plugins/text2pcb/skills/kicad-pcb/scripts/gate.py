@@ -109,14 +109,28 @@ def board_facts(pcb):
     return layers, len(re.findall(r"^\s*\(footprint ", t, re.M)), sorted(set(re.findall(r'\(net (?:\d+ )?"([^"]+)"\)', t)))  # KiCad 10 은 번호 없이 패드·트랙마다 적음
 
 
-# 8. 회로도 ERC (kicad-cli). 대상은 배치된 심볼 수(루트 시트만)
+# 8. 회로도 ERC (kicad-cli). 대상은 하위 시트까지 배치된 심볼 수
+def count_symbols(sch):
+    # 8-1. 심볼 수를 세는 함수. 첫 시트에 하위 시트만 있는 회로도도 있어 연결된 시트 파일을 모두 읽음 (kicad-cli erc 도 전부 검사함)
+    n, seen, todo = 0, set(), [Path(sch)]
+    while todo:
+        f = todo.pop().resolve()
+        if f in seen or not f.is_file():
+            continue
+        seen.add(f)
+        t = f.read_text(encoding="utf-8", errors="replace")
+        n += len(re.findall(r'\(lib_id "', t))
+        todo += [f.parent / s for s in re.findall(r'"Sheet ?file" "([^"]+)"', t)]
+    return n
+
+
 def check_erc(sch):
     cli, _ = kpaths.locate("cli")
     if not cli:
         return res("ERC", SKIP, reason="kicad-cli 를 찾지 못함")
     if not sch.is_file():
         return res("ERC", SKIP, reason="회로도 파일 없음")
-    n = len(re.findall(r'\(lib_id "', sch.read_text(encoding="utf-8", errors="replace")))
+    n = count_symbols(sch)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "erc.json")
@@ -516,6 +530,10 @@ def selftest():
     assert judge("a", 5, 0, 0)["status"] == NOCOV and judge("a", 5, 3, 0)["excluded"] == 2
     assert diff_pairs(["/USB_DP", "USB_DN", "D+", "D-", "VBUS", "GND", "EN", "VIN", "CLK_P", "CLK_n", "+3V3", "RX+", "TX-"]) == ["CLK_", "D", "USB_D"]
     assert diff_pairs(["/ETH_TXP", "/ETH_TXN"]) == ["ETH_TX"]
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "a.kicad_sch").write_text('(sheet (property "Sheetfile" "b.kicad_sch"))(sheet (property "Sheetfile" "b.kicad_sch"))', encoding="utf-8")
+        Path(d, "b.kicad_sch").write_text('(symbol (lib_id "Device:R"))(property "Sheetfile" "a.kicad_sch")', encoding="utf-8")
+        assert count_symbols(Path(d, "a.kicad_sch")) == 1
     assert diff_pairs(["/BMS/SHUNT_P", "/BMS/SHUNT_N", "/Fan/TEMP_P", "/Fan/TEMP_N", "/port/D+", "/port/D-"]) == ["port/D"]
     try:
         sh([sys.executable, "-c", "import subprocess, sys; subprocess.run([sys.executable, '-c', 'import time; time.sleep(30)'])"], limit=2)
