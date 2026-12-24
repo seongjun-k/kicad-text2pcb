@@ -32,6 +32,9 @@ def names(xml):
     fits = lambda a, m: a and any(re.match(re.sub("x", ".", p), q, re.S) for p, q in ((clean(a).upper().replace("X", "x"), clean(m).upper()), (clean(m).upper(), clean(a).upper())))
     for c in ET.fromstring(xml).iter("comp"):
         mpn = next((x.text or "" for x in c.iter("field") if x.get("name") == "MPN"), "")
+        if "SM712" in mpn.upper():  # RS485 용 비대칭 TVS. JLC 검색 맨 위의 C7420375 는 방향이 반대로 적혀 있음 (보드 2장에서 나옴)
+            num = next((x.text or "" for x in c.iter("field") if x.get("name") == "LCSC"), "")
+            out.append("- %s: SM712(%s) 는 제조사에 따라 7V 쪽과 12V 쪽이 반대임. 그 번호의 데이터시트에서 버스 핀이 +12V 까지, -7V 까지 켜지지 않는지 확인" % (c.get("ref"), num or "번호 없음"))
         lib = c.find("libsource")
         sym = "" if lib is None else lib.get("part") or ""
         if not mpn or not re.match(r"[UQ]\d", c.get("ref")):
@@ -130,6 +133,7 @@ def selftest():
     assert guards(xml) == ""
     c = lambda r, v, m, s: '<comp ref="%s"><value>%s</value><libsource part="%s"/><fields><field name="MPN">%s</field></fields></comp>' % (r, v, s, m)
     got = names("<e>" + c("U1", "BG95-M1", "BG951AGLAA-N06", "BG95-M1") + c("U2", "STM32G030F6P6", "STM32G030F6P6TR", "STM32G030F6Px") + c("Q1", "AOD4185", "AOD4185", "QM6015D") + c("R1", "10k", "RC0603", "R") + "</e>")
+    assert "D7: SM712" in names("<e>" + c("D7", "SM712", "SM712", "SM712_SOT23") + "</e>")
     assert "U1: 값 BG95-M1" in got and "U2" not in got and "Q1: 다른 부품의 심벌 QM6015D" in got and "R1" not in got, got
     c = lambda r, n, m: '<comp ref="%s"><fields><field name="LCSC">%s</field><field name="MPN">%s</field></fields></comp>' % (r, n, m)
     got = orders("<e>" + c("Q1", "C1", "CSD18543Q3A") + c("Q2", "C1", "CSD18543Q3A") + c("D1", "C2", "SMBJ30A") + c("J1", "C3", "SM06B-GHS-TB") + c("R1", "C4", "RC0402JR-07220RL") + c("U1", "C9", "X") + "</e>",
