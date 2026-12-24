@@ -296,7 +296,7 @@ def run(path):
         for f in b.GetFootprints():
             ps = [layout.box(p.GetBoundingBox()) for p in f.Pads()]
             r = ((min(q[0] for q in ps), min(q[1] for q in ps), max(q[2] for q in ps), max(q[3] for q in ps))
-                 if ps and edge.match(f.GetReference()) else layout.outline(f))
+                 if ps and (edge.match(f.GetReference()) or any(z.GetIsRuleArea() for z in f.Zones())) else layout.outline(f))  # 금지 영역이 든 안테나 모듈은 안테나를 기판 밖으로 내는 것이 정상
             if not all(poly.Contains(pt(x, y), -1, pcbnew.FromMM(SNAP)) for x in (r[0], r[2]) for y in (r[1], r[3])):
                 outside.append(f.GetReference())
     # 6-2. 각도

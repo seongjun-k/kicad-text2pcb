@@ -9,6 +9,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 POWER_NET = re.compile(r"^[+-]?(\d+(\.\d+)?V\d*|GND\w*|AGND|DGND|PGND|VSS\w*|VDD\w*|VCC\w*|AVDD|AVCC|VBUS|VBAT|VIN|VOUT)$", re.I)
+MCU = re.compile(r"ESP32|ESP8266|STM(32|8)|RP2(040|350)|AT(MEGA|TINY|SAM)|SAM[DE]\d|NRF5|GD32|CH32|CH5\d|PIC(16|18|24|32)|DSPIC|MSP(M0|430)|MIMXRT|LPC\d|KINETIS|TMS320|CC(13|26|32)\d|TEENSY|PICO", re.I)  # 이 이름이 있으면 핀이 더 많은 ADC, FPGA 보다 먼저 고름
 MAX_OTHERS = 8   # 한 행에 적는 다른 부품 수 상한 (임의 값, 실제 표 가독성 확인 후 조정 필요)
 
 
@@ -107,19 +108,19 @@ def main():
     if a.ref:
         cand = [c for c in comps if c["ref"] == a.ref]
     else:
-        cand = sorted((c for c in comps if c["ref"].upper().startswith("U")), key=count, reverse=True)
+        cand = sorted((c for c in comps if c["ref"].upper().startswith("U")), key=lambda c: (bool(MCU.search(c["value"] + " " + c["part"])), count(c)), reverse=True)
     if not cand:
         print("MCU 후보(U 부품)를 못 찾음%s" % (": " + a.ref if a.ref else ""), file=sys.stderr)
         sys.exit(2)
     c = cand[0]
     # 하위 시트의 부품이면 sch pins 가 실패하므로 심볼 유닛의 핀 번호로 대신한다 (이름은 넷에 붙은 핀만 앎)
     allpins = kce(proj, "sch", "pins", c["ref"]) or [{"number": n, "name": ""} for u in c["units"] for n in u["pins"]]
-    md, (ns, npw, nnc) = build(c["ref"], c["value"], c["footprint"], allpins, nets["nets"], {x["ref"]: x["value"] for x in comps})
+    md, (ns, npw, nnc) = build(c["ref"], c["value"], c["footprint"], allpins, nets["nets"], {x["ref"]: x["value"] + (" 실장 안 함" if x.get("dnp") else "") for x in comps})
     out = a.out or os.path.join(proj if os.path.isdir(proj) else os.path.dirname(proj), "pins.md")
     open(out, "w", encoding="utf-8", newline="\n").write(md)
     print("%s %s: 핀 %d개 (신호 %d, 전원·접지 %d, 미연결 %d) -> %s" % (c["ref"], c["value"], ns + npw + nnc, ns, npw, nnc, out))
     if not a.ref and len(cand) > 1:
-        print("다른 U 부품 %d개 중 핀이 가장 많은 것을 골랐음. 바꾸려면 --ref" % (len(cand) - 1))
+        print("다른 U 부품 %d개 중 이름이 MCU 인 것, 없으면 핀이 가장 많은 것을 골랐음. 바꾸려면 --ref" % (len(cand) - 1))
 
 
 main()

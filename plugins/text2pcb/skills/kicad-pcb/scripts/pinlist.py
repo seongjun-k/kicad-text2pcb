@@ -20,7 +20,8 @@ def table(xml):  # 넷리스트 XML 글 → 핀 연결표 글
     out = []
     for c in sorted(root.iter("comp"), key=lambda c: key(c.get("ref"))):
         f = {x.get("name"): (x.text or "").strip() for x in c.iter("field")}
-        out.append("\n## %s %s | %s" % (c.get("ref"), c.findtext("value"), c.findtext("footprint")))
+        dnp = any(p.get("name") == "dnp" for p in c.iter("property"))
+        out.append("\n## %s %s%s | %s" % (c.get("ref"), c.findtext("value"), " (실장 안 함)" if dnp else "", c.findtext("footprint")))
         out.append(" ".join("%s=%s" % (k, f[k]) for k in FIELDS if f.get(k)))
         out += ["- %s [%s] %s -> %s" % p for p in sorted(pins.get(c.get("ref"), []), key=lambda p: key(p[0]))]
     return "\n".join(x for x in out if x) + "\n"
@@ -114,12 +115,12 @@ def guards(xml):
 
 
 def selftest():
-    xml = """<export><components><comp ref="U10"><value>B</value><footprint>L:B</footprint></comp>
+    xml = """<export><components><comp ref="U10"><value>B</value><footprint>L:B</footprint><property name="dnp"/></comp>
       <comp ref="U2"><value>PHY</value><footprint>L:QFN</footprint><fields><field name="MPN">LAN8720A</field><field name="X">y</field></fields></comp></components>
       <nets><net name="/MDIO"><node ref="U2" pin="12" pinfunction="MDIO" pintype="bidirectional"/><node ref="U10" pin="1"/></net>
       <net name="GND"><node ref="U2" pin="2" pinfunction="VSS" pintype="power_in"/></net></nets></export>"""
     t = table(xml)
-    assert t.index("## U2 PHY | L:QFN") < t.index("## U10"), t                      # 번호 순서
+    assert t.index("## U2 PHY | L:QFN") < t.index("## U10 B (실장 안 함) |"), t                      # 번호 순서
     assert "MPN=LAN8720A" in t and "X=y" not in t                                   # 정해 둔 필드 외에는 뺌
     assert t.index("- 2 [VSS] power_in -> GND") < t.index("- 12 [MDIO] bidirectional -> /MDIO"), t
     comp = lambda r, v: '<comp ref="%s"><value>%s</value></comp>' % (r, v)
