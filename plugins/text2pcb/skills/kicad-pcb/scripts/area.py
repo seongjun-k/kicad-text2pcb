@@ -6,6 +6,7 @@
 #   route.py plan 의 "rip" box 와 같은 좌표를 쓰면 지울 대상을 미리 볼 수 있음
 #   종료 코드: 0 정상 / 2 실행 못 함(인자, 보드, 층 오류)
 import sys, re
+import kpaths
 
 LIST_MAX = 200  # [줄] 출력 상한 (넘으면 "외 N건")
 
@@ -32,6 +33,7 @@ def main(argv):
         import pcbnew
     except ImportError:
         die("pcbnew 를 불러오지 못함 (KiCad 내장 python 으로 실행: kpaths.py 의 python 줄)")
+    kpaths.quiet()
     b = pcbnew.LoadBoard(argv[1])
     if b is None:
         die("보드를 열지 못함: %s" % argv[1])

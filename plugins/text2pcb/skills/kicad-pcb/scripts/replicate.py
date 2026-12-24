@@ -10,6 +10,7 @@
 #   끝에 존을 다시 채우고, 옮긴 부품과 코트야드가 겹치는 다른 부품을 알림. 저장 전 파일은 X.kicad_pcb.bak
 # 종료 코드: 0 복제함 / 2 실행 못 함(회로가 서로 다름, 짝을 못 찾음, 사용법 오류). 2 면 보드를 바꾸지 않음
 import sys, os, re, math, shutil
+import kpaths
 from collections import Counter
 
 try:
@@ -150,6 +151,7 @@ def main(argv):
     path = argv[0]
     if not os.path.isfile(path):
         die("보드 파일 없음: %s" % path)
+    kpaths.quiet()
     b = pcbnew.LoadBoard(path)
     F = {f.GetReference(): f for f in b.GetFootprints()}
     # 값은 저항, 커패시터, 인덕터만 비교 (커넥터 값은 M1A, M2A 처럼 벌마다 이름이 다름)

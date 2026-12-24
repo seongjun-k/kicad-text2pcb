@@ -8,6 +8,7 @@
 #   못 이은 섬은 패드 목록을 출력: 채움 조각에 안 닿은 패드는 팬아웃 비아나 선으로 직접 이음
 # 종료 코드: 0 섬 없음 또는 모두 이음 / 1 못 이은 섬 있음 / 2 실행 못 함
 import sys, os, json, math, re
+import kpaths
 from route import die, pt_seg, hole_of, rule_areas, CLR_FALLBACK
 from routegen import arg, unmsys
 
@@ -78,6 +79,7 @@ def run(argv):
     except ImportError:
         die("pcbnew 를 불러오지 못함 (KiCad 내장 python 으로 실행: kpaths.py 의 python 줄)")
     try:
+        kpaths.quiet()
         b = pcbnew.LoadBoard(path)
     except Exception as e:
         die("보드를 열지 못함: %s (%s)" % (path, e))

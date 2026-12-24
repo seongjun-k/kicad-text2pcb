@@ -25,7 +25,7 @@ try:
     import pcbnew
 except ImportError:  # --selftest 는 pcbnew 없이 돎
     pcbnew = None
-import layout, impedance
+import layout, impedance, kpaths
 from gate import diff_pair_nets
 from place import is_gnd
 from route import rule_areas
@@ -282,6 +282,7 @@ def measure_pair(b, base, np_, nn, limit, stack, zt, ztol, depth):
 
 # 6. 보드 전체 검사 → JSON 으로 낼 dict
 def run(path):
+    kpaths.quiet()
     b = pcbnew.LoadBoard(path)
     mm = pcbnew.ToMM
     K = layout.load_cfg(os.path.dirname(os.path.abspath(path)))
@@ -302,7 +303,7 @@ def run(path):
     tr = [t for t in b.GetTracks() if t.Type() != pcbnew.PCB_VIA_T]
     segs = [(t.GetNetname(), t.GetLayer(), mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y))
             for t in tr if t.Type() != pcbnew.PCB_ARC_T and t.GetLength() > 0]
-    pads = [(p.GetNetname(), layout.box(p.GetBoundingBox())) for p in b.GetPads()]
+    pads = [(i.GetNetname(), layout.box(i.GetBoundingBox())) for i in list(b.GetPads()) + [t for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T]]  # 비아 안의 꺾임은 구리에 덮임
     bad = angle_bad(segs, pads, sum(1 for t in tr if t.Type() == pcbnew.PCB_ARC_T))
     # 6-3. 차동쌍
     names = [n for n in b.GetNetsByName().keys()]

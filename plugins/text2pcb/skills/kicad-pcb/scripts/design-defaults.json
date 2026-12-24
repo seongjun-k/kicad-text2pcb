@@ -57,7 +57,7 @@
   "diffpair_rules": {
     "SS_?[RT]X|USB3(?!.*D[MP]?_?$)|PCI_?E|P[ERT]{2}[PN]?\\d": {"z_ohm": 90, "skew_mm": 0.13},
     "HDMI|TMDS|MIPI|CSI|DSI": {"z_ohm": 100, "skew_mm": 0.15},
-    "(^|_)(ETH|MDI|TRD)|LVDS": {"z_ohm": 100}
+    "(^|[_/.])(ETH|MDI|TRD)|LVDS|DPHY|EDP_|DVI|GPDI": {"z_ohm": 100}
   },
   "diffpair_ref_gap_mm": 1.5,
   "diffpair_skew_mm": 1.0,

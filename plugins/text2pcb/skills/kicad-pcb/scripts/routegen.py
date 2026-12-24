@@ -58,6 +58,7 @@
 # 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림. 그 줄 끝 "막는 넷:" 은 다른 경로를 비용으로 피한 격자 탐색 경로가 지나는 다른 넷
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re, heapq, time, hashlib
+import kpaths
 from gate import diff_pair_nets
 from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of, rule_areas, screw_gap, is_screw, in_box
 
@@ -1474,6 +1475,7 @@ def run(argv):
     except ImportError:
         die("pcbnew 를 불러오지 못함 (KiCad 내장 python 으로 실행: kpaths.py 의 python 줄)")
     try:
+        kpaths.quiet()
         b = pcbnew.LoadBoard(path)
     except Exception as e:
         die("보드를 열지 못함: %s (%s)" % (path, e))

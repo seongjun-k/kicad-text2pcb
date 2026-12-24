@@ -13,6 +13,7 @@
 # 종료 코드: 0 허용 안 / 1 온도 상승이나 전압 강하 초과, 이어지지 않은 경로 / 2 실행 못 함 (numpy나 pcbnew 없음, 인자 오류)
 # 실행한 인자는 보드 폴더의 current.json 에 적어 두고, gate.py 가 같은 경로로 다시 돌림
 import sys, os, re, json, math, argparse
+import kpaths
 
 try:
     import numpy as np
@@ -392,6 +393,7 @@ def main(argv):
         die('pcbnew 없음, KiCad 내장 python("$KPY")으로 실행')
     try:
         text = open(a.board, encoding="utf-8").read()
+        kpaths.quiet()
         b = pcbnew.LoadBoard(a.board)
     except OSError as e:
         die("보드를 열 수 없음: %s" % e)

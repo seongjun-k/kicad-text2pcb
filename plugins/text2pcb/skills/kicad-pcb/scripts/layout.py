@@ -20,6 +20,7 @@
 # silk, pins 는 저장할 때 바로 전 파일을 X.kicad_pcb.bak 으로 남긴다
 # 설계값은 design-defaults.json 에 있고, 보드 파일과 같은 폴더의 design-rules.json 이 있으면 최상위 키 단위로 덮어씀
 import sys, os, re, math, json, shutil
+import kpaths
 from gate import POWER_FET, POWER_NAME
 
 try:
@@ -109,13 +110,29 @@ def outline(fp):  # 몸체 + 패드 범위
     return (min(r[0] for r in rs), min(r[1] for r in rs), max(r[2] for r in rs), max(r[3] for r in rs))
 
 
-def farad(v):
-    m = re.match(r"([\d.]+)\s*([pnuµm]?)", v.replace(",", "."))
-    return float(m[1]) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1}[m[2]] if m else None
+def farad(v):  # "100nF", "4u7", "u1", "100NF", "C_100n_0402" 를 읽음. 못 읽은 커패시터는 디커플링 검사에서 조용히 빠지므로 넓게 받음
+    m = re.search(r"(?:^|[_\s])(\d*\.?\d*)\s*([pnuµμ])(\d*)(?=F|[_\s/]|$)", v.replace(",", "."), re.I)
+    if m and (m[1].strip(".") or m[3]):
+        return float((m[1] or "0") + ("." + m[3] if m[3] else "")) * {"p": 1e-12, "n": 1e-9}.get(m[2].lower(), 1e-6)
+    m = re.match(r"([\d.]+)\s*([pnuµμm]?)", v.replace(",", "."), re.I)
+    return float(m[1]) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "m": 1e-3, "": 1}[m[2].lower()] if m else None
 
 
 def is_hole(f):
-    return re.match(r"^H\d", f.GetReference()) or "MountingHole" in str(f.GetFPID().GetLibItemName())
+    return re.match(r"^H\d", f.GetReference()) or re.search(r"MountingHole(?!s)", str(f.GetFPID().GetLibItemName()))  # D-sub 이름의 MountingHolesOffset 은 구멍이 아님
+
+
+def is_part(f):  # 로고, 글자 그림, 모듈 윤곽처럼 패드도 3D 모델도 없는 풋프린트는 부품이 아님
+    return bool(len(f.Pads()) or len(f.Models()))
+
+
+def ink(t):  # 글자 획이 실제로 차지하는 상자. GetBoundingBox 는 사방 0.13~0.16mm 넓어 닿지 않은 글자도 겹침으로 셈
+    ps = pcbnew.SHAPE_POLY_SET()
+    t.TransformTextToPolySet(ps, 0, pcbnew.FromMM(0.01), pcbnew.ERROR_INSIDE)
+    return box(ps.BBox() if ps.OutlineCount() else t.GetBoundingBox())
+
+
+OWN_TOL = 0.3  # [mm] 글자가 남의 부품에 이만큼 더 가까울 때만 소속 혼동으로 봄 (임의 값, 차이가 이보다 작으면 눈으로 구별되지 않음)
 
 
 def silk_art(fps):  # 부품에 그려진 실크 선·1번 핀 표시 (글자 제외)
@@ -257,7 +274,7 @@ def esd_far(parts, limit, power):  # 커넥터에서 먼 ESD 보호 소자 [(참
         for n, a in pads:
             if "GND" in n.upper() or POWER_NAME.match(n) or power.match(n.lstrip("/").upper()):
                 continue
-            to = [math.dist(a, q) for o, (_, ps) in parts.items() if re.match(r"(J|P|CN|USB)\d", o) for m, q in ps if m == n]
+            to = [math.dist(a, q) for o, (_, ps) in parts.items() if re.match(r"(J|P|CN|USB|SW|S)\d", o) for m, q in ps if m == n]
             if to:
                 ds.append((min(to), n))
         if ds and max(ds)[0] > limit:
@@ -438,7 +455,7 @@ def check(b):
     for h in [f for f in fps if is_hole(f)]:
         hx, hy = mm(h.GetPosition().x), mm(h.GetPosition().y)
         for f in fps:
-            if not is_hole(f) and dist(C[f.GetReference()], hx, hy) < K["hole_keep_mm"]:
+            if not is_hole(f) and is_part(f) and "Fiducial" not in f.GetFPIDAsString() and dist(C[f.GetReference()], hx, hy) < K["hole_keep_mm"]:
                 bad.append(("배치 장착 구멍", "%s: 장착 구멍 %s 중심에서 %.1fmm, %.1fmm 밖이어야 나사머리가 닿지 않음" % (f.GetReference(), h.GetReference(), dist(C[f.GetReference()], hx, hy), K["hole_keep_mm"])))
 
     # 실크: 참조 문자 + "역할 REF" 글자는 부품 이름표, 나머지 글자는 장애물
@@ -447,17 +464,18 @@ def check(b):
     for name, t in texts + [(t.GetText(), t) for t in silk_texts(b)]:
         if mm(t.GetTextHeight()) < K["silk_h_mm"] - 1e-3 or mm(t.GetTextThickness()) < K["silk_w_mm"] - 1e-3:
             bad.append(("실크 글자 규격", "'%s': 글자 %.2f/%.2fmm(높이/선폭), %.2f/%.2fmm 이상이어야 제조사가 또렷이 인쇄함" % (name, mm(t.GetTextHeight()), mm(t.GetTextThickness()), K["silk_h_mm"], K["silk_w_mm"])))
-        if round(t.GetTextAngleDegrees()) % 360 in (180, 270):
-            bad.append(("실크 글자 방향", "'%s': %d° 글자, 0° 또는 90°여야 한 방향으로 읽힘" % (name, round(t.GetTextAngleDegrees()) % 360)))
+        ang = round(t.GetDrawRotation().AsDegrees()) % 360  # 저장된 각도가 180/270 이어도 "읽기 방향 유지" 글자는 0/90 으로 그려짐
+        if ang in (180, 270):
+            bad.append(("실크 글자 방향", "'%s': %d° 글자, 0° 또는 90°여야 한 방향으로 읽힘" % (name, ang)))
     # 글자마다 면(True = 뒷면)을 붙이고, 패드, 몸체, 실크 선, 다른 글자와는 같은 면끼리만 비교함
     back = {f.GetReference() for f in fps if f.IsFlipped()}
     for f in fps:
         r = f.Reference()
         if r.IsVisible() and r.GetLayer() in SILK:
-            labels.append((f.GetReference(), box(r.GetBoundingBox()), r.GetLayer() == pcbnew.B_SilkS))
+            labels.append((f.GetReference(), ink(r), r.GetLayer() == pcbnew.B_SilkS))
     for t in silk_texts(b):
         last = t.GetText().split()[-1] if len(t.GetText().split()) > 1 else ""  # "역할 REF" 만 부품 이름표. 한 단어 글자(핀 이름표 D2 등)는 같은 이름 부품이 있어도 아님
-        it = (last if last in C else t.GetText(), box(t.GetBoundingBox()), t.GetLayer() == pcbnew.B_SilkS)
+        it = (last if last in C else t.GetText(), ink(t), t.GetLayer() == pcbnew.B_SilkS)
         (labels if last in C else others).append(it)
     shown = {(o, bk) for o, _, bk in labels}
     for f in fps:  # 누르는 부품(SW*)은 부품과 같은 면에 참조 문자나 "역할 REF" 글자가 보여야 함 (누르는 쪽에서 읽힘)
@@ -471,9 +489,9 @@ def check(b):
         wrong = m2_backwards({p.GetNumber(): (mm(p.GetPosition().x), mm(p.GetPosition().y)) for p in f.Pads()}, holes)
         if wrong:
             bad.append(("M.2 소켓 방향", "%s: 카드가 고정 구멍 %s 의 반대쪽으로 나감, 소켓을 180° 돌려야 카드를 끼울 수 있음" % (f.GetReference(), " ".join(wrong))))
-    pads = [(f.GetReference(), box(p.GetBoundingBox()), p.IsOnLayer(pcbnew.F_Cu), p.IsOnLayer(pcbnew.B_Cu)) for f in fps for p in f.Pads()]
-    B = {f.GetReference(): body(f) for f in fps if not is_hole(f)}
-    O = {f.GetReference(): outline(f) for f in fps if not is_hole(f)}
+    pads = [(f.GetReference(), box(p.GetBoundingBox()), p.IsOnLayer(pcbnew.F_Mask), p.IsOnLayer(pcbnew.B_Mask)) for f in fps for p in f.Pads()]  # 마스크로 덮인 패드는 납땜하지 않음
+    B = {f.GetReference(): body(f) for f in fps if not is_hole(f) and is_part(f)}
+    O = {f.GetReference(): outline(f) for f in fps if not is_hole(f) and is_part(f)}
     art = silk_art(fps)
     on_side = lambda fcu, bcu, s: bcu if s else fcu
     ps, m = board_poly(b), K["board_margin_mm"]
@@ -495,7 +513,7 @@ def check(b):
                 bad.append(("실크 선 근접", "%s: %s 의 실크 선, 표시와 %.2fmm 안, %.2fmm 밖이어야 글자와 선이 섞이지 않음" % (o, r, K["silk_art_gap_mm"], K["silk_art_gap_mm"]))); break
         same = [r for r in O if (r in back) == s]
         near = min(same, key=lambda r: dist(O[r], x, y)) if same else o
-        if near != o and o in O and dist(O[near], x, y) < dist(O[o], x, y):
+        if near != o and o in O and dist(O[near], x, y) + OWN_TOL < dist(O[o], x, y):
             bad.append(("실크 소속 혼동", "%s: %s 에 더 가까움, 자기 부품에 가장 가까워야 소속이 분명함" % (o, near)))
     # 부품 이름표가 아닌 글자(기능 이름, 보드 이름)도 같은 면의 패드와 몸체에 가려지면 안 됨
     for name, R, s in others:
@@ -737,6 +755,9 @@ def selftest():
             assert False
         except ValueError:
             pass
+    for v, f in (("100nF", 1e-7), ("4u7", 4.7e-6), ("u1", 1e-7), ("100NF", 1e-7), ("C_100n_0402", 1e-7), ("10uF 25V", 1e-5), ("0.1uF/50V", 1e-7), ("100n50V", 1e-7), ("2.2 uF", 2.2e-6), ("22p", 2.2e-11)):
+        assert abs(farad(v) / f - 1) < 1e-6, (v, farad(v))
+    assert farad("DNP") is None and farad("CL10A106KP8NNNC") is None
     assert IC_REF.match("U1") and IC_REF.match("X1") and not IC_REF.match("USB1") and not IC_REF.match("J1")
     # 5) 위반 출력: 종류별 개수 한 줄 + 처음 SHOW 개 + "외 N건"
     out = report([("가", "항목%d" % i) for i in range(SHOW + 2)] + [("나", "하나")])
@@ -822,6 +843,7 @@ if __name__ == "__main__":
     try:
         K.update(load_cfg(os.path.dirname(os.path.abspath(a[1]))))
         args = parse_silk(a) if a[0] == "silk" else parse_pins(a) if a[0] == "pins" else None
+        kpaths.quiet()
         b = pcbnew.LoadBoard(a[1])
     except (ValueError, OSError, RuntimeError) as ex:
         die("실행 못 함: %s" % ex)

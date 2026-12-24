@@ -249,6 +249,7 @@ def run_board(plan, path, check_only, replace):
     except ImportError:
         die("pcbnew 를 불러오지 못함 (KiCad 내장 python 으로 실행: kpaths.py 의 python 줄)")
     try:
+        kpaths.quiet()
         b = pcbnew.LoadBoard(path)
     except Exception as e:
         die("보드를 열지 못함: %s (%s)" % (path, e))

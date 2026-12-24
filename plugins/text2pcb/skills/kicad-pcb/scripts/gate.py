@@ -6,7 +6,7 @@
 #   세부는 <프로젝트 폴더>/gate.json (검사마다 target·checked·excluded·violations 네 수와 위반 항목)
 #   종료 코드: 0 통과, 1 위반 또는 통과 아님 항목 있음, 2 실행 못 함(입력 오류, 모든 검사가 SKIPPED)
 #   전기·제조 검토(kicad-happy)는 review.py 가 맡아 여기서 부르지 않음
-import sys, os, re, json, shutil, tempfile, subprocess
+import sys, os, re, json, shutil, signal, tempfile, subprocess
 from pathlib import Path
 import kpaths, drc
 
@@ -49,8 +49,8 @@ def verdict(checks, zones=()):
 #    USB_DP/DN(DM), D+/D-, ETH_TXP/TXN, RX+/RX-, CLK_P/CLK_N, MIPI_D0P/D0N.
 #    BAT+/BAT-, VIN+/VIN-, VREF+/-, IN+/IN-, VOUTP/VOUTN 같은 전원, 아날로그 넷은 차동쌍이 아님
 #    BAT_P/BAT_N, ISH1_P/ISH1_N(션트), SW_P/SW_N, IN1_P/IN1_N, CFLY_P/CFLY_N 처럼 전원, 전류 감지, 아날로그 이름 뒤의 _P/_N 도 뺌 (2026-12-23 과제 보드에서 확인)
-ANALOG_RE = re.compile(r"(^|_)(V?(BAT|IN|OUT|REF)|PV|SW|I?SH|I?SN?S|I?SENSE|SHUNT|CS|CSA|C?FLY|AIN|LC|SIG|AMP|MIC|SPK)\d*_$")
-DIFF_RE = re.compile(r"^(.*(?:(?:^|_|USB)D\d?|TX\d?|RX\d?|CLK|_))([PNM+-])$")
+ANALOG_RE = re.compile(r"(^|[_/.])(V?(BAT|IN|OUT|REF)|PV|SW|I?SH|I?SN?S|I?SENSE|SHUNT|CS|CSA|C?FLY|AIN|LC|SIG|AMP|MIC|SPK|TEMP)\d*_$")
+DIFF_RE = re.compile(r"^(.*(?:(?:^|[_/.]|USB)D\d?|TX\d?|RX\d?|CLK|_))([PNM+-])$")
 
 
 def diff_pair_nets(names):
@@ -74,10 +74,20 @@ def diff_pairs(names):
 
 
 # 5. 외부 명령을 돌려 (종료 코드, 표준출력, 표준오류) 를 돌려주는 함수, 실행 못 하면 OSError
-def sh(cmd, cwd=None):
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       cwd=cwd, timeout=RUN_TIMEOUT)
-    return r.returncode, r.stdout, r.stderr
+#    제한 시간을 넘기면 손자 프로세스까지 끊음 (kce 가 띄운 KiCad python 이 남아 쌓이는 것을 막음)
+def sh(cmd, cwd=None, limit=None):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                         cwd=cwd, start_new_session=os.name != "nt")
+    try:
+        out, err = p.communicate(timeout=limit or RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    return p.returncode, out, err
 
 
 # 6. kce --json 호출: JSON 또는 RuntimeError(이유 한 줄)
@@ -506,6 +516,12 @@ def selftest():
     assert judge("a", 5, 0, 0)["status"] == NOCOV and judge("a", 5, 3, 0)["excluded"] == 2
     assert diff_pairs(["/USB_DP", "USB_DN", "D+", "D-", "VBUS", "GND", "EN", "VIN", "CLK_P", "CLK_n", "+3V3", "RX+", "TX-"]) == ["CLK_", "D", "USB_D"]
     assert diff_pairs(["/ETH_TXP", "/ETH_TXN"]) == ["ETH_TX"]
+    assert diff_pairs(["/BMS/SHUNT_P", "/BMS/SHUNT_N", "/Fan/TEMP_P", "/Fan/TEMP_N", "/port/D+", "/port/D-"]) == ["port/D"]
+    try:
+        sh([sys.executable, "-c", "import subprocess, sys; subprocess.run([sys.executable, '-c', 'import time; time.sleep(30)'])"], limit=2)
+        assert False, "제한 시간이 걸리지 않음"
+    except subprocess.TimeoutExpired:
+        pass
     assert diff_pairs(["SCL", "SDA", "Net-(U1A-K)", "unconnected-(P5-Pad1)", "P", "N"]) == []
     assert diff_pairs(["BAT+", "BAT-", "IN+", "IN-", "VOUTP", "VOUTN", "/LED_EN", "/LED_EP", "VREF+", "VREF-", "LED_RED+", "LED_RED-"]) == []
     assert diff_pairs(["SW_N", "SW_P", "MIPI_D0P", "MIPI_D0N", "/HDMI_CLK+", "/HDMI_CLK-", "CLK_P", "CLK_n"]) == ["CLK_", "HDMI_CLK", "MIPI_D0"]

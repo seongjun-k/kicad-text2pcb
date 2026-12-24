@@ -10,6 +10,15 @@ MIN_MAJOR = 10  # 플러그인은 KiCad 10 이상 기준, 그보다 낮은 버�
 WIN, MAC = sys.platform.startswith("win"), sys.platform == "darwin"
 
 
+# 0. 보드에 쓴 글꼴이 PC 에 없을 때 뜨는 KiCad 알림 창을 stderr 로 돌리는 함수. 창은 닫을 때까지 스크립트를 멈춤 (공개 보드 44장 중 4장)
+def quiet():
+    try:
+        import wx
+        wx.Log.SetActiveTarget(wx.LogStderr())
+    except Exception:  # wx 가 없는 python 에서는 창도 뜨지 않음
+        pass
+
+
 # 1. base 아래의 숫자 버전 폴더를 높은 순으로 돌려주는 함수 ("10.10" > "10.9" 가 되게 정수 튜플로 비교)
 def versions(base):
     out = []
