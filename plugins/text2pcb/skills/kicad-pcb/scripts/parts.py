@@ -574,13 +574,13 @@ if __name__ == "__main__":
         sys.exit(bomdata(rest[0], rest[rest.index("-o") + 1]))
     elif cmd == "ds":
         out = Path(rest[rest.index("--out") + 1]) if "--out" in rest else db_root() / "datasheets"
-        mpn = rest[0]
-        if re.fullmatch(r"C\d+", mpn):  # LCSC 번호는 데이터시트 검색에 안 걸리므로 품번으로 바꿈
+        mpn, link = rest[0], ""
+        if re.fullmatch(r"C\d+", mpn):  # 그 번호에 붙은 문서를 먼저 받음. 품번으로만 찾으면 같은 이름의 다른 회사 문서가 옴 (SM712 등)
             c = lcsc_info(mpn)
             if c:
-                mpn = c["mfr"]
+                mpn, link = c["mfr"], c.get("ds", "")
                 print("%s = %s" % (rest[0], mpn))
-        f, url = get_datasheet(mpn, out)
+        f, url = get_datasheet(mpn, out, link)
         print(f if f else "다운로드 실패", url)
     elif cmd == "price":
         print(octopart_summary(rest[0]) or "건너뜀(Orca 없음): Octopart 가격 비교")

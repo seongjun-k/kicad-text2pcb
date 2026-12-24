@@ -296,26 +296,42 @@ def entry_side(f):  # 커넥터 입구가 향한 변 이름, 모르거나 뒷면
     return None if d is None else place.SIDE_KO[place.SIDES[d]]
 
 
+FLEX = re.compile(r"FFC|FPC|AFC\d|FH\d\d", re.I)  # 필름 케이블 커넥터: 케이블이 휘고 보드 구멍으로도 지나가므로 보드 변에 붙일 필요가 없음
+
+
+def cut_dist(c, ps):  # 사각형 c 에서 가장 가까운 외곽선(안쪽 구멍 포함)까지 거리 [mm]. 모서리를 깎은 보드와 구멍 옆 커넥터는 바깥 사각형까지 재면 실제보다 멂
+    out = []
+    for o in range(ps.OutlineCount()):
+        for r in [ps.Outline(o)] + [ps.Hole(o, h) for h in range(ps.HoleCount(o))]:
+            v = [(mm(r.CPoint(i).x), mm(r.CPoint(i).y)) for i in range(r.PointCount())]
+            for a, q in zip(v, v[1:] + v[:1]):
+                n = int(math.dist(a, q) / 0.1) + 1
+                out += [dist(c, a[0] + (q[0] - a[0]) * i / n, a[1] + (q[1] - a[1]) * i / n) for i in range(n)]
+    return min(out, default=float("inf"))
+
+
 def check(b):
     bad = []
     e = box(b.GetBoardEdgesBoundingBox())
     fps = list(b.GetFootprints())
     C = {f.GetReference(): court(f) for f in fps}
     edge_parts, power = re.compile(K["edge_parts"]), re.compile(K["power_net"])
-    side = {}
+    side, ps = {}, board_poly(b)
     for f in fps:
         ref, c = f.GetReference(), C[f.GetReference()]
         gaps = {"왼쪽": c[0] - e[0], "위": c[1] - e[1], "오른쪽": e[2] - c[2], "아래": e[3] - c[3]}
         s = min(gaps, key=gaps.get)
         if edge_parts.match(ref):
             side[ref] = s
-            if gaps[s] > K["edge_gap_mm"] + 0.005:  # 1.00mm 로 놓은 부품이 반올림으로 걸리지 않게 함
+            if FLEX.search(f.GetFPIDAsString()):
+                pass
+            elif gaps[s] > K["edge_gap_mm"] + 0.005 and (ps is None or cut_dist(c, ps) > K["edge_gap_mm"] + 0.005):  # 1.00mm 로 놓은 부품이 반올림으로 걸리지 않게 함
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), %.1fmm 안이어야 꽂거나 누를 수 있음" % (ref, gaps[s], s, K["edge_gap_mm"])))
             elif gaps[s] < K["edge_inset_mm"] - 1e-6 and inset_part(ref, f.GetFPIDAsString()):
                 bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), 버튼과 핀 헤더는 %.1fmm 이상 안쪽이어야 기판 분리 때 손상되지 않음" % (ref, gaps[s], s, K["edge_inset_mm"])))
             else:
                 d = entry_side(f)
-                if d and gaps[d] > K["edge_gap_mm"]:
+                if d and gaps[s] <= K["edge_gap_mm"] + 0.005 and gaps[d] > K["edge_gap_mm"]:
                     bad.append(("배치 커넥터 방향", "%s(%s): 입구가 %s 변을 향하는데 그 변까지 %.1fmm(붙어 있는 변은 %s), 입구 쪽이 변에 닿게 돌려야 케이블이나 카드를 꽂을 수 있음" % (ref, f.GetFPIDAsString().split(":")[-1], d, gaps[d], s)))
         elif gaps[s] < K["edge_inset_mm"] - 1e-6 and not is_hole(f) and not any(z.GetIsRuleArea() for z in f.Zones()):  # 안테나 모듈은 일부러 변 밖으로 냄
             bad.append(("배치 가장자리", "%s: 가장자리에서 %.2fmm(가까운 변 %s), %.1fmm 이상 안쪽이어야 기판 분리 때 손상되지 않음(가장자리 부품이 아니면 3mm 안쪽)" % (ref, gaps[s], s, K["edge_inset_mm"])))
@@ -323,7 +339,6 @@ def check(b):
             bad.append(("배치 뒷면", "%s: 뒷면 SMD, 윗면이어야 JLC 단면 조립으로 주문됨(양면 조립이 꼭 필요하면 design-rules.json 에 bottom_smd: true 와 이유)" % ref))
         if f.GetOrientationDegrees() % 90:
             bad.append(("배치 회전", "%s: 회전 %.1f°, 90° 배수여야 부품 정렬과 배선이 단순함" % (ref, f.GetOrientationDegrees())))
-    ps = board_poly(b)
     ring = [(mm(ps.Outline(0).CPoint(i).x), mm(ps.Outline(0).CPoint(i).y)) for i in range(ps.Outline(0).PointCount())] if ps and ps.OutlineCount() else []
     for f in fps:
         d = lip_gap(f, ring) if edge_parts.match(f.GetReference()) else None
@@ -742,6 +757,7 @@ def selftest():
         assert set(cfg) - {"_설명"} == set(cfg["_설명"]), set(cfg) ^ set(cfg["_설명"])
         re.compile(cfg["edge_parts"]); re.compile(cfg["power_net"])
         assert cfg["edge_inset_mm"] < cfg["edge_gap_mm"]
+        assert FLEX.search("Connector_FFC-FPC:Hirose_FH12-40S-0.5SH_1x40-1MP_P0.50mm_Horizontal") and not FLEX.search("Connector_JST:JST_GH_SM06B-GHS-TB_1x06-1MP_P1.25mm_Horizontal")
         assert inset_part("SW1", "Button_Switch_SMD:SW_SPST_TL3342") and not inset_part("SW1", "Button_Switch_SMD:SW_SPST_EVQP7A_SideActuated")
         assert not inset_part("SW1", "Button_Switch_SMD:SW_SPDT_Shouhan_MSK12C02") and inset_part("SW1", "Button_Switch_SMD:SW_SPDT_CK_JS102011SAQN")
         assert inset_part("J2", "Connector_PinHeader_2.54mm:PinHeader_1x20_P2.54mm_Vertical") and not inset_part("J1", "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12")

@@ -91,7 +91,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         pkg = os.path.join(tmp, "pkg")   # kce 는 기존 폴더를 덮어쓰지 않으므로 새 경로를 줌
         # DRC 오류도 JSON 에 개수를 남기게 허용하고 판정은 여기서 한다
-        r = subprocess.run(["kce", "--json", "-p", proj, "fab", "package", "--preset", "jlcpcb", "--allow-drc-errors", "-o", pkg],
+        fix = os.path.join(proj if os.path.isdir(proj) else os.path.dirname(proj), "cpl-rotation.json")
+        r = subprocess.run(["kce", "--json", "-p", proj, "fab", "package", "--preset", "jlcpcb", "--allow-drc-errors", "-o", pkg]
+                           + (["--rotation-fix", fix] if os.path.isfile(fix) else []),
                            capture_output=True, text=True, encoding="utf-8")
         res = kpaths.kce_json(r.stdout, r.stderr)
         if not isinstance(res, dict):
