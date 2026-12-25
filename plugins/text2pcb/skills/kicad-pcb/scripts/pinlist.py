@@ -115,7 +115,26 @@ def guards(xml):
     return "\n".join(["\n# 보호 소자 뒤에 걸린 부품"] + out) + "\n" if out else ""
 
 
+# IC 하나의 전원 핀과 커패시터(시험점)만 있는 넷 목록. 내부 레귤레이터 출력이면 맞지만 밖에서 주는 전원 핀이면 공급이 빠진 것이고, 핀 종류가 passive 인 심벌은 ERC 가 못 잡음
+SUPPLY = re.compile(r"(A|D|P|IO|OV|T|CP)?(VCC|VDD|VIN|VBAT|VSUP|VS)[A-Z0-9/.+-]*")
+
+
+def capfed(xml):
+    out = []
+    for net in ET.fromstring(xml).iter("net"):
+        ic = [n for n in net.iter("node") if re.match(r"(U|IC)\d", n.get("ref"))]
+        rest = {n.get("ref") for n in net.iter("node")} - {n.get("ref") for n in ic}
+        if len({n.get("ref") for n in ic}) != 1 or not rest or not all(re.match(r"(C|TP)\d", r) for r in rest):
+            continue
+        out += ["- %s 핀 %s [%s] (%s): 커패시터에만 이어짐. 데이터시트에서 내부 레귤레이터 출력인지 확인하고, 밖에서 주는 전원이면 그 전원에 이을 것" % (n.get("ref"), n.get("pin"), n.get("pinfunction"), net.get("name"))
+                for n in ic if n.get("pintype") != "power_out" and SUPPLY.fullmatch((n.get("pinfunction") or "").upper().split("_")[0])]
+    return "\n".join(["\n# 공급원이 없는 전원 핀 확인 목록"] + sorted(out)) + "\n" if out else ""
+
+
 def selftest():
+    f = capfed('<e><net name="/V"><node ref="U1" pin="K9" pinfunction="VDDF_K9" pintype="passive"/><node ref="C1" pin="1"/></net><net name="+3V3"><node ref="U1" pin="E6" pinfunction="VCC_E6"/><node ref="U2" pin="5" pinfunction="VOUT"/>'
+               '<node ref="C2" pin="1"/></net><net name="/F"><node ref="U1" pin="2" pinfunction="FB_2"/><node ref="C3" pin="1"/></net></e>')
+    assert "U1 핀 K9" in f and f.count("\n- ") == 1 and capfed("<e/>") == "", f
     xml = """<export><components><comp ref="U10"><value>B</value><footprint>L:B</footprint><property name="dnp"/></comp>
       <comp ref="U2"><value>PHY</value><footprint>L:QFN</footprint><fields><field name="MPN">LAN8720A</field><field name="X">y</field></fields></comp></components>
       <nets><net name="/MDIO"><node ref="U2" pin="12" pinfunction="MDIO" pintype="bidirectional"/><node ref="U10" pin="1"/></net>
@@ -168,7 +187,7 @@ def main(a):
         if not os.path.isfile(x):
             die("넷리스트 내보내기 실패: %s" % (r.stderr or r.stdout).strip()[-200:])
         x = Path(x).read_text(encoding="utf-8")
-        t, g = table(x), names(x) + orders(x, parts.lcsc_rows) + guards(x)
+        t, g = table(x), names(x) + orders(x, parts.lcsc_rows) + guards(x) + capfed(x)
     out = Path(a[2]) if a[1:] else p.parent / "review-pins.md"
     out.write_text(t + g, encoding="utf-8")
     print("%s: 부품 %d개" % (out, t.count("\n## ") + t.startswith("## ")) + g)
