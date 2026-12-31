@@ -37,6 +37,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 - Rail list: source, regulator, max load, loss P = (Vin − Vout) × I. SOT-23 LDO up to about 0.3W, SOT-223 about 1W. For a Wi-Fi/BLE module the max load is the supply current its datasheet asks for, not the average (ESP32-S3-MINI-1: at least 0.5A, Table 6-2), so 5V to 3.3V loses about 0.85W: pick a SOT-223 LDO or a buck already at part selection (two ESP32 showcase runs picked a SOT-23-5 LDO; one failed the thermal review and had to swap it after routing).
 - Junction temperature of every part that dissipates over about 0.5 W (motor and stepper drivers, regulators, amplifiers, and every FET or diode in series with the main current: reverse-battery, ideal diode, load switch): 50 °C ambient + datasheet loss at the **continuous** current x RthJA must stay under the operating limit, with several such parts on one board counted together. The maximum current on the front page is often a short-time value: a stepper board recommended 1.4 A RMS per axis for a TMC2209 (2.8 W x 30 K/W, 134 °C, limit 125 °C). For a FET take R_DS(on) at the hot end of its curve (about 1.8x the 25 °C value at 150 °C). Otherwise write a lower continuous current, or a heatsink with airflow, into design-spec and the report, naming each part it holds: a 20 A charger listed a heatsink for three TO-220 parts and left out the fourth, the reverse-battery FET, which has no stable temperature below 175 °C without one.
 - For a regulator set by a divider, compute Vout = Vref × (1 + R1/R2) with the datasheet Vref and match it to the rail name. For a load several amps away across the board (M.2 socket, module), take the lowest Vref and resistor tolerance, subtract the copper drop from the sense point to the load, and compare with the load's lower limit: 3.278V nominal ended at 3.11V at an M.2 socket that needs 3.135V. Raise the divider a little or sense at the load.
+- Corner margins, written into design-spec with their inputs: LDO headroom, converter maximum against its output limit and overvoltage threshold, enable delays. Formulas: kicad-pcb `references/design-review.md`, Pass A item 5.
 - Places that differ from the section 1 defaults, floating CMOS inputs, 5V signals going to 3.3V-only inputs.
 - Whether the programming path (USB/UART/SWD) is actually connected.
 
@@ -46,7 +47,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 - USB D+/D-: 90Ω differential, length difference within about 1mm, no stubs, continuous GND underneath.
 - Switching regulator: per `packs/power.md` placement rules (loop area), FB trace away from inductor·SW.
 - Current trace width (1oz outer layer, about 10°C rise): 0.3mm ≈ 1A, 0.5mm ≈ 1.5A, 0.8mm ≈ 2A; above about 5A see the table in kicad-pcb `packs/power-stage.md` and run its `current.py` check. Layer changes above 0.7A (0.3mm hole) or 0.5A (0.2mm hole) use 2 or more vias.
-- Via array on thermal pads. No isolated islands in GND fill.
+- Via array on thermal pads, no via in the pads of small parts. No isolated islands in GND fill.
 - Silk: rules in kicad-pcb `references/silk.md`. No text over pads, pin 1·polarity marks visible.
 - `silk_edge_clearance` on connector·antenna silk is intended (report it with the reason). For `lib_footprint_mismatch`, compare that part against the datasheet.
 
@@ -54,7 +55,7 @@ new-board reads only the section needed per step. If the datasheet disagrees, th
 - Verdict: one of "주문 가능", "조건부(사람이 확인할 것 N개)", "아직(막는 문제 N개)".
   - "주문 가능" only when blocking issues are 0, every pin of the main IC·regulator·connector was checked against the datasheet (card page number), and all checks below were run.
   - If any part's pins were not checked or a check was skipped, use "조건부" and list them.
-- Applied rule packs (the "적용 규칙 팩" line of `gate.py`; write the power pack yourself if you read it) and the "검사 없음" zones
+- Applied rule packs (the "적용 규칙 팩" line of `gate.py`; write the power and rf-shield packs yourself if you read them) and the "검사 없음" zones
 - Check record: `gate.py` items (ERC, DRC 오류, 미연결, 연결(kce), 몸체 겹침, 외곽 밖 부품, 3D 모델, 배치, 배선 각도, 차동쌍 길이차·임피던스, 핀-패드 번호), `review.py`, and each pin check: ran/skipped/failed with the reason. Copy NO_COVERAGE·SKIPPED from `gate.json` and the "검사 없음" zones as they are. Never pass over a missed check silently.
 - Use "확인됨" (confirmed) only with datasheet or check-result evidence.
 - Split into 막는 문제 (blocking) / 고치면 좋은 것 (nice to fix) / 참고 (notes), with location (reference·net·coordinates) and the fix command.

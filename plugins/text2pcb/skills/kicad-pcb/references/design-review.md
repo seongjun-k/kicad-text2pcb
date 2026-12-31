@@ -31,7 +31,9 @@ Input: `python scripts/pinlist.py $P` writes `review-pins.md` (every part, order
    - crystal: tolerance + temperature drift + aging against the limit of the interface (EtherCAT and Ethernet: the chip's own ppm figure), and its drive level rating against what the chip delivers
    - safety and industrial 24 V inputs: they must read "off" at the leakage current and residual voltage of the output that drives them (IEC 61131-2 type 1/3: off below 5 V), not only "on" at 24 V
 5. **Power from input to load**, at the highest input, the lowest input, the lightest load and the full load:
-   - output voltage recalculated from the feedback resistors; currents added up from datasheet maxima
+   - converter output recalculated from the feedback resistors at the corners: maximum `VREF_max x (1 + R1_max / R2_min)` below the converter's output limit **and** the minimum of its overvoltage threshold (a boost set to 5.47 V nominal reached 5.71 V against a 5.5 V limit), minimum for the next line; currents added up from datasheet maxima
+   - LDO headroom at full load: lowest output of the stage before it, minus the copper drop, minus the LDO's **highest** output (tolerance included), minus its maximum dropout at that current. Below zero it drops out and passes the ripple through. The same board's notes claimed 22 mV of headroom; with the LDO's +1.5% tolerance it was -51 to -62 mV
+   - RC-delayed enables: count the shortest delay (lowest threshold, lowest RC) from the supply that settles **last**, not from the rail the RC hangs on, and compare with the datasheet minimum
    - unregulated isolated modules and PoE modules: output at light load against the next part's limit, and the module's minimum load
    - TVS clamping voltage at the expected surge against the absolute maximum of **every** part behind it, and capacitor ratings against the clamping voltage. The end of `review-pins.md` lists these parts; it follows fuses, filters, diodes and pass MOSFETs but knows only SMxJ, SMF, P4SMA, P6SMB and 1.5SMC parts, so trace other clamps yourself
    - drop across series diodes against the limit of what it feeds (HDMI and USB 5 V)
@@ -47,6 +49,6 @@ Input: `python scripts/pinlist.py $P` writes `review-pins.md` (every part, order
 1. **Can it be used**: insertion side of every connector, card and SIM socket from the drawing, with nothing in the path of the card or cable; mounting hole distance of plug-in cards (M.2) from the socket drawing; height under plug-in modules.
 2. **What the user reads**: polarity and pin names printed next to terminals, on the side the user sees, in the same order as the pads. (Four thermocouple terminals were printed the wrong way round.)
 3. **Power path**: follow each supply from connector to load through every trace, pour and via; report the narrowest neck, the via count and the voltage drop from `scripts/current.py` (`--grid 0.1` for traces under 0.3 mm).
-4. **Isolation**: smallest copper distance between the two sides in every layer and between layers, including test points, the area under the isolating module, and mounting holes that a metal screw would bridge.
+4. **Isolation**: smallest copper distance between the two sides in every layer and between layers, including test points, the area under the isolating module, and mounting holes that a metal screw would bridge or that tie an isolated area or the case to GND through a plated pad.
 5. **Datasheet layout figure** of each converter, crystal, RF module and sensor: compare positions and distances.
 6. **Fast and sensitive signals**: reference plane, return vias at layer changes, pair skew against the chip vendor's limit, ESD part first after the connector.

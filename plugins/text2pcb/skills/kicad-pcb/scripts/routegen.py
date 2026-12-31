@@ -58,7 +58,7 @@
 # 보드 파일은 고치지 않는다(삽입은 route.py). 못 만든 연결은 손으로 그림. 그 줄 끝 "막는 넷:" 은 다른 경로를 비용으로 피한 격자 탐색 경로가 지나는 다른 넷
 # 종료 코드: 0 모두 생성 / 1 일부 연결·팬아웃 못 만듦 / 2 실행 못 함
 import sys, os, json, math, re, heapq, time, hashlib
-import kpaths
+import kpaths, boardcheck
 from gate import diff_pair_nets
 from route import pt_seg, seg_seg, plan_gaps, angle_check, pick_width, die, show, edge_ok, inside, board_outline, hole_of, rule_areas, screw_gap, is_screw, in_box
 
@@ -1715,6 +1715,8 @@ def run(argv):
             d, dr = to(nc.GetViaDiameter()), to(nc.GetViaDrill())
         return round(max(d, to(ds.m_ViasMinSize)), 4), round(max(dr, to(ds.m_MinThroughDrill)), 4)
 
+    bottom = {p.m_Uuid.AsString() for p, _ in map(boardcheck.exposed_pad, b.GetFootprints()) if p}  # 작아도 gate 가 비아를 요구하는 IC 노출 패드
+
     def blocked_via(net, v, d, drill):
         if outlines and not any(inside(v, o) for o in outlines):
             return True
@@ -1728,7 +1730,7 @@ def run(argv):
         for n2, l, t, r, bt, e in near_obst(net, v[0], v[1], v[0], v[1], d / 2):
             if n2 == net:
                 # 같은 넷 패드에 걸친 비아는 납이 구멍으로 빠져 막음. 큰 패드(노출 패드, 탭) 안에 다 들어가는 비아만 허용
-                if (e.Type() == pcbnew.PCB_PAD_T and not (min(r - l, bt - t) >= FAN_IN_PAD * d
+                if (e.Type() == pcbnew.PCB_PAD_T and not ((min(r - l, bt - t) >= FAN_IN_PAD * d or e.m_Uuid.AsString() in bottom)
                                                           and l <= v[0] - d / 2 and v[0] + d / 2 <= r and t <= v[1] - d / 2 and v[1] + d / 2 <= bt)
                         and any(e.IsOnLayer(lid) and shape(e, lid).Collide(c, 0) for lid in cu)):
                     return True
@@ -1938,7 +1940,7 @@ def run(argv):
         for p in pads[n]:
             bb, c = p.GetBoundingBox(), xy(p.GetPosition())
             bw, bh = to(bb.GetWidth()), to(bb.GetHeight())
-            if (p.GetAttribute() != pcbnew.PAD_ATTRIB_SMD or min(bw, bh) < EP_MIN or bw * bh < EP_AREA or not in_box(box, c)
+            if (p.GetAttribute() != pcbnew.PAD_ATTRIB_SMD or min(bw, bh) < EP_MIN or (bw * bh < EP_AREA and p.m_Uuid.AsString() not in bottom) or not in_box(box, c)
                     or not re.match(r"^(U|IC|PS|Q)\d", p.GetParentFootprint().GetReference())):
                 continue
             d, drill = via_size(n)

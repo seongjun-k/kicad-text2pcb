@@ -1,9 +1,11 @@
 # 자동 배치 초안 — 외곽·장착 구멍·가장자리 부품·RF 모듈·IC·수동 부품 좌표를 규칙으로 정해 place.json 으로 저장하고 kce 로 적용
-# 사용: python place.py <프로젝트 폴더 또는 .kicad_pro> --size W,H [--at X,Y] [--holes 0|2|4] [--edge REF=bottom|top|left|right ...] [--keep REF,REF,...] [--keep-outline] [--dry-run]
+# 사용: python place.py <프로젝트 폴더 또는 .kicad_pro> --size W,H [--at X,Y] [--holes 0|2|4] [--edge REF=bottom|top|left|right ...] [--keep REF,REF,...] [--keep-outline] [--npth] [--dry-run]
 #       python place.py --selftest        (kce·KiCad 없이 도는 자체 점검)
 #   전제: kce pcb update 로 풋프린트가 보드에 들어와 있음(위치는 아무 데나). 규칙은 references/placement.md
 #   결과: 보드 폴더에 place.json(kce run 용, 재현용) 저장 + 적용. --dry-run 이면 파일만 저장하고 보드는 그대로
 #   --at 은 외곽 왼쪽 위(기본 100,100), --holes 는 장착 구멍 총 개수(회로도에서 온 H* 포함, 기본 4, 기존 H* 가 더 많으면 그 개수). 수치 기준은 design-defaults.json 과 design-rules.json (layout.load_cfg)
+#   모자란 구멍은 앞뒤로 구리가 드러난 도금 홀을 GND 에 붙여 보드 전용으로 만듦(회로도 일치 검사에 안 걸림). 회로도의 H*(Mechanical:MountingHole_Pad, GND)를 먼저 씀
+#   --npth 는 비도금 구멍: 절연, 고전압, 상용 전원 보드와 케이스를 GND 에서 떼는 보드
 #   --keep 은 지금 자리에 그대로 두고 장애물로만 쓰는 부품(표준 외곽 템플릿 좌표에 먼저 놓은 헤더·구멍·잭). 그대로 둔 H* 가 있으면 구멍을 새로 만들거나 옮기지 않음
 #   --keep-outline 은 이미 그린 외곽(템플릿 다각형)을 그대로 둠. --at·--size 는 그 외곽을 감싸는 사각형
 #   kce pcb place near 대신 직접 자리를 찾음: kce 는 안테나 금지영역까지 덮는 RF 모듈 코트야드를 장애물로 봐서 모듈 둘레 부품을 멀리 밀어냄
@@ -446,7 +448,7 @@ def assign_sides(parts, edge, pin, has_rf, forced, B):
 
 
 # 9. 전체 계획: kce run 용 steps 와 화면용 요약·남은 일을 만드는 함수
-def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), keep_outline=False):
+def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), keep_outline=False, npth=False):
     # edges_only 면 가장자리 부품까지만 놓고 돌려줌(크기 찾기용). keep 은 지금 자리에 두고 장애물로만 쓰는 부품(표준 외곽 템플릿 좌표의 헤더·구멍·잭)
     gap = K["place_gap_mm"]
     steps = [] if keep_outline else [["pcb", "outline", "rect", "--at", "%g,%g" % (B[0], B[1]), "--size", "%g,%g" % (B[2] - B[0], B[3] - B[1])]]
@@ -504,10 +506,17 @@ def make_plan(parts, B, n_holes, forced, K, edges_only=False, keep=frozenset(), 
     pts = [hole_clear(pt, B, K["hole_keep_mm"], walls, K["hole_keep_mm"]) for pt in pts]  # 구멍 코트야드(M3 반지름 약 3.45)가 금지영역에 닿지 않게 와셔 반지름만큼
     holes = pts + holes[len(pts):]
     free = ("H%d" % n for n in range(1, 1000) if "H%d" % n not in parts)
+    gnds = sorted({q["net"] for p in parts.values() for q in p["pads"] if is_gnd(q["net"])}, key=lambda n: (n.lstrip("/").upper() != "GND", n))
+    if len(pts) > len(old) and not npth:
+        todo.append("장착 구멍 %d개가 회로도에 없음, %s" % (len(pts) - len(old), "보드 전용 도금 홀로 만들어 %s 에 붙임. 금속 케이스에 달면 케이스가 %s 가 됨" % (gnds[0], gnds[0]) if gnds else "보드에 GND 넷이 없어 비도금으로 만듦"))
+        if len(gnds) > 1:
+            todo.append("GND 넷이 여럿(%s): 절연된 구역에 놓인 구멍은 비도금이어야 함(--npth 로 다시 실행하거나 그 구멍만 바꿈)" % ", ".join(gnds))
     for i, (hx, hy) in enumerate(pts):
         xy = "%s,%s" % (num(hx), num(hy))
         if i < len(old):
             steps.append(["pcb", "move", old[i], "--at", xy])
+        elif gnds and not npth:  # 라이브러리의 Pad_Via 풋프린트를 바로 놓으면 kce set-pad-net 이 같은 번호 패드 9개 중 하나에만 넷을 붙이므로 한 패드짜리를 씀 (kce 0.2.0). 패드 지름은 라이브러리와 같은 구멍의 2배
+            steps.append(["pcb", "hole", "--at", xy, "--drill", num(K["hole_drill_mm"]), "--pad", num(2 * K["hole_drill_mm"]), "--net", gnds[0], "--ref", next(free)])
         elif K["hole_drill_mm"] == 3.2:  # M3 는 라이브러리 풋프린트(라이브러리 링크 유지). kce pcb hole 은 링크 없는 보드 전용 풋프린트를 만듦
             steps.append(["pcb", "add-footprint", "MountingHole:MountingHole_3.2mm_M3", "--ref", next(free), "--at", xy])
         else:
@@ -759,7 +768,9 @@ def selftest():
     plan = make_plan(parts, B, 4, {}, K)
     pl = plan["placed"]
     assert not plan["fail"] and not plan["rest"] and set(pl) == {"U1", "U2", "U3", "J1", "J3", "SW1", "C1", "C2", "C3", "R1", "R2"}, plan["todo"]
-    assert plan["steps"][0][:3] == ["pcb", "outline", "rect"] and sum(1 for s in plan["steps"] if s[1] == "move" and s[2] == "H1") == 1 and [s[4] for s in plan["steps"] if s[1] == "add-footprint"] == ["H2", "H3", "H4"]
+    assert plan["steps"][0][:3] == ["pcb", "outline", "rect"] and sum(1 for s in plan["steps"] if s[1] == "move" and s[2] == "H1") == 1 and [s[-3:] for s in plan["steps"] if s[1] == "hole"] == [["GND", "--ref", "H%d" % n] for n in (2, 3, 4)]
+    assert [s[4] for s in make_plan(parts, B, 4, {}, K, npth=True)["steps"] if s[1] == "add-footprint"] == ["H2", "H3", "H4"]  # 비도금은 라이브러리 풋프린트
+    assert any("절연된 구역" in t for t in make_plan({**parts, "U9": dict(parts["U2"], ref="U9", pads=[dict(parts["U2"]["pads"][0], net="GND_ISO")])}, B, 4, {}, K)["todo"])
     refs = sorted(pl)
     for i, a in enumerate(refs):
         for r in refs[i + 1:]:
@@ -771,7 +782,7 @@ def selftest():
     # 9-1) 회로도에서 온 H1·H2 가 있으면 --holes 0 이어도 둘 다 모서리로 옮기고 새로 만들지 않음
     p2 = dict(parts, H2=dict(parts["H1"], ref="H2"))
     st = make_plan(p2, B, 0, {}, K)["steps"]
-    assert sorted(s[2] for s in st if s[1] == "move" and s[2].startswith("H")) == ["H1", "H2"] and not any(s[1] == "add-footprint" for s in st)
+    assert sorted(s[2] for s in st if s[1] == "move" and s[2].startswith("H")) == ["H1", "H2"] and not any(s[1] in ("add-footprint", "hole") for s in st)
     # 9-2) 변이 짧아 가장자리 부품을 못 놓으면 fit_size 가 모두 들어가는 크기를 찾음
     Bs = (100, 100, 155, 110)
     assert set(make_plan(parts, Bs, 0, {"J3": "left"}, K, edges_only=True)["fail"]) & {"J3", "SW1"}
@@ -786,6 +797,7 @@ def selftest():
     # 10) 인자: --edge 를 여러 번 주든 한 번에 여러 값을 주든 같음
     e = {"J1": "bottom", "J2": "right", "SW1": "left"}
     assert parse(["p", "--size", "50,40", "--edge", "J1=bottom", "--edge", "J2=right", "--edge", "SW1=left", "--holes", "2"])[1]["edge"] == e
+    assert parse(["p", "--size", "50,40", "--npth"])[1]["npth"] and not parse(["p", "--size", "50,40"])[1]["npth"]
     assert parse(["p", "--edge", "J1=bottom", "J2=right", "SW1=left", "--size", "50,40"])[1]["edge"] == e
     print("selftest 통과")
 
@@ -824,7 +836,7 @@ def apply_steps(pro, steps):  # place.json 의 steps 를 보드에 적용하고 
 
 
 def parse(a):  # (프로젝트 경로, 옵션 dict). 사용법 오류는 ValueError
-    o = dict(size=None, at=(100.0, 100.0), holes=4, edge={}, dry=False, keep=frozenset(), keep_outline=False)
+    o = dict(size=None, at=(100.0, 100.0), holes=4, edge={}, dry=False, keep=frozenset(), keep_outline=False, npth=False)
     path, i = None, 0
     while i < len(a):
         t = a[i]
@@ -832,6 +844,8 @@ def parse(a):  # (프로젝트 경로, 옵션 dict). 사용법 오류는 ValueEr
             o["dry"] = True
         elif t == "--keep-outline":
             o["keep_outline"] = True
+        elif t == "--npth":
+            o["npth"] = True
         elif t == "--keep" and i + 1 < len(a):
             o["keep"] = frozenset(x for x in a[i + 1].split(",") if x)
             i += 1
@@ -917,7 +931,7 @@ def main(a):
     bad = sorted((set(o["edge"]) | o["keep"]) - set(parts))
     if bad:
         die("실행 못 함: --edge/--keep 참조 문자가 보드에 없음(잠긴 부품, 뒷면 부품은 못 씀): %s" % ", ".join(bad))
-    plan = make_plan(parts, B, o["holes"], o["edge"], K, keep=o["keep"], keep_outline=o["keep_outline"])
+    plan = make_plan(parts, B, o["holes"], o["edge"], K, keep=o["keep"], keep_outline=o["keep_outline"], npth=o["npth"])
     lost = [r for r in plan["fail"] if r in classify(parts, K)["edge"]]
     fits = [(n, fit_size(parts, B, n, o["edge"], K, o["keep"])) for n in sorted({o["holes"], 2, 0}, reverse=True) if n <= o["holes"]] if lost and not o["keep_outline"] else []
     pj = os.path.join(os.path.dirname(pro), "place.json")

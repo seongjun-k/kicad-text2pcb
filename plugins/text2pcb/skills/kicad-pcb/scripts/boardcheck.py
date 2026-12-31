@@ -3,7 +3,7 @@
 #       python boardcheck.py --selftest              (pcbnew 없이 도는 자체 점검)
 #   outside  몸체(Fab)+패드가 보드 외곽 밖으로 나간 부품. 풋프린트의 금지영역·코트야드가 나간 것은 세지 않음
 #   angles   45° 배수가 아닌 세그먼트, 45° 넘는 꺾임, 호. 같은 넷 패드 구리 안에 묻힌 꺾임은 제외
-#   pairs    차동쌍마다 양 끝 부품의 패드에서 패드까지 최단 경로 길이 [mm] 와 길이차.
+#   pairs    차동쌍마다 양 끝 부품의 패드 중심에서 패드 중심까지 최단 경로 길이 [mm] 와 길이차.
 #            비아로 내려간 높이는 한도를 좁게 둔 쌍(diffpair_rules 의 skew_mm, USB3/PCIe/HDMI 등)에만 더함
 #            넷 전체 길이가 아님: 커넥터 핀 둘을 묶는 가지는 경로에 들지 않고 stub 으로 따로 적음
 #            한도는 design-defaults.json 의 diffpair_skew_mm (보드 폴더 design-rules.json 으로 덮어씀)
@@ -16,7 +16,10 @@
 #   pad_numbers  풋프린트별 패드 번호 목록 (번호 없는 패드 제외, 핀-패드 번호 검사용)
 #   back     뒷면에 놓인 부품 참조 목록 (gate.py 겹침 검사에서 앞뒷면 쌍을 빼는 데 씀)
 #   keepout  금지 영역(풋프린트 안의 것 포함) 수와 그 안에 놓인 선, 비아. 붓기를 허용한 보드 영역은 전력 존 보호용(packs/power-stage.md)이라 뺌
-#   ep       GND 에 붙은 IC 바닥 패드 수(checked)와 그 안의 비아가 EP_VIAS 개보다 적은 것(few)
+#   chains   직렬 커패시터(저항)로 나뉜 차동쌍을 양 끝 부품까지 합쳐 잰 길이와 길이차. 합쳐 잰 쌍은 pairs 에 chained 표시
+#   ep       GND 에 붙은 IC 바닥 패드 수(checked)와 그 안의 비아가 모자란 것(few). 4mm2 이상은 EP_VIAS 개, 작은 노출 패드는 1개
+#   vias     작은 부품 패드 안에 뚫린 비아(in_pad)와 겹쳐 뚫리는 드릴(overlap), 검사한 비아 수(checked)
+#   screws   나사 홀: 도금인데 GND 도 케이스 넷도 아닌 것(bare), 비도금(npth), 케이스 넷에 붙은 것(chassis)
 #   gnd_plane  존이 GND 하나뿐인 내층(기준면) 목록과, 그 층에 놓인 다른 넷 트랙의 넷별 길이 [mm]
 # 종료 코드: 0 실행함(위반 여부는 JSON 으로 판단) / 2 실행 못 함
 import sys, os, re, math, json, heapq, collections
@@ -80,7 +83,7 @@ def shortest(edges, src, dst):
     return None
 
 
-# 4. 한 넷의 그래프: 트랙 끝점이 노드, 비아는 층 사이를 구리 높이 차(depth {층 이름: mm}, 비어 있으면 0)로 잇고, 패드는 그 구리 안의 끝점과 길이 0 으로 이음
+# 4. 한 넷의 그래프: 트랙 끝점이 노드, 비아는 층 사이를 구리 높이 차(depth {층 이름: mm}, 비어 있으면 0)로 잇고, 패드는 그 구리 안의 끝점과 중심까지 거리로 이음
 #    shortcut: 다른 세그먼트의 중간에 닿는 T 분기는 잇지 못함(경로 없음으로 나옴). 그런 보드가 나오면 세그먼트를 쪼개 넣을 것
 def net_graph(b, name, depth):
     mm = pcbnew.ToMM
@@ -103,20 +106,43 @@ def net_graph(b, name, depth):
     return edges, nodes, total
 
 
-def pad_nodes(fp, name, nodes):  # 부품의 그 넷 패드마다 (패드 노드, [패드 구리 안의 끝점])
+def pad_nodes(fp, name, nodes):  # 부품의 그 넷 패드마다 (패드 노드, [(패드 구리 안의 끝점, 패드 중심까지 직선 거리)])
     out = []
     for p in fp.Pads():
         if p.GetNetname() != name:
             continue
         r = layout.box(p.GetBoundingBox())
+        c = layout.mid(r)
         out.append((("pad", fp.GetReference(), p.GetNumber()),
-                    [n for n in nodes if p.IsOnLayer(n[1]) and r[0] - SNAP <= n[0][0] <= r[2] + SNAP and r[1] - SNAP <= n[0][1] <= r[3] + SNAP]))
+                    [(n, math.dist(n[0], c)) for n in nodes if p.IsOnLayer(n[1]) and r[0] - SNAP <= n[0][0] <= r[2] + SNAP and r[1] - SNAP <= n[0][1] <= r[3] + SNAP]))
     return out
 
 
+# 4-0. 부품 fa 의 패드 중심에서 fb 의 패드 중심까지 한 넷의 최단 길이. 패드 안의 꺾임은 중심까지 직선으로 침
+#      (패드 안 끝점을 길이 0 으로 이으면 패드 끝에서 꺾은 선만 짧게 나와 QFN 패드에서 0.35mm 까지 어긋남)
+def pad_path(graph, name, fa, fb):
+    edges, nodes, _ = graph
+    pa, pb = pad_nodes(fa, name, nodes), pad_nodes(fb, name, nodes)
+    return shortest(edges + [(k, n, d) for k, ns in pa + pb for n, d in ns], [k for k, _ in pa], {k for k, _ in pb})
+
+
 EP_PKG = re.compile(r"[QD]FN|SON|SOP|SOIC|QFP|LFCSP", re.I)  # 바닥 패드로 열을 빼는 IC 패키지 (센서 모듈처럼 납땜을 권하지 않는 바닥 패드는 뺌)
+EP_SMALL, EP_RATIO = 1.0, 3  # 작은 노출 패드로 보는 최소 면적 [mm2] 와 그 부품 패드 면적 중앙값의 배수. 비아 1개 이상 (16개 보드의 1~4mm2 패드 8개 중 0개인 것은 ADA4930 2개뿐, 2026-12-31 측정)
+IN_PAD_AREA = 1.5  # [mm2] 이보다 작은 땜납 패드(0805 이하) 안의 비아를 잡음. 0.2mm 구멍 부피가 땜납(두께 0.12mm 의 절반)의 반을 넘는 크기
+IN_PAD_DEEP = 0.05  # [mm] 비아 구멍이 패드에 이만큼 넘게 들어와야 셈 (보드 16장에서 스치기만 한 것 0.03 이하, 들어온 것 0.4, 2026-12-31 측정)
+CHASSIS = re.compile(r"CHASSIS|EARTH|SHIELD|CASE|FRAME|(?:^|/)PE$", re.I)  # 회로 GND 와 나눈 케이스 넷
 EP_AREA, EP_VIAS = 4.0, 4  # 검사하는 바닥 패드 최소 면적 [mm2], 최소 비아 수 (임의 값. 과거 보드의 4mm2 이상 패드 112개 중 25개가 못 미침, 2026-12-24 측정)
 Z_SHORT_MM = 5.0  # [mm] 패드-패드 경로가 이 길이 이하인 차동쌍은 임피던스 검사 통과로 셈
+
+
+def exposed_pad(f):  # IC 의 노출 패드(가장 큰 패드)와 그 안에 있어야 할 비아 수, 없으면 (None, 0). routegen 의 열 비아도 같은 기준을 씀
+    ps = [p for p in f.Pads() if p.GetNumber() and p.GetLayerSet().CuStack()] if re.match(r"(U|IC|PS)\d", f.GetReference()) and EP_PKG.search(str(f.GetFPID().GetLibItemName())) else []
+    ar = sorted((pcbnew.ToMM(p.GetSize().x) * pcbnew.ToMM(p.GetSize().y), i) for i, p in enumerate(ps))
+    if len(ps) < 5 or ar[-1][0] < EP_AREA and ar[-1][0] < max(EP_SMALL, EP_RATIO * ar[len(ar) // 2][0]):
+        return None, 0
+    return ps[ar[-1][1]], EP_VIAS if ar[-1][0] >= EP_AREA else 1
+
+
 STACK2_DEFAULT = (1.51, 0.035, 4.5)  # stackup 절 없는 2층 보드의 (h, t [mm], er): JLC 1.6mm FR4 1oz 기본 (90Ω 차동 ≈ 폭 0.37 간격 0.11)
 
 
@@ -246,10 +272,7 @@ def measure_pair(b, base, np_, nn, limit, stack, zt, ztol, depth):
         g[name] = (edges, nodes, total)
 
     def length(name, fa, fb):
-        edges, nodes, _ = g[name]
-        pa, pb = pad_nodes(fa, name, nodes), pad_nodes(fb, name, nodes)
-        extra = [(k, n, 0.0) for k, ns in pa + pb for n in ns]
-        return shortest(edges + extra, [k for k, _ in pa], {k for k, _ in pb})
+        return pad_path(g[name], name, fa, fb)
     best = None
     for i, fa in enumerate(fps):
         for fb in fps[i + 1:]:
@@ -280,6 +303,51 @@ def measure_pair(b, base, np_, nn, limit, stack, zt, ztol, depth):
                 z_target=zt, z_tol=ztol, **zinfo)
 
 
+# 5-1-1. 직렬 부품으로 나뉜 쌍 찾기. dps = diff_pair_nets 결과, two = [(참조, {넷 둘})]
+#        → [(앞 쌍, 뒤 쌍, (P 선 부품, 앞 넷, 뒤 넷), (N 선 부품, 앞 넷, 뒤 넷))]. 뒤 쌍은 P/N 이 바뀌어 있어도 부품을 따라 이음
+def series_links(dps, two):
+    of = {n: (i, k) for i, d in enumerate(dps) for k, n in enumerate(d[1:])}
+    got = {}
+    for ref, nets in sorted(two):
+        a, c = sorted((n for n in nets if n in of), key=lambda n: of[n]) if len(nets & set(of)) == 2 else (None, None)
+        if a and of[a][0] != of[c][0]:
+            got.setdefault((of[a][0], of[c][0]), {}).setdefault(of[a][1], (ref, a, c))
+    return [(dps[i], dps[j], v[0], v[1]) for (i, j), v in sorted(got.items()) if len(v) == 2 and v[0][2] != v[1][2]]
+
+
+# 5-1-2. 직렬 부품 양쪽을 합쳐 재는 함수. 양 끝은 그 쌍의 두 넷에 모두 걸린 부품 중 직렬 부품에서 가장 먼 것. 재지 못하면 None
+def measure_chain(b, link, limit, depth):
+    fps = {f.GetReference(): f for f in b.GetFootprints()}
+    tot, ends = [0.0, 0.0], []
+    for side in (0, 1):
+        legs = [(q[1 + side], fps[q[0]]) for q in link[2:]]
+        g = {n: net_graph(b, n, depth) for n, _ in legs}
+        best = None
+        for f in fps.values():
+            if {n for n, _ in legs} <= {p.GetNetname() for p in f.Pads()}:
+                ls = [pad_path(g[n], n, c, f) for n, c in legs]
+                if None not in ls and (best is None or ls[0] > best[0][0]):
+                    best = (ls, f.GetReference())
+        if best is None:
+            return None
+        tot = [t + v for t, v in zip(tot, best[0])]
+        ends.append(best[1])
+    return dict(pair="%s+%s" % (link[0][0], link[1][0]), measured=True, ends=ends, via=[q[0] for q in link[2:]], limit=limit,
+                lenP=round(tot[0], 3), lenN=round(tot[1], 3), skew=round(abs(tot[0] - tot[1]), 3), stubP=0.0, stubN=0.0)
+
+
+# 5-1-3. 겹쳐 뚫리는 드릴 쌍. holes = [(x, y, 반지름, 넷, 주인)]. 같은 부품 안의 구멍끼리는 풋프린트가 정한 모양이라 뺌
+def drill_overlaps(holes):
+    hs, out = sorted(holes), []
+    for i, a in enumerate(hs):
+        for c in hs[i + 1:]:
+            if c[0] - a[0] > a[2] + 5:  # 반지름 5mm 넘는 구멍은 없다고 봄
+                break
+            if (a[4] != c[4] or not a[4]) and math.dist(a[:2], c[:2]) < a[2] + c[2] - 0.001:
+                out.append("%s @(%.2f,%.2f) 와 @(%.2f,%.2f)" % (a[3] or "넷 없음", a[0], a[1], c[0], c[1]))
+    return out
+
+
 # 5-2. 버스 길이. lens = {넷: 길이 또는 None}, groups = length_groups → [{name, nets, ref, lo, hi, bad, lost}]. 기준이 없으면 모두 lost
 def bus_check(lens, groups):
     out = []
@@ -297,7 +365,7 @@ def net_length(b, name, depth):  # 그 넷이 걸린 두 IC 사이 패드-패드
     fps = [f for f in b.GetFootprints() if re.match(r"(U|IC|J)\d", f.GetReference()) and any(p.GetNetname() == name for p in f.Pads())]
     edges, nodes, _ = net_graph(b, name, depth)
     pn = [pad_nodes(f, name, nodes) for f in fps]
-    extra = [(k, n, 0.0) for ps in pn for k, ns in ps for n in ns]
+    extra = [(k, n, d) for ps in pn for k, ns in ps for n, d in ns]
     ls = [shortest(edges + extra, [k for k, _ in a], {k for k, _ in c}) for i, a in enumerate(pn) for c in pn[i + 1:]]
     return None if not ls or None in ls else max(ls)
 
@@ -345,6 +413,16 @@ def run(path):
             w = max(r, key=lambda v: v[0])
             ref = dict(ref_gap=w[0], ref_at=w[1], ref_limit=K["diffpair_ref_gap_mm"], ref_other={k: max(v[2].get(k, 0) for v in r) for v0 in r for k in v0[2]})
         pairs.append(dict(measure_pair(b, base, pn, nn, skew, stack, zt, K["diffpair_z_tol"], depth if skew < K["diffpair_skew_mm"] else {}), z_stack_assumed=assumed, **ref))
+    # 직렬 커패시터 양쪽을 합친 길이차. 한도는 두 쌍 중 좁은 쪽
+    chains = []
+    two = [(f.GetReference(), {p.GetNetname() for p in f.Pads()}) for f in b.GetFootprints() if re.match(r"[CR]\d", f.GetReference()) and len(f.Pads()) == 2]
+    for ln in series_links(diff_pair_nets(names), two):
+        skew = min(pair_rule(q[0], K)[1] for q in ln[:2])
+        c = measure_chain(b, ln, skew, depth if skew < K["diffpair_skew_mm"] else {})
+        if c:
+            chains.append(c)
+            for p in pairs:
+                p["chained"] = p.get("chained", False) or p["pair"] in (ln[0][0], ln[1][0])
     # 버스 길이: 규칙에 걸리는 넷만 잼. dqs 는 두 IC 사이를 잇는 DDR 스트로브 넷(규칙이 꼭 있어야 하는 보드인지 봄)
     ends = collections.defaultdict(set)
     for f in b.GetFootprints():
@@ -386,24 +464,55 @@ def run(path):
     gl = {l for l, n in znets.items() if any(map(is_gnd, n))}
     gv = [t.GetPosition() for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and is_gnd(t.GetNetname())]
     for f in b.GetFootprints():
-        if not re.match(r"(U|IC|PS)\d", f.GetReference()) or not EP_PKG.search(str(f.GetFPID().GetLibItemName())):
-            continue
-        ps = [p for p in f.Pads() if p.GetNumber() and p.GetLayerSet().CuStack()]
-        big = max(ps, key=lambda p: p.GetSize().x * p.GetSize().y, default=None)
-        if len(ps) < 5 or not is_gnd(big.GetNetname()) or mm(big.GetSize().x) * mm(big.GetSize().y) < EP_AREA or not gl - set(big.GetLayerSet().CuStack()):
+        big, need = exposed_pad(f)
+        if big is None or not is_gnd(big.GetNetname()) or not gl - set(big.GetLayerSet().CuStack()):
             continue
         bb = big.GetBoundingBox()
         n = sum(bb.Contains(v) for v in gv) + sum(p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH and bb.Contains(p.GetPosition()) for p in f.Pads())
         ep["checked"] += 1
-        if n < EP_VIAS:
+        if n < need:
             ep["few"].append("%s(%s): 바닥 패드 %.1fx%.1fmm 안 비아 %d개" % (f.GetReference(), f.GetValue(), mm(big.GetSize().x), mm(big.GetSize().y), n))
-    return dict(gnd_plane=gnd_plane, ep=ep, bus=bus, keepout=dict(areas=len(areas), inside=sorted(inside)), outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
+    # 작은 땜납 패드 안의 비아(구멍으로 납이 빠짐)와 겹쳐 뚫리는 드릴
+    vs = [t.Cast() for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T]
+    vias = dict(checked=len(vs), in_pad=[], overlap=drill_overlaps(
+        [(mm(v.GetPosition().x), mm(v.GetPosition().y), mm(v.GetDrillValue()) / 2, v.GetNetname(), "") for v in vs]
+        + [(mm(p.GetPosition().x), mm(p.GetPosition().y), mm(min(p.GetDrillSize().x, p.GetDrillSize().y)) / 2, p.GetNetname(), p.GetParentFootprint().GetReference()) for p in b.GetPads() if p.GetDrillSize().x > 0]))
+    for p in b.GetPads() if not K["via_in_pad_ok"] else ():
+        l = pcbnew.B_Cu if p.IsOnLayer(pcbnew.B_Cu) else pcbnew.F_Cu
+        if not p.GetNumber() or p.GetAttribute() != pcbnew.PAD_ATTRIB_SMD or not p.IsOnLayer(pcbnew.B_Paste if l == pcbnew.B_Cu else pcbnew.F_Paste):  # 시험점처럼 납을 안 바르는 패드는 뺌
+            continue
+        poly = p.GetEffectivePolygon(l, pcbnew.ERROR_INSIDE)
+        sib = sorted(q.GetSize().x * q.GetSize().y for q in p.GetParentFootprint().Pads() if q.GetNumber())
+        if poly.Area() / 1e12 >= IN_PAD_AREA or (len(sib) >= 5 and p.GetSize().x * p.GetSize().y >= EP_RATIO * sib[len(sib) // 2]):  # 노출 패드는 열 비아 자리
+            continue
+        for v in vs:
+            r = v.GetDrillValue() // 2 - pcbnew.FromMM(IN_PAD_DEEP)
+            if v.IsOnLayer(l) and p.GetBoundingBox().GetInflated(max(r, 0)).Contains(v.GetPosition()) and poly.Collide(v.GetPosition(), max(r, 0)):
+                vias["in_pad"].append("%s.%s(%s) 안 비아 @(%.2f,%.2f)" % (p.GetParentFootprint().GetReference(), p.GetNumber(), p.GetNetname(), mm(v.GetPosition().x), mm(v.GetPosition().y)))
+    # 나사 홀 접지
+    screws = dict(checked=0, bare=[], npth=[], chassis=[])
+    for f in b.GetFootprints():
+        ps = [p for p in f.Pads() if mm(p.GetDrillSize().x) >= 2] if layout.is_hole(f) else []
+        if ps:
+            net = ps[0].GetNetname()
+            screws["checked"] += 1
+            kind = "npth" if ps[0].GetAttribute() == pcbnew.PAD_ATTRIB_NPTH else None if is_gnd(net) else "chassis" if CHASSIS.search(net) else "bare"
+            if kind:
+                screws[kind].append(f.GetReference() + (" " + (net or "넷 없음") if kind != "npth" else ""))
+    return dict(chains=chains, vias=vias, screws={k: v if k == "checked" else sorted(v) for k, v in screws.items()}, gnd_plane=gnd_plane, ep=ep, bus=bus, keepout=dict(areas=len(areas), inside=sorted(inside)), outside=sorted(outside), parts=len(list(b.GetFootprints())), segments=len(segs), angle_bad=bad, pairs=pairs, nomodel=nomodel,
                 pad_numbers=pads_by_ref, back=sorted(f.GetReference() for f in b.GetFootprints() if f.IsFlipped()))
 
 
 def selftest():
     r = bus_check({"/DQ0": 10.0, "/DQ1": 12.5, "/DQ2": None, "/DQS0_P": 10.0, "/DQS0_N": 10.4}, {"b0": {"nets": r"DQ\d$", "ref": r"DQS0", "min_mm": -1, "max_mm": 1}, "x": {"nets": r"DQ0$", "ref": "CLK", "min_mm": 0, "max_mm": 1}})
     assert r[0]["bad"] == {"/DQ1": 2.3} and r[0]["lost"] == ["/DQ2"] and r[0]["nets"] == 3 and r[1]["lost"] == ["/DQ0"], r
+    dps = [("TXM_", "/TXM_P", "/TXM_N"), ("TX_", "/TX_P", "/TX_N"), ("D", "D+", "D-")]
+    two = [("C1", {"/TXM_P", "/TX_N"}), ("C2", {"/TXM_N", "/TX_P"}), ("R1", {"/TX_P", "/TX_N"}), ("C3", {"D+", "GND"})]  # C1, C2 는 P/N 을 바꿔 이음, R1 은 종단, C3 은 접지 커패시터
+    assert series_links(dps, two) == [(dps[0], dps[1], ("C1", "/TXM_P", "/TX_N"), ("C2", "/TXM_N", "/TX_P"))] and series_links(dps, two[1:]) == []
+    v = lambda x, own="": (x, 0.0, 0.1, "GND", own)
+    assert len(drill_overlaps([v(0), v(0.15), v(1)])) == 1 and drill_overlaps([v(0), v(0.25)]) == [] and len(drill_overlaps([v(0), v(0)])) == 1
+    assert drill_overlaps([v(0, "J1"), v(0.1, "J1")]) == [] and len(drill_overlaps([v(0, "J1"), v(0.1)])) == 1
+    assert CHASSIS.search("/PE") and CHASSIS.search("CHASSIS") and not CHASSIS.search("/PERST") and not CHASSIS.search("+5V")
     assert turn(0, 180) == 0 and turn(0, 90) == 90 and turn(0, 135) == 45
     s = lambda *p: ("N", 0) + p
     assert angle_bad([s(0, 0, 5, 0), s(5, 0, 8, 3)], []) == []                      # 45° 꺾임

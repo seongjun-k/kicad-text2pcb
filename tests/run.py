@@ -148,7 +148,8 @@ def run_gate(pro):
 def t_gate():
     checks = run_gate(project())
     names = [c["name"] for c in checks]
-    check(len(names) == 11 and len(set(names)) == 11, "검사 이름 11개 아님(차동쌍 없는 보드): %s" % names)
+    check(len(names) == 12 and len(set(names)) == 12, "검사 이름 12개 아님(차동쌍과 비아가 없는 보드): %s" % names)
+    check(any(c["name"] == "나사 홀 접지" and c["violations"] == 4 for c in checks), "넷에 안 붙은 도금 나사 홀 P5~P8 을 못 잡음: %s" % names)
     check(checks[-2]["name"] == "배선 각도" and checks[-2]["status"] != "SKIPPED", "boardcheck.py 가 돌지 않음: %s" % checks[-2])
     check(checks[-1]["name"] == "핀-패드 번호" and checks[-1]["status"] == "PASS", "핀-패드 번호 검사 이상: %s" % checks[-1])
     check(all(c["status"] in STATUS for c in checks), "정해진 값 밖의 상태: %s" % [c["status"] for c in checks])
@@ -541,13 +542,69 @@ def t_render():
     check(im and abs(im.width - 1600) <= 2 and ink > 0.005, "회로도 --box 종료 코드 %d, 크기 %s, 선 비율 %s: %s" % (rc, im and im.size, ink, tail(out, err)))
 
 
+VIAS = r"""
+import os, sys, pcbnew
+V = pcbnew.VECTOR2I_MM
+bad = sys.argv[2] == "1"
+b = pcbnew.BOARD(); b.SetCopperLayerCount(4)
+r = pcbnew.PCB_SHAPE(b, pcbnew.SHAPE_T_RECT); r.SetLayer(pcbnew.Edge_Cuts); r.SetStart(V(0, 0)); r.SetEnd(V(60, 40)); b.Add(r)
+nets = {n: pcbnew.NETINFO_ITEM(b, n) for n in ("GND", "+5V", "/SSTXM_P", "/SSTXM_N", "/SSTX_P", "/SSTX_N")}
+for n in nets.values(): b.Add(n)
+def part(ref, lib, x, y, pads, val="X"):  # pads = [(넷, dx, dy, w, h, 드릴)]
+    f = pcbnew.FOOTPRINT(b); f.SetReference(ref); f.SetValue(val); f.SetFPID(pcbnew.LIB_ID("Lib", lib)); f.SetPosition(V(x, y)); b.Add(f)
+    for i, (net, dx, dy, w, h, dr) in enumerate(pads):
+        p = pcbnew.PAD(f); p.SetNumber(str(i + 1)); p.SetShape(pcbnew.PAD_SHAPE_RECT); p.SetSize(V(w, h)); f.Add(p); p.SetPosition(V(x + dx, y + dy))
+        if dr: p.SetAttribute(pcbnew.PAD_ATTRIB_PTH if net is not None else pcbnew.PAD_ATTRIB_NPTH); p.SetLayerSet(pcbnew.PAD.PTHMask()); p.SetDrillSize(V(dr, dr))
+        else: p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetLayerSet(pcbnew.PAD.SMDMask())
+        if net: p.SetNet(nets[net])
+def via(x, y, net="GND"):
+    v = pcbnew.PCB_VIA(b); v.SetPosition(V(x, y)); v.SetWidth(pcbnew.FromMM(0.45)); v.SetDrill(pcbnew.FromMM(0.2)); v.SetNet(nets[net]); b.Add(v)
+def track(net, *pts):
+    for p, q in zip(pts, pts[1:]):
+        t = pcbnew.PCB_TRACK(b); t.SetStart(V(*p)); t.SetEnd(V(*q)); t.SetLayer(pcbnew.F_Cu); t.SetWidth(pcbnew.FromMM(0.2)); t.SetNet(nets[net]); b.Add(t)
+q = 0.25
+part("U1", "QFN-16-1EP", 10, 20, [("/SSTXM_P", 1.5, 0, 0.8, q, 0), ("/SSTXM_N", 1.5, 1, 0.8, q, 0), (None, -1.5, 0, 0.8, q, 0), (None, -1.5, 1, 0.8, q, 0), ("GND", 0, 0, 1.3, 1.3, 0)])
+part("C1", "C", 20, 20, [("/SSTXM_P", 0, 0, 0.6, 0.6, 0), ("/SSTX_P", 1, 0, 0.6, 0.6, 0)], "100nF")
+part("C2", "C", 20, 21, [("/SSTXM_N", 0, 0, 0.6, 0.6, 0), ("/SSTX_N", 1, 0, 0.6, 0.6, 0)], "100nF")
+part("U2", "QFN", 30, 20, [("/SSTX_P", 0, 0, 0.8, q, 0), ("/SSTX_N", 0, 1, 0.8, q, 0)])
+track("/SSTXM_P", (11.5, 20), (11.9, 20), (20, 20)); track("/SSTX_P", (21, 20), (30, 20)); track("/SSTX_N", (21, 21), (30, 21))
+track("/SSTXM_N", (11.5, 21), *([(14, 21), (14.5, 21.5), (15, 21)] if bad else []), (20, 21))
+part("C3", "C", 40, 20, [("+5V", 0, 0, 0.6, 0.6, 0), ("GND", 1, 0, 0.6, 0.6, 0)], "100nF")
+part("H1", "MountingHole_Pad", 5, 5, [("" if bad else "GND", 0, 0, 6, 6, 3.2)]); part("H2", "MountingHole", 55, 5, [(None, 0, 0, 3.2, 3.2, 3.2)])
+if bad: via(41, 20); via(50, 30); via(50.1, 30)
+else: via(42, 20); via(50, 30); via(51, 30); via(10, 20)
+z = pcbnew.ZONE(b); z.SetLayer(pcbnew.In1_Cu); z.SetNet(nets["GND"]); o = z.Outline(); o.NewOutline()
+for p in ((1, 1), (59, 1), (59, 39), (1, 39)): o.Append(V(*p))
+b.Add(z)
+pcbnew.SaveBoard(sys.argv[1], b)
+sys.stdout.flush(); os._exit(0)
+"""
+
+
+def t_vias():
+    # 6-10) 패드 안 비아, 겹친 드릴, 빈 노출 패드, 넷 없는 도금 나사 홀, 직렬 커패시터를 건넌 쌍의 길이차: 나쁜 보드는 모두 잡히고 고친 보드는 깨끗함
+    d = tempfile.mkdtemp(dir=TMP)
+    gen, pcb = Path(d) / "gen.py", Path(d) / "b.kicad_pcb"
+    gen.write_text(VIAS, encoding="utf-8")
+    for bad in (1, 0):
+        rc, out, err = kpy(gen, pcb, str(bad))
+        check(pcb.is_file(), "시험 보드 생성 실패: %s" % tail(out, err))
+        rc, out, err = kpy(SCRIPTS / "boardcheck.py", pcb)
+        check(rc == 0, "boardcheck 종료 코드 %d: %s" % (rc, tail(out, err)))
+        g = json.loads(out[out.index("{"):])
+        got = (len(g["vias"]["in_pad"]), len(g["vias"]["overlap"]), len(g["ep"]["few"]), g["screws"]["bare"], g["screws"]["npth"])
+        check(got == ((1, 1, 1, ["H1 넷 없음"], ["H2"]) if bad else (0, 0, 0, [], ["H2"])), "bad=%d 결과 %s" % (bad, got))
+        c = g["chains"]
+        check(len(c) == 1 and c[0]["ends"] == ["U1", "U2"] and abs(c[0]["skew"] - (0.414 if bad else 0)) < 0.01, "bad=%d 합친 길이차 %s" % (bad, c))
+
+
 K, KCE = ("kicad",), ("kicad", "kce")
 XL, REN = ("openpyxl",), ("pypdfium2", "PIL")
 CASES = [("통합 kpaths.py", K, t_kpaths), ("통합 doctor.py", KCE + XL + REN, t_doctor), ("통합 drc.py", KCE, t_drc),
          ("통합 gate.py", KCE, t_gate), ("통합 route.py", KCE, t_route), ("통합 layout.py check", K, t_layout),
          ("통합 place.py", KCE, t_place), ("통합 order.py", KCE, t_order), ("통합 bom_xlsx.py", KCE + XL, t_bom_xlsx), ("통합 pins.py", KCE, t_pins),
          ("통합 render.py", K + REN, t_render), ("통합 zonestitch.py", KCE, t_zonestitch),
-         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap), ("통합 layout.py 커넥터 방향", K, t_entry), ("통합 routegen.py 팬아웃과 금지 영역", K, t_fan), ("통합 replicate.py", K, t_replicate)]
+         ("통합 current.py", KCE, t_current), ("통합 boardcheck.py GND 내층", KCE, t_gnd_plane), ("통합 layout.py 센터탭", K, t_tap), ("통합 layout.py 커넥터 방향", K, t_entry), ("통합 routegen.py 팬아웃과 금지 영역", K, t_fan), ("통합 replicate.py", K, t_replicate), ("통합 boardcheck.py 비아와 나사 홀", K, t_vias)]
 
 
 # 8. 필요한 것이 없으면 건너뜀 이유를, 있으면 None 을 돌려주는 함수

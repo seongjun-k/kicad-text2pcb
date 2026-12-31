@@ -36,7 +36,7 @@ The 4 questions (for a short description). Use a choice-question tool if availab
 ## 2. Fix requirements → `design-spec.md`
 Defaults for AI-decided items (user's words win). Circuit defaults: `checklist.md` section 1:
 - **Main IC**: a previously used part from the parts DB (`parts.py find <function>`) first. Otherwise pick from `parts.py lib` (in the KiCad library) ∩ `parts.py jlc` (in stock). Compare 2-3 candidates, pick one, write the reason.
-- **Layers**: 2. 4 (GND inner layer) for USB high-speed impedance, RF module, many QFN with pitch ≤ 0.5mm, or a small BGA (6 for a large one, `packs/bga.md`). Also 4 from the start when one QFN with pitch ≤ 0.4mm has about 30 or more signal pins routed out (e.g. every RP2040 GPIO to headers): a 2-layer try left 20+ connections unrouted and had to be redone as 4 layers. 6 for an MCU with about 144 or more pins that drives a parallel memory plus an RGB display (`packs/4layer.md`).
+- **Layers**: 2. 4 (GND inner layer) for USB high-speed impedance, RF module, RF or fast ADC circuit (often 6, `packs/rf-shield.md`), many QFN with pitch ≤ 0.5mm, or a small BGA (6 for a large one, `packs/bga.md`). Also 4 from the start when one QFN with pitch ≤ 0.4mm has about 30 or more signal pins routed out (e.g. every RP2040 GPIO to headers): a 2-layer try left 20+ connections unrouted and had to be redone as 4 layers. 6 for an MCU with about 144 or more pins that drives a parallel memory plus an RGB display (`packs/4layer.md`).
 - **Size**: start from about 3x the sum of part areas, round up to 5mm steps.
 - **Placement**: follow kicad-pcb `references/placement.md`.
 - **Power**: USB-C 5V (CC 5.1k pulldown) → LDO for needed rails; buck if current > 500mA or the step-down ratio is large.
@@ -51,7 +51,8 @@ Defaults for AI-decided items (user's words win). Circuit defaults: `checklist.m
   | Switching a household appliance | Low-voltage control signal on the board; certified external relay module or smart plug on the 220V side |
 - **Protection**: with a USB connector, put an ESD protection IC (e.g. USBLC6-2SC6) on D+/D-·VBUS right next to the connector.
 - **Passives**: 0603, JLC basic values first. Decoupling values: `checklist.md` section 1.
-- **Mounting holes**: 4x M3 if a side ≥ 50mm, 2 if smaller, none if under 30mm.
+- **Mounting holes**: 4x M3 if a side ≥ 50mm, 2 if smaller, none if under 30mm. Plated, with bare pads on GND; non-plated for isolated, high-voltage or mains boards and where the case must stay off circuit GND (kicad-pcb `references/new-board.md` step 2). Write in design-spec which kind, and that a metal case then becomes GND.
+- **Data connector**: USB-C, also for USB 3 (it needs a mux, `packs/diffpair-usb.md`). Any other type only when the user asks or after telling them why.
 - **Other**: with an MCU add reset·boot buttons, a status LED, a UART (or SWD) header. Headers at the edge, pin names in silk. Replace the header with the chip's built-in USB only when the user's requirements have no debug header, and write the reason in design-spec.
 
 `design-spec.md` form (mark every value `[사용자]` or `[AI: 근거]`):
@@ -63,7 +64,7 @@ Defaults for AI-decided items (user's words win). Circuit defaults: `checklist.m
 - 전원: <입력> → <레귤레이터> → <레일>, 커패시터 조건
 - 주변 회로: <버튼/LED/커넥터 등, 연결 핀>
 ## 보드
-- 외곽 <가로 x 세로 mm>, 장착 구멍, <N>층(적층: 두께·εr), 면(예: In1.Cu GND)
+- 외곽 <가로 x 세로 mm>, 장착 구멍(GND 패드 홀이면 "금속 케이스는 GND 가 됨", 비도금이면 이유), <N>층(적층: 두께·εr), 면(예: In1.Cu GND)
 - 배치 스케치(ASCII): 구역(전원 입력 / MCU / 센서 / 안테나)과 꽂거나 누르는 부품이 놓일 변. place.json보다 먼저 쓴다
 ## 고속·RF (해당 시)
 - <신호> 차동 <Ω> ±<%>, skew ≤ <mm> / 안테나 방향·키프아웃

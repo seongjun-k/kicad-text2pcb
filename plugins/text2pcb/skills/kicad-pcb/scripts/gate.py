@@ -1,7 +1,7 @@
 # 출고 판정 — ERC·DRC·미연결·몸체 겹침·외곽 밖·3D 모델·배치·배선 각도·차동쌍 길이차·임피던스·핀-패드 번호 검사를 한 명령으로 돌리고 한 화면으로 판정
 # 사용: python gate.py <프로젝트 폴더 또는 .kicad_pro>      (python gate.py --selftest 로 자체 점검)
 #   검사: 회로도 ERC, DRC 오류, DRC 미연결 (kicad-cli) / kce pcb connectivity, pcb score 겹침·외곽 밖, pcb models --missing /
-#         layout.py check, boardcheck.py (KiCad 내장 Python 은 kpaths 로 찾음) / 핀-패드 번호 (kce sch components 의 핀 번호가 풋프린트 패드에 있는지)
+#         layout.py check, boardcheck.py (배선 각도, 차동쌍, 바닥 패드 비아, 비아 자리, 나사 홀 접지 등. KiCad 내장 Python 은 kpaths 로 찾음) / 핀-패드 번호 (kce sch components 의 핀 번호가 풋프린트 패드에 있는지)
 #   검사마다 상태 PASS / FAIL / NO_COVERAGE(검사한 대상 0) / SKIPPED(도구 없음·실행 실패). NO_COVERAGE·SKIPPED 는 통과가 아님
 #   세부는 <프로젝트 폴더>/gate.json (검사마다 target·checked·excluded·violations 네 수와 위반 항목)
 #   종료 코드: 0 통과, 1 위반 또는 통과 아님 항목 있음, 2 실행 못 함(입력 오류, 모든 검사가 SKIPPED)
@@ -13,7 +13,7 @@ import kpaths, drc
 PASS, FAIL, NOCOV, SKIP = "PASS", "FAIL", "NO_COVERAGE", "SKIPPED"
 ITEMS_MAX = 20     # [개] gate.json 에 적는 위반 항목 수 상한
 Z_FRAC_MIN = 0.8   # 팬아웃을 뺀 차동쌍 길이 중 목표 임피던스 안이어야 하는 비율
-SCREEN_MAX = 26    # [줄] 화면 상한
+SCREEN_MAX = 30    # [줄] 화면 상한
 MODEL_FIX = "라이브러리에 STEP 이 없으면 다른 풋프린트, 또는 KiCad demos 폴더의 같은 이름 STEP 을 프로젝트 3d/ 로 복사 후 kce pcb model set"
 KCE = shutil.which("kce")  # 없으면 kce 검사는 SKIPPED
 REPORT_LANG = "최종 보고는 사용자가 처음 요청한 언어로 작성 (이 파일들의 언어가 아님)"
@@ -144,6 +144,16 @@ def check_erc(sch):
                  ["%s | %s" % (x["type"], x["description"][:60]) for x in err])
 
 
+# 8-2. DRC 경고 중 한쪽 끝이 떠 있는 전원 비아 ["+5V@70.60,65.80"]. 신호 비아는 DRC 경고로 충분하고, 전원은 비아를 여러 개 둔 뜻이 사라지므로 따로 알림
+def loose_vias(v):
+    out = []
+    for x in v:
+        m = re.search(r"\[([^\]]+)\]", x["items"][0]["description"]) if x["type"] == "via_dangling" and x.get("items") else None
+        if m and POWER_NAME.match(m[1]):
+            out.append("%s@%.2f,%.2f" % (m[1], x["items"][0]["pos"]["x"], x["items"][0]["pos"]["y"]))
+    return out
+
+
 # 9. DRC 오류와 DRC 미연결 (kicad-cli, drc.py 와 같은 기준). 두 검사를 한 번의 실행으로 만듦
 def check_drc(pcb, nfp):
     try:
@@ -152,7 +162,8 @@ def check_drc(pcb, nfp):
         why = "kicad-cli 를 찾지 못함" if isinstance(e, SystemExit) else str(e)[:100]
         return res("DRC", SKIP, reason=why), res("미연결(DRC)", SKIP, reason=why), None
     err = [x for x in v if x.get("severity") == "error" and x["type"] not in drc.IGNORE]
-    a = judge("DRC", nfp, nfp, len(err), "경고 %d" % (len(v) - len(err)),
+    lone = loose_vias(v)
+    a = judge("DRC", nfp, nfp, len(err), "경고 %d" % (len(v) - len(err)) + (", 한쪽만 이어진 전원 비아 %d개(전류가 옆 비아로 몰림, 잇거나 지울 것): %s" % (len(lone), " ".join(lone[:5])) if lone else ""),
               ["%s | %s" % (x["type"], " / ".join(i["description"][:30] for i in x["items"])) for x in err])
     b = judge("미연결(DRC)", nfp, nfp, len(un), "",
               [" / ".join(i["description"][:40] for i in u["items"]) for u in un])
@@ -225,7 +236,12 @@ def check_layout(pcb, nfp):
     m = re.match(r"위반 (\d+)", out)
     if not m:
         return res("배치", SKIP, reason="layout.py 실패: %s" % ((err or out).strip().splitlines() or ["출력 없음"])[-1][:80])
-    return judge("배치", nfp, nfp, int(m.group(1)), "", [x.strip() for x in out.splitlines()[1:]])
+    return layout_result(nfp, int(m.group(1)), out.splitlines()[1:])
+
+
+def layout_result(nfp, bad, lines):  # "알림:" 줄(너무 빈 보드)은 위반 항목에서 빼고 이유 칸에 적음
+    note = [x[3:].strip() for x in lines if x.startswith("알림:")]
+    return judge("배치", nfp, nfp, bad, " / ".join(note), [x.strip() for x in lines if not x.startswith("알림:")])
 
 
 # 14. boardcheck.py (KiCad 내장 Python) 결과 JSON, 실행 못 하면 (None, 이유)
@@ -248,7 +264,17 @@ def check_geom(g, why):
     out = [judge("금지 영역", ko["areas"], ko["areas"], len(ko["inside"]), "안테나나 접점 밑, 영역 밖으로 옮길 것 (KiCad DRC 는 버전에 따라 못 잡음)" if ko["inside"] else "", ko["inside"])] if ko["areas"] else []
     ep = g.get("ep") or {"checked": 0}
     if ep["checked"]:
-        out.append(judge("바닥 패드 열 비아", ep["checked"], ep["checked"], len(ep["few"]), "패드 안에 GND 비아를 넣어 열을 안쪽 면으로 뺄 것" if ep["few"] else "", ep["few"]))
+        out.append(judge("바닥 패드 열 비아", ep["checked"], ep["checked"], len(ep["few"]), "패드 안에 GND 비아를 넣어 열과 접지를 안쪽 면으로 뺄 것" if ep["few"] else "", ep["few"]))
+    vi = g.get("vias") or {"checked": 0}
+    if vi["checked"]:
+        out.append(judge("비아 자리", vi["checked"], vi["checked"], len(vi["in_pad"]) + len(vi["overlap"]),
+                         "패드 안 비아는 납이 빠지므로 패드 밖으로(메움 주문이면 design-rules.json via_in_pad_ok), 겹친 드릴은 하나로" if vi["in_pad"] or vi["overlap"] else "",
+                         vi["in_pad"] + ["겹쳐 뚫림 " + x for x in vi["overlap"]]))
+    sc = g.get("screws") or {"checked": 0}
+    if sc["checked"]:
+        note = ", ".join(x for x in ("비도금 %d개(절연이나 케이스 분리가 필요한 보드가 아니면 GND 패드 홀로, new-board.md 2단계)" % len(sc["npth"]) if sc["npth"] else "",
+                                     "케이스 넷 " + " ".join(sc["chassis"]) if sc["chassis"] else "") if x)
+        out.append(judge("나사 홀 접지", sc["checked"], sc["checked"], len(sc["bare"]), note, ["%s: 도금 나사 홀이 GND 에 붙어 있지 않음" % x for x in sc["bare"]]))
     out.append(judge("배선 각도", g["segments"], g["segments"], len(g["angle_bad"]), "", g["angle_bad"]))
     gp = g.get("gnd_plane")
     if gp and gp["layers"]:
@@ -266,14 +292,15 @@ def check_geom(g, why):
                          " / ".join("%s %d개 기준 %smm" % (q["name"], q["nets"], q["ref"]) for q in bus["groups"]), items))
     ps = g["pairs"]
     if ps:
-        done = [p for p in ps if p["measured"]]
+        sk = [p for p in ps if not p.get("chained")] + g.get("chains", [])  # 직렬 커패시터로 나뉜 쌍은 양쪽을 합친 길이로 봄
+        done = [p for p in sk if p["measured"]]
         over = [p for p in done if p["skew"] > p["limit"]]
         note = " / ".join("%s %s~%s P %.2f N %.2f 차 %.2fmm(한도 %.2f)" % (p["pair"], p["ends"][0], p["ends"][1], p["lenP"], p["lenN"], p["skew"], p["limit"]) for p in done)
         items = ["%s: 패드-패드 경로 P %.3f N %.3f, 길이차 %.3fmm > 한도 %.2fmm (가지 P %.2f N %.2f 는 경로에 안 듦)" % (
             p["pair"], p["lenP"], p["lenN"], p["skew"], p["limit"], p["stubP"], p["stubN"]) for p in over]
-        items += ["%s: 측정 못 함, %s" % (p["pair"], p["reason"]) for p in ps if not p["measured"]]
-        out.append(judge("차동쌍 길이차", len(ps), len(done), len(over), note, items))
-        zd = [p for p in done if p["z_measured"]]
+        items += ["%s: 측정 못 함, %s" % (p["pair"], p["reason"]) for p in sk if not p["measured"]]
+        out.append(judge("차동쌍 길이차", len(sk), len(done), len(over), note, items))
+        zd = [p for p in ps if p["measured"] and p["z_measured"]]
         zbad = [p for p in zd if p["z_frac"] < Z_FRAC_MIN]
         note = " / ".join("%s 패드 사이 %.1fmm 로 짧아서 통과로 셈" % (p["pair"], max(p["lenP"], p["lenN"])) if p.get("z_short") else
                           "%s %.0f~%.0fΩ, 목표 %.0f±%.0f%% 안 %.0f%%" % (p["pair"], p["z_min"], p["z_max"], p["z_target"], 100 * p["z_tol"], 100 * p["z_frac"]) for p in zd)
@@ -561,6 +588,17 @@ def selftest():
     gp = dict(segments=1, angle_bad=[], pairs=[], gnd_plane=dict(layers=["In1.Cu"], cross=["In1.Cu /MDC 14.4mm"]))
     assert [(c["name"], c["status"]) for c in check_geom({**gp, "keepout": dict(areas=1, inside=["U1 풋프린트 안: 선 /EN @(1.00,2.00)"])}, "")][0] == ("금지 영역", FAIL)
     assert [(c["name"], c["status"]) for c in check_geom({**gp, "ep": dict(checked=2, few=["U2: 바닥 패드 안 비아 1개"])}, "")][0] == ("바닥 패드 열 비아", FAIL)
+    names = lambda **k: {c["name"]: (c["status"], c["violations"]) for c in check_geom({**gp, **k}, "")}
+    assert names(vias=dict(checked=9, in_pad=["C1.1"], overlap=["GND"]))["비아 자리"] == (FAIL, 2) and names(vias=dict(checked=9, in_pad=[], overlap=[]))["비아 자리"] == (PASS, 0)
+    assert names(screws=dict(checked=2, bare=["H1 넷 없음"], npth=["H2"], chassis=[]))["나사 홀 접지"] == (FAIL, 1)
+    assert names(screws=dict(checked=2, bare=[], npth=["H2"], chassis=["H1 /PE"]))["나사 홀 접지"] == (PASS, 0)
+    half = dict(measured=True, chained=True, ends=["U1", "C1/C2"], limit=0.13, lenP=2, lenN=2, skew=0.0, stubP=0, stubN=0, z_measured=True, z_frac=1, z_short=True)
+    pair = lambda skew: names(pairs=[dict(half, pair="TXM_"), dict(half, pair="TX_")], chains=[dict(half, pair="TXM_+TX_", skew=skew)])
+    assert pair(0.45)["차동쌍 길이차"] == (FAIL, 1) and pair(0.05)["차동쌍 길이차"] == (PASS, 0) and pair(0.45)["차동쌍 임피던스"] == (PASS, 0)
+    lr = layout_result(5, 0, ["알림: 부품 면적 사용률 14%"])
+    assert (lr["status"], lr["reason"], lr["items"]) == (PASS, "부품 면적 사용률 14%", [])
+    dv = lambda net, kind="via_dangling": dict(type=kind, items=[dict(description="비아 [%s] on F.Cu - B.Cu" % net, pos=dict(x=1, y=2))])
+    assert loose_vias([dv("+5V"), dv("/SDA"), dv("GND"), dv("+3V3", "track_dangling")]) == ["+5V@1.00,2.00"]
     assert [c["status"] for c in check_geom(gp, "")] == [PASS, FAIL] and len(check_geom({**gp, "gnd_plane": dict(layers=[], cross=[])}, "")) == 1
     assert applied_packs(2, ["SCL"], "") == [] and MAINS_OK.search("- 상용 교류: 허용 [사용자]") and not MAINS_OK.search("상용 교류 없음")
     c = [("U3", ["1", "2", "7", "10"], False), ("R1", ["1", "2"], False), ("H1", [], False), ("U9", ["1"], False), ("J1", ["1"], True), ("U4", ["1", "2"], False)]
