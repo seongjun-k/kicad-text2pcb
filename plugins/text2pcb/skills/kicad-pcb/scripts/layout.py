@@ -272,7 +272,7 @@ def esd_far(parts, limit, power):  # 커넥터에서 먼 ESD 보호 소자 [(참
             continue
         ds = []
         for n, a in pads:
-            if "GND" in n.upper() or POWER_NAME.match(n) or power.match(n.lstrip("/").upper()):
+            if "GND" in n.upper() or POWER_NAME.match(n) or power.match(n.rsplit("/", 1)[-1].upper()):
                 continue
             to = [math.dist(a, q) for o, (_, ps) in parts.items() if re.match(r"(J|P|CN|USB|SW|S)\d", o) for m, q in ps if m == n]
             if to:
@@ -365,7 +365,7 @@ def check(b):
         v = farad(f.GetValue()) if f.GetReference().startswith("C") and len(f.Pads()) == 2 else None
         if v is None or v > K["decap_c_max_f"]:
             continue
-        pw = [p for p in f.Pads() if power.match(p.GetNetname().lstrip("/").upper())]
+        pw = [p for p in f.Pads() if power.match(p.GetNetname().rsplit("/", 1)[-1].upper())]
         if len(pw) != 1 or not any("GND" in p.GetNetname().upper() for p in f.Pads()):
             continue
         pins = [p for p in ics if p.GetNetname() == pw[0].GetNetname()]
@@ -392,7 +392,7 @@ def check(b):
     for f in fps:
         if not re.match(r"^(U|IC)\d", f.GetReference()) or ESD_PART.search(f.GetValue().upper()) or len({p.GetNumber() for p in f.Pads()}) <= 6:
             continue
-        ds = [(dist(box(p.GetBoundingBox()), x, y), p.GetNetname(), r) for p in f.Pads() if power.match(p.GetNetname().lstrip("/").upper()) for n, x, y, r in caps if n == p.GetNetname()]
+        ds = [(dist(box(p.GetBoundingBox()), x, y), p.GetNetname(), r) for p in f.Pads() if power.match(p.GetNetname().rsplit("/", 1)[-1].upper()) for n, x, y, r in caps if n == p.GetNetname()]
         if ds and min(ds)[0] > K["ic_cap_max_mm"]:
             d, n, r = min(ds)
             bad.append(("배치 디커플링", "%s(%s): 전원 %s 의 가장 가까운 커패시터가 %s, %.1fmm. 이 IC 몫의 커패시터를 전원 핀 옆 %.1fmm 안에 둬야 함(다른 IC 옆에 몰려 있는지 확인)"
@@ -443,7 +443,7 @@ def check(b):
     for f in fps:
         ends = [p.GetNetname() for p in f.Pads()] if f.GetReference().startswith("R") else []
         for a, c in (ends, ends[::-1]) if len(ends) == 2 else ():
-            if a in direct and "GND" not in c.upper() and not power.match(c.lstrip("/").upper()):
+            if a in direct and "GND" not in c.upper() and not power.match(c.rsplit("/", 1)[-1].upper()):
                 gates[c] = {**gates.get(c, {}), **direct[a]}
     for f in fps:
         q = {r: o for p in f.Pads() for r, o in gates.get(p.GetNetname(), {}).items()} if re.match(r"^U\d", f.GetReference()) else {}
@@ -461,7 +461,7 @@ def check(b):
         nets = {p.GetNetname() for p in f.Pads()}
         if not any("GND" in n.upper() for n in nets):
             continue
-        pnets = sorted(n for n in nets if power.match(n.lstrip("/").upper()))
+        pnets = sorted(n for n in nets if power.match(n.rsplit("/", 1)[-1].upper()))
         for n in pnets if len(pnets) > 1 else ():
             pins = [box(p.GetBoundingBox()) for p in f.Pads() if p.GetNetname() == n]
             near = [(min(dist(r, mm(q.GetPosition().x), mm(q.GetPosition().y)) for r in pins), c.GetReference()) for c, q in caps if q.GetNetname() == n]

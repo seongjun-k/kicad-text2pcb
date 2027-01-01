@@ -51,8 +51,9 @@ kce edits files directly. If the same board is open in KiCad, do not use kce edi
 | Pad coordinates | board open in KiCad: `scripts/pads.py REF...` (plain `python`, IPC); board file (new-board flow): `"$KPY" scripts/area.py board REF...` (one line per pad) or `kce --json -p $P pcb footprint REF` (never estimate) |
 | Copper in a box (closed board) | `"$KPY" scripts/area.py board x0,y0,x1,y1` |
 | Viewing | `scripts/render.py board out.png [--box x0,y0,x1,y1]` (plain `python`, not `$KPY`: it needs pypdfium2; `--box` zooms into an area), schematic the same way with the `.kicad_sch` |
-| Schematic coordinate draft (fills intent `at`/`angle`) | `scripts/schplace.py intent.json` |
-| Schematic cleanup drawing | `scripts/schstyle.py $P intent.json sch-style.json` |
+| Schematic layout (fills intent `at`/`angle`/`sheet`) | `scripts/schplace.py intent.json` |
+| Schematic drawing, reading check | `scripts/schstyle.py $P intent.json sch-style.json`, `scripts/schread.py $P` |
+| Net names of a routed PCB after splitting the schematic | `scripts/pcbnets.py $P` |
 | Parts, datasheets, stock, cards | `scripts/parts.py` |
 | Install check, KiCad paths | `scripts/doctor.py`, `scripts/kpaths.py` (`setup` skill) |
 | JLCPCB order folder | `scripts/order.py $P` |

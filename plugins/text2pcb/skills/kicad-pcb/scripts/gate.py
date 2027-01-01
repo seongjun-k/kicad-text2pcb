@@ -388,7 +388,7 @@ def power_fets(text):
 
 # 15-6-1. 스위칭 전원의 전원 쪽 넷: 인덕터(L) 한쪽이 전원 이름 넷이고 다른 쪽이 U 나 Q 에 닿은 이름 없는 넷.
 #         둘 다 전원 이름이 아니면(/BUCK_OUT) uH 인덕터에서 접지로 가는 커패시터가 한쪽에만 있을 때 그쪽. 비드(FB)와 RF 인덕터는 해당 없음
-POWER_NAME = re.compile(r"/?(?:\+|VCC|VDD|VBUS|VIN|VBAT|VSYS|\d+V\d*)", re.I)
+POWER_NAME = re.compile(r"(?:.*/)?(?:\+|VCC|VDD|VBUS|VIN|VBAT|VSYS|\d+V\d*)", re.I)
 
 
 def supplies(text):
@@ -425,7 +425,7 @@ def check_current(pcb, text):
     n = len(fets) + len(rails)
     try:
         a = json.loads((pcb.parent / "current.json").read_text(encoding="utf-8"))
-        left = fets_left(fets, a["path"]) + [r for r in rails if r.lstrip("/") not in {p.rsplit(":", 3)[0].lstrip("/") for p in a["path"]}]
+        left = fets_left(fets, a["path"]) + [r for r in rails if r.rsplit("/", 1)[-1] not in {p.rsplit(":", 3)[0].rsplit("/", 1)[-1] for p in a["path"]}]
     except (OSError, ValueError, KeyError, TypeError):
         return [judge(name, n, n, n, "", ["current.py 를 돌린 기록 없음: %s (packs/power.md, 모터 드라이버는 packs/power-stage.md 4절 6번)" % ", ".join(fets + rails)])]
     py, _ = kpaths.locate("python")

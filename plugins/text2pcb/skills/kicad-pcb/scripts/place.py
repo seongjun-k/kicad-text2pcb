@@ -230,7 +230,7 @@ def natkey(r):
 
 def power_nets(p, K):  # 부품에 물린 전원 넷(GND 제외). 배럴잭은 넷 이름과 상관없이 전원
     pw = re.compile(K["power_net"])
-    return {q["net"] for q in p["pads"] if q["net"] and not is_gnd(q["net"]) and ("BarrelJack" in p["fpid"] or pw.match(q["net"].lstrip("/").upper()))}
+    return {q["net"] for q in p["pads"] if q["net"] and not is_gnd(q["net"]) and ("BarrelJack" in p["fpid"] or pw.match(q["net"].rsplit("/", 1)[-1].upper()))}
 
 
 def power_inputs(parts, refs, K):
@@ -271,7 +271,7 @@ def decap_refs(parts, refs, K):  # 디커플링: decap_c_max_f 이하 2핀 C, �
         v = layout.farad(p["value"]) if r.startswith("C") and p["npads"] == 2 else None
         if v is None or v > K["decap_c_max_f"]:
             continue
-        pn = [q["net"] for q in p["pads"] if pw.match(q["net"].lstrip("/").upper())]
+        pn = [q["net"] for q in p["pads"] if pw.match(q["net"].rsplit("/", 1)[-1].upper())]
         if len(pn) == 1 and any(is_gnd(q["net"]) for q in p["pads"]):
             out.append((v, r, pn[0]))
     return sorted(out, key=lambda t: (t[0], natkey(t[1])))
@@ -291,7 +291,7 @@ def sat_anchors(parts, ref, K):  # 일반 부품의 앵커 후보 [(앵커 ref, 
     pw = re.compile(K["power_net"])
     me = parts[ref]
     nets = {q["net"] for q in me["pads"] if q["net"] and not is_gnd(q["net"])}
-    sig = sorted((n for n in nets if not pw.match(n.lstrip("/").upper())), key=lambda n: (sum(1 for p in parts.values() for q in p["pads"] if q["net"] == n), n))
+    sig = sorted((n for n in nets if not pw.match(n.rsplit("/", 1)[-1].upper())), key=lambda n: (sum(1 for p in parts.values() for q in p["pads"] if q["net"] == n), n))
     out = []
     for n in sig:
         for r in sorted((r for r in parts if r != ref and (re.match(r"^[UY]\d", r) or parts[r]["rf"])), key=lambda r: (r[0] != "Y", natkey(r))):

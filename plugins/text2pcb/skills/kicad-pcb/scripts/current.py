@@ -44,7 +44,7 @@ def ipc_amps(dt, area, outer):
 
 # 1-1. 넷 이름에서 전압 [V] 을 읽는 함수 (+5V, +3V3, /24V_IN), 못 읽으면 None
 def volts(net):
-    m = re.match(r"/?\+?(\d+)(?:V(\d*)|\.(\d+)V)A?(?![A-Za-z0-9])", net.upper())
+    m = re.match(r"(?:.*/)?\+?(\d+)(?:V(\d*)|\.(\d+)V)A?(?![A-Za-z0-9])", net.upper())
     return float("%s.%s" % (m[1], m[2] or m[3] or 0)) if m else None
 
 
@@ -278,7 +278,8 @@ def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
         amps = float(amps)
     except ValueError:
         die("--path 형식은 넷:출발:도착:전류 (받은 값: %s)" % spec)
-    pads = [p for p in b.GetPads() if net and p.GetNetname().lstrip("/") == net.lstrip("/")]
+    pads = [p for p in b.GetPads() if net and p.GetNetname().lstrip("/") == net.lstrip("/")] or \
+        [p for p in b.GetPads() if net and p.GetNetname().rsplit("/", 1)[-1] == net.rsplit("/", 1)[-1]]  # 시트 안 넷은 /POWER/VIN 꼴이라 끝 이름으로도 찾음
     if not pads:
         die("넷 %s 의 패드가 없음" % net)
     full = pads[0].GetNetname()

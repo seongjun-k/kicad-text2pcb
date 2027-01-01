@@ -113,7 +113,8 @@ Manufacturing: JLCPCB assembly, 0603, Basic parts first
 | Script (`kicad-pcb/scripts/`) | What it does |
 |---|---|
 | `parts.py` | KiCad library search, JLCPCB stock and price (keyless lookup, reference values), datasheet download, page finding and text extraction, part card DB, BOM lookup |
-| `schstyle.py` | Redraw the schematic from intent.json, block by block |
+| `schplace.py`, `schstyle.py` | Lay out the schematic from intent.json (signal chains, blocks, sheets) and draw it (wires, block titles) |
+| `schread.py`, `pcbnets.py` | Measure how readable a schematic is; rename the nets of a routed PCB after splitting the schematic into sheets |
 | `place.py` | Draft placement: outline, mounting holes, edge parts, antenna module and decoupling positions set by rule and applied |
 | `layout.py` | Placement and silkscreen rule check, automatic reference placement |
 | `routegen.py` | Draft 45° paths for every unrouted connection (plan.json): pattern candidates, vias, grid maze search (A*), rip-up and redraw of blocking connections, zone-net fanout, GND stitching vias next to signal vias. Lists the connections it could not make with the nets that block them |

@@ -32,7 +32,7 @@ Read before using kce write commands and when stuck.
 - `render.py` 2D pictures (KiCad PDF export) draw text that contains spaces longer than the Gerber does: `STM32G0 USB v1.0` at 1.0mm came out 0.45mm longer, while one-word text matched the Gerber (KiCad 10.0.1, measured 2026-12-13). Two texts that touch in the picture were 0.22mm apart in the Gerber. Judge silk gaps with `layout.py check` and DRC, which measure the same text geometry as the Gerber; use the picture for layout only.
 
 ## Schematic
-- A schematic symbol mirror is not resolved by rotation. If needed, remove the `(mirror ...)` line from the file directly (`kce sch mirror REF none` was not tested on a mirrored symbol).
+- A schematic symbol mirror is not resolved by rotation. List mirrored parts in `mirror` of sch-style.json and redraw.
 - Schematic field angles are displayed combined with the symbol rotation. Check the result in PDF.
 
 ## Parts·manufacturing
