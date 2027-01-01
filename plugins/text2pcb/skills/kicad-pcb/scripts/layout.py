@@ -6,6 +6,7 @@
 #   check  배치(꽂거나 누르는 부품은 가장자리, 버튼은 한 변, 디커플링 거리, 3상 게이트 드라이버 위치, 장착 구멍 여유, 회전, 면적 사용률)와
 #          실크(패드 덮음, 부품 밑, 겹침, 보드 밖, 다른 부품과 헷갈림, 글자 규격, 180° 글자) 위반 목록.
 #          위반마다 이유 문장이 붙고, 같은 종류는 개수 한 줄 + 처음 10개만 보임
+#          보드가 너무 비었으면 마지막에 "알림" 줄(면적 사용률, 가장 큰 빈 사각형). 위반으로 세지 않음
 #          종료 코드 0 위반 없음 / 1 위반 / 2 실행 못 함(사용법 오류, 보드 못 엶)
 #   silk   참조 문자를 부품 바로 옆 빈자리에 놓고 크기를 통일. 자리가 없으면 숨기고 목록 출력
 #          숨긴 참조 문자는 다시 실행해도 다시 놓지 않으므로, 마지막 줄에 지금 안 보이는 부품 전체를 출력
@@ -310,6 +311,46 @@ def cut_dist(c, ps):  # 사각형 c 에서 가장 가까운 외곽선(안쪽 구
     return min(out, default=float("inf"))
 
 
+EMPTY_MIN = 1000  # [mm2] 이보다 작은 빈 사각형은 비율이 커도 알리지 않음 (작은 보드의 버튼, 안테나 둘레)
+
+
+def empty_rect(e, boxes, step=1.0):  # 상자 e 안에서 boxes 를 피한 가장 큰 빈 사각형 (step [mm] 격자, 줄마다 위로 이어진 빈 칸 높이로 찾음). 없으면 None
+    nx, ny, best = int((e[2] - e[0]) / step), int((e[3] - e[1]) / step), (0, None)
+    full = [[False] * nx for _ in range(ny)]
+    for r in boxes:
+        for j in range(max(0, int((r[1] - e[1]) / step)), min(ny, int((r[3] - e[1]) / step) + 1)):
+            for i in range(max(0, int((r[0] - e[0]) / step)), min(nx, int((r[2] - e[0]) / step) + 1)):
+                full[j][i] = True
+    h = [0] * nx
+    for j in range(ny):
+        h = [0 if full[j][i] else h[i] + 1 for i in range(nx)]
+        st = []
+        for i, v in enumerate(h + [0]):
+            k = i
+            while st and st[-1][1] >= v:
+                k, q = st.pop()
+                if q * (i - k) > best[0]:
+                    best = (q * (i - k), (e[0] + k * step, e[1] + (j + 1 - q) * step, e[0] + i * step, e[1] + (j + 1) * step))
+            st.append((k, v))
+    return best[1]
+
+
+def fill_ratio(e, fps):  # 부품(몸체+패드) 면적 / 보드 면적
+    return sum((o[2] - o[0]) * (o[3] - o[1]) for o in (outline(f) for f in fps if not is_hole(f))) / ((e[2] - e[0]) * (e[3] - e[1]))
+
+
+def sparse(b):  # 너무 빈 보드 알림 문장 목록. 규격 외곽이나 케이스 때문에 빈 것일 수 있어 위반으로 세지 않음
+    e, fps = box(b.GetBoardEdgesBoundingBox()), list(b.GetFootprints())
+    area, ratio = (e[2] - e[0]) * (e[3] - e[1]), fill_ratio(e, fps)
+    areas = [box(z.GetBoundingBox()) for z in list(b.Zones()) + [z for f in fps for z in f.Zones()] if z.GetIsRuleArea()]  # 안테나 금지 영역은 비워 둔 것이 맞음
+    r, out = empty_rect(e, [outline(f) for f in fps] + areas), []
+    if ratio < K["fill_min"]:
+        out.append("부품 면적 사용률 %.0f%% (%.0f%% 아래). 외곽이 정해진 보드가 아니면 줄일 것" % (100 * ratio, 100 * K["fill_min"]))
+    if r and (r[2] - r[0]) * (r[3] - r[1]) >= max(EMPTY_MIN, K["empty_max"] * area):
+        out.append("빈 사각형 %.0fx%.0fmm (%.0f,%.0f)~(%.0f,%.0f), 보드의 %.0f%%. 블록을 모으거나 보드를 줄일 것" % (r[2] - r[0], r[3] - r[1], *r, 100 * (r[2] - r[0]) * (r[3] - r[1]) / area))
+    return out
+
+
 def check(b):
     bad = []
     e = box(b.GetBoardEdgesBoundingBox())
@@ -348,7 +389,7 @@ def check(b):
     nets = {f.GetReference(): (f.GetValue(), [(p.GetNetname(), (mm(p.GetPosition().x), mm(p.GetPosition().y))) for p in f.Pads() if p.GetNetname()]) for f in fps}
     for r, n, d in esd_far(nets, K["esd_conn_max_mm"], power):
         bad.append(("배치 ESD", "%s(%s): %s 선이 커넥터 핀에서 %.1fmm, %gmm 안이어야 정전기가 보드 안으로 들어오기 전에 빠짐(커넥터가 여럿이면 소자를 나눔)" % (r, nets[r][0], n, d, K["esd_conn_max_mm"])))
-    ratio = sum((o[2] - o[0]) * (o[3] - o[1]) for o in (outline(f) for f in fps if not is_hole(f))) / ((e[2] - e[0]) * (e[3] - e[1]))
+    ratio = fill_ratio(e, fps)
     if ratio > K["fill_max"]:
         bad.append(("배치 면적", "보드: 부품 면적 사용률 %.0f%%, %.0f%% 이하여야 2층 배선 통로가 남음(보드를 키우거나 부품을 줄임)" % (100 * ratio, 100 * K["fill_max"])))
     sw = {s for r, s in side.items() if r.startswith("SW")}
@@ -359,8 +400,14 @@ def check(b):
     # RJ45 센터탭 커패시터는 IC 핀 대신 잭 몸체까지의 거리로 봄 (핀이 몸체 안쪽이라 핀 기준 거리는 못 맞춤)
     jacks = [(outline(f), {p.GetNetname() for p in f.Pads()}) for f in fps if "RJ45" in f.GetFPIDAsString()]
     # 그 밖의 커넥터(LCD, SD, 센서)는 전원 넷마다 옆에 둔 커패시터 하나를 그 커넥터 몫으로 봄 (여럿 허용하면 IC 커패시터가 커넥터 옆에 몰려도 통과함)
+    # 그 넷의 IC 전원 핀이 모두 자기 커패시터를 가졌으면 몰린 것이 아니므로 개수를 세지 않음 (USB-C 는 양쪽 VBUS 핀마다 하나씩 둠)
     conns = [(f.GetReference(), outline(f), {p.GetNetname() for p in f.Pads()}) for f in fps if re.match(r"^J\d", f.GetReference())]
     served = set()
+    caps = [(p.GetNetname(), mm(p.GetPosition().x), mm(p.GetPosition().y), f.GetReference()) for f in fps if f.GetReference().startswith("C") and len(f.Pads()) == 2
+            and (farad(f.GetValue()) or 0) >= 1e-8 and any("GND" in p.GetNetname().upper() for p in f.Pads()) for p in f.Pads()]
+    pin_lim = lambda f: K["decap_max_mm"] if len({p.GetNumber() for p in f.Pads()}) > 6 else K["reg_cap_max_mm"]
+    supplied = lambda net: all(any(n == net and dist(box(p.GetBoundingBox()), x, y) <= pin_lim(p.GetParentFootprint()) for n, x, y, _ in caps)
+                               for p in ics if p.GetNetname() == net and not ESD_PART.search(p.GetParentFootprint().GetValue().upper()))
     for f in fps:
         v = farad(f.GetValue()) if f.GetReference().startswith("C") and len(f.Pads()) == 2 else None
         if v is None or v > K["decap_c_max_f"]:
@@ -378,7 +425,7 @@ def check(b):
             p = min(pins, key=lambda p: dist(box(p.GetBoundingBox()), x, y))
             d = dist(box(p.GetBoundingBox()), x, y)
             own = next(((r, pw[0].GetNetname()) for r, o, nets in conns if pw[0].GetNetname() in nets and dist(o, x, y) <= K["decap_max_mm"]
-                        and (r, pw[0].GetNetname()) not in served), None)
+                        and ((r, pw[0].GetNetname()) not in served or supplied(pw[0].GetNetname()))), None)
             if d > K["decap_max_mm"] and own:
                 served.add(own)
             elif d > K["decap_max_mm"]:
@@ -387,8 +434,6 @@ def check(b):
                 bad.append(("배치 디커플링", "%s(%s): %s 전원 핀(%s)에서 %.1fmm%s, %.1fmm 안이어야 전원 잡음을 막음%s" % (f.GetReference(), f.GetValue(), p.GetParentFootprint().GetReference(), p.GetNumber(), d, ", 커넥터 %s 몸체에서 %.1fmm" % con[::-1] if con else "", K["decap_max_mm"], bga)))
     # 위 검사는 커패시터마다 가까운 IC 가 있는지만 봄. 같은 전원을 쓰는 IC 가 여럿이면 한 IC 에 커패시터가 몰리고 다른 IC 는 비어도 통과하므로 IC 쪽에서도 봄
     # (ESC 4벌 보드에서 MCU 3개의 가장 가까운 커패시터가 26~41mm 떨어져 있었음, 2026-12-23 확인)
-    caps = [(p.GetNetname(), mm(p.GetPosition().x), mm(p.GetPosition().y), f.GetReference()) for f in fps if f.GetReference().startswith("C") and len(f.Pads()) == 2
-            and (farad(f.GetValue()) or 0) >= 1e-8 and any("GND" in p.GetNetname().upper() for p in f.Pads()) for p in f.Pads()]
     for f in fps:
         if not re.match(r"^(U|IC)\d", f.GetReference()) or ESD_PART.search(f.GetValue().upper()) or len({p.GetNumber() for p in f.Pads()}) <= 6:
             continue
@@ -737,6 +782,7 @@ def selftest():
     assert unnamed(row, [("CAN J5", (0, 2, 5, 3))], "J5") == ["2", "3"] and unnamed(row, [("H L GND", (0, 2, 5, 3))], "J5") == []  # 제목 한 낱말은 핀 하나 몫
     assert unnamed(row, [("BOOT SW2 X J6", (0, 2, 5, 3))], "J5", {"J6"}) == ["1", "2", "3"] and words("PWR D3", "D3", {"D3"}) == ["PWR"]
     assert unnamed({k: (x / 2, y) for k, (x, y) in row.items()}, [], "J5") == []  # 1.27mm 간격은 요구하지 않음
+    assert empty_rect((0, 0, 40, 30), [(0, 0, 9.5, 29), (20, 20, 39, 29)]) == (10, 0, 40, 20) and empty_rect((0, 0, 4, 4), [(0, 0, 4, 4)]) is None
     import tempfile
     # 1) 닿기만 해도 겹침, 떨어지면 아님
     assert hit((0, 0, 1, 1), (1, 0, 2, 1)) and hit((0, 0, 1, 1), (1, 1, 2, 2)) and hit((0, 0, 2, 2), (1, 1, 3, 3))
@@ -865,7 +911,7 @@ if __name__ == "__main__":
         die("실행 못 함: %s" % ex)
     if a[0] == "check":
         bad = check(b)
-        print("\n".join(report(bad)))
+        print("\n".join(report(bad) + ["알림: " + t for t in sparse(b)]))
         sys.exit(1 if bad else 0)
     if a[0] == "pins":
         refs, size, back_side, given = args

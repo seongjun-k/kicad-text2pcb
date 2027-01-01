@@ -5,7 +5,7 @@
 #   --oz     구리 층별 두께 [oz], 위층부터. 없으면 보드 스택업, 그것도 없으면 바깥 1 / 안쪽 0.5
 #   --rise   허용 온도 상승 [°C] (기본 20). 준 경로가 모두 함께 흐를 때의 값으로 판정
 #   --drop   허용 전압 강하 [%] (기본 3). 이름에서 전압을 읽을 수 있는 넷(+5V, +3V3, +24V)만 판정
-#   --grid   격자 한 칸 [mm] (기본 0.25, 칸이 아주 많은 넓은 면은 0.5). 이보다 좁은 틈과 목은 뭉개짐. 두 칸보다 가는 트랙은 폭만큼 컨덕턴스를 줄여 따로 그림
+#   --grid   격자 한 칸 [mm] (기본 0.25, 칸이 아주 많은 넓은 면은 0.5). 이보다 좁은 틈과 목은 뭉개짐. 두 칸보다 가는 트랙과 패드는 폭만큼 컨덕턴스를 줄여 따로 그림
 # 계산: 부품 패드는 같은 전위로 보고 격자 저항망을 풂(구리 60°C 비저항). 존은 파일에 저장된 채움을 씀 (먼저 kce pcb zone fill)
 # 온도: 위 손실을 열원으로 두고 기판을 얇은 판으로 풂(모든 넷 존의 구리와 FR4 로 퍼지고 양면 자연 대류로 식음). 부품 발열, 방열판, 바람은 넣지 않음
 #       FR4 위 1oz 트랙에서 IPC-2221 식보다 폭 0.5~3mm 에 약 1~2배 높게(안전 쪽으로) 나옴
@@ -63,6 +63,13 @@ def stair(p, q, w, x0, y0, h):
         ys.append(ay + sy * j)
     L = math.hypot(q[0] - p[0], q[1] - p[1])
     return np.array(ys), np.array(xs), w / h * ((abs(q[0] - p[0]) + abs(q[1] - p[1])) / L if L else 1)
+
+
+# 1-3. 패드의 긴 방향 가운데 선 (끝1, 끝2, 폭) [mm]. at 중심, sx/sy 크기, deg 회전 [°] (y 는 아래로 증가)
+def spine(at, sx, sy, deg):
+    a = math.radians(deg if sx >= sy else deg + 90)
+    dx, dy = max(sx, sy) / 2 * math.cos(a), -max(sx, sy) / 2 * math.sin(a)
+    return (at[0] - dx, at[1] - dy), (at[0] + dx, at[1] + dy), min(sx, sy)
 
 
 # 2. 꺾은선 고리 목록(바깥선과 구멍)을 격자 칸 중심 기준 홀짝 규칙으로 채운 칸 배열을 만드는 함수
@@ -246,6 +253,11 @@ def selftest():
         got = solve(m4, [t], s4, d4, [], h, p4)[0]
         want = RHO * math.hypot(q0[0] - 0.1, q0[1] - 0.1) / (0.2 * t)
         assert abs(got / want - 1) < 0.1, (q0, got, want)
+    # 3-2) 칸 중심을 하나도 덮지 못하는 0.25 x 1.0mm 패드도 가운데 선으로는 칸이 생김. 90도 돌린 패드는 세로
+    (px, py), (qx, qy), w = spine((0.5, 0.75), 1.0, 0.25, 90)
+    pad = [(0.375, 0.25), (0.625, 0.25), (0.625, 1.25), (0.375, 1.25)]
+    assert abs(px - 0.5) < 1e-9 and abs(qx - 0.5) < 1e-9 and abs(abs(py - qy) - 1) < 1e-9 and w == 0.25
+    assert raster([pad], 0, 0, 8, 8, 0.5).sum() == 0 and len(stair((px, py), (qx, qy), w, 0, 0, 0.5)[0]) >= 2
     assert [volts(n) for n in ("+5V", "+3V3", "/24V_IN", "+3.3VA", "+1V8", "/PH_A", "GND", "+BATT")] == [5, 3.3, 24, 3.3, 1.8, None, None, None], [volts(n) for n in ("/24V_IN", "+3.3VA")]
     # 4) 채우기: 구멍 뚫린 사각형 10 x 10, 구멍 4 x 4
     r = raster([[(0, 0), (10, 0), (10, 10), (0, 10)], [(3, 3), (7, 3), (7, 7), (3, 7)]], -1, -1, 48, 48, h)
@@ -308,8 +320,12 @@ def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
     for k, zn in filled:
         shapes[k] += rings(zn.GetFilledPolysList(lids[k]))
     tracks = [t for t in b.GetTracks() if t.GetNetname() == full]
-    thin = [(t, to(t.GetWidth())) for t in tracks if t.Type() == pcbnew.PCB_TRACE_T and to(t.GetWidth()) < 2 * h]
+    xy = lambda v: (to(v.x), to(v.y))
+    # 가는 트랙과 패드 [(항목, (끝1, 끝2, 폭))]. 칸보다 좁은 패드는 칸 중심을 하나도 덮지 못해 도착 칸이 비고 끊긴 것으로 나옴 (0.25mm 폭 QFN 패드, 격자 0.5)
+    thin = [(t, (xy(t.GetStart()), xy(t.GetEnd()), to(t.GetWidth()))) for t in tracks if t.Type() == pcbnew.PCB_TRACE_T and to(t.GetWidth()) < 2 * h]
     fine = {id(t) for t, _ in thin}
+    small = {id(p): spine(xy(p.GetBoundingBox().Centre()), to(p.GetSize().x), to(p.GetSize().y), p.GetOrientationDegrees()) for p in pads if to(min(p.GetSize().x, p.GetSize().y)) < 2 * h}
+    thin += [(p, small[id(p)]) for p in pads if id(p) in small]
     for it in [t for t in tracks if id(t) not in fine] + pads:
         for k, l in enumerate(lids):
             if it.IsOnLayer(l):
@@ -322,11 +338,11 @@ def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
         for g in L:
             mask[k] |= raster(g, x0, y0, nx, ny, h)
     part = np.where(mask, 1.0, 0.0)
-    for t, w in thin:
-        k = lids.index(t.GetLayer())
-        ys, xs, f = stair((to(t.GetStart().x), to(t.GetStart().y)), (to(t.GetEnd().x), to(t.GetEnd().y)), w, x0, y0, h)
-        part[k, ys, xs] = np.maximum(part[k, ys, xs], min(f, 1))
-        mask[k, ys, xs] = True
+    for t, line in thin:
+        ys, xs, f = stair(*line, x0, y0, h)
+        for k in [k for k, l in enumerate(lids) if t.IsOnLayer(l)]:
+            part[k, ys, xs] = np.maximum(part[k, ys, xs], min(f, 1))
+            mask[k, ys, xs] = True
     part[~mask] = 1
     if c > 1 and mask.sum() > BIG:
         return path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx // c, ny // c, h * c, 1)
@@ -338,6 +354,9 @@ def path(b, pcbnew, spec, names, thick, zpos, rise, x0, y0, nx, ny, h, c):
                 if p.IsOnLayer(l):
                     for g in outline(p, k):
                         m[k] |= raster(g, x0, y0, nx, ny, h)
+                    if id(p) in small:
+                        ys, xs, _ = stair(*small[id(p)], x0, y0, h)
+                        m[k, ys, xs] = True
         return m & mask
     src, dst = cells(a), cells(z)
     if (src & dst).any():

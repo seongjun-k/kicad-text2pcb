@@ -79,6 +79,7 @@ If the design touches one of the areas below, read only that pack (a pack adds r
 | If it applies | Pack |
 |---|---|
 | RF module with built-in antenna | `packs/rf-module.md` |
+| RF receiver or transmitter circuit, fast ADC (about 10 MSPS up), other low-level analog next to digital (read before choosing layers and outline) | `packs/rf-shield.md` |
 | Differential pairs: USB, USB3, PCIe, HDMI (read before choosing layers) | `packs/diffpair-usb.md` |
 | 58 V-class high voltage, switching regulator, high current | `packs/power.md` |
 | Motor driver, external MOSFETs, any path above about 5 A (read before choosing parts) | `packs/power-stage.md` |
